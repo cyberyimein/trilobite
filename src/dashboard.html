@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>blobfish — Telemetry & A/B Comparison Console</title>
+<style>
+  :root {
+    --bg: #090d16;
+    --bg-elev: #0f1624;
+    --bg-card: #131c2e;
+    --bg-hover: #1a253b;
+    --border: #22304a;
+    --border-strong: #2f4163;
+    --text: #e6edf7;
+    --text-dim: #8b9bb8;
+    --text-muted: #5c6d8a;
+    --mode1: #38bdf8;
+    --mode1-bg: rgba(56, 189, 248, 0.14);
+    --mode2: #34d399;
+    --mode2-bg: rgba(52, 211, 153, 0.14);
+    --infer: #818cf8;
+    --exec: #f59e0b;
+    --overlap: #2dd4bf;
+    --frame: #60a5fa;
+    --preempt: #fb7185;
+    --ok: #34d399;
+    --err: #fb7185;
+    --warn: #fbbf24;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 18px;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 26px; height: 26px; border-radius: 7px;
+    background: linear-gradient(135deg, var(--mode1), var(--mode2));
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 13px; color: #08101c;
+    font-family: var(--mono);
+  }
+  .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand span { color: var(--text-dim); font-size: 12px; font-weight: 400; margin-left: 6px; }
+
+  .tabs {
+    display: flex;
+    gap: 4px;
+    background: var(--bg);
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    padding: 6px 14px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
+    background: var(--bg-card);
+    color: var(--text);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.35);
+  }
+
+  .live-pill {
+    display: flex; align-items: center; gap: 7px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--text-dim);
+  }
+  .live-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--text-muted);
+  }
+  .live-pill.connected .live-dot {
+    background: var(--ok);
+    box-shadow: 0 0 8px var(--ok);
+    animation: pulse 2s infinite;
+  }
+  .live-pill.connected { color: var(--text); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+  /* Main layout */
+  .view { display: none; flex: 1; min-height: 0; overflow: hidden; }
+  .view.active { display: flex; }
+
+  /* Sidebar */
+  aside {
+    width: 300px;
+    flex-shrink: 0;
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .sidebar-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .sidebar-head h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--text-dim); font-weight: 700;
+  }
+  .icon-btn {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11px;
+    cursor: pointer;
+    font-family: var(--sans);
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--bg-hover); }
+
+  .run-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .run-item {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .run-item:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+  .run-item.selected {
+    border-color: var(--mode1);
+    background: rgba(56, 189, 248, 0.08);
+  }
+  .run-item.selected.m2 {
+    border-color: var(--mode2);
+    background: rgba(52, 211, 153, 0.08);
+  }
+  .run-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    margin-bottom: 5px;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 999px;
+    font-size: 10px; font-weight: 700; font-family: var(--mono);
+    text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  .pill.mode1 { background: var(--mode1-bg); color: var(--mode1); }
+  .pill.mode2 { background: var(--mode2-bg); color: var(--mode2); }
+  .pill.other { background: rgba(148,163,184,0.16); color: var(--text-dim); }
+  .status-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 10px; font-family: var(--mono); color: var(--text-dim);
+  }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; }
+  .status-running .status-dot { background: var(--warn); animation: pulse 1.2s infinite; }
+  .status-done .status-dot { background: var(--ok); }
+  .status-error .status-dot { background: var(--err); }
+  .run-task {
+    font-size: 12px; font-weight: 600; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    margin-bottom: 6px;
+  }
+  .run-meta {
+    display: flex; justify-content: space-between;
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }
+
+  /* Main content pane */
+  .main-pane {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 14px 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .empty-state {
+    flex: 1;
+    display: grid;
+    place-items: center;
+    color: var(--text-dim);
+    text-align: center;
+    padding: 40px;
+  }
+  .empty-state code {
+    display: inline-block; margin-top: 8px;
+    background: var(--bg-card); border: 1px solid var(--border);
+    padding: 4px 10px; border-radius: 6px; font-family: var(--mono); color: var(--mode2);
+  }
+
+  /* Run title bar */
+  .run-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    flex-wrap: wrap;
+  }
+  .run-title-group { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .run-title-group h2 {
+    font-size: 16px; font-weight: 700;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .run-id-text { font-family: var(--mono); font-size: 11px; color: var(--text-muted); }
+
+  /* KPI strip */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .kpi-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+  }
+  .kpi-label {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--text-dim); margin-bottom: 4px; font-weight: 600;
+  }
+  .kpi-value {
+    font-family: var(--mono); font-size: 17px; font-weight: 700; color: var(--text);
+  }
+  .kpi-sub {
+    font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 2px;
+  }
+
+  /* Cards & Split View */
+  .split-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 14px;
+    min-height: 360px;
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 13px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255,255,255,0.015);
+  }
+  .card-head h3 {
+    font-size: 12px; font-weight: 700; letter-spacing: 0.02em; color: var(--text);
+  }
+  .card-head .sub { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
+
+  /* Frame viewer */
+  .frame-stage {
+    flex: 1;
+    background: #05080f;
+    display: flex; align-items: center; justify-content: center;
+    min-height: 250px;
+    max-height: 410px;
+    position: relative;
+    overflow: hidden;
+  }
+  .frame-stage img {
+    max-width: 100%; max-height: 100%; object-fit: contain; display: block;
+  }
+  .frame-placeholder { color: var(--text-muted); font-family: var(--mono); font-size: 12px; }
+  .frame-meta-bar {
+    display: flex; flex-wrap: wrap; gap: 12px;
+    padding: 7px 13px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-elev);
+    font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  }
+  .frame-meta-bar strong { color: var(--text); }
+  .frame-controls {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 13px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-card);
+  }
+  .frame-controls input[type="range"] {
+    flex: 1; accent-color: var(--mode1); cursor: pointer;
+  }
+  .ctrl-btn {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11px; font-weight: 600;
+    cursor: pointer;
+  }
+  .ctrl-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+  .ctrl-btn:disabled { opacity: 0.4; cursor: default; }
+
+  /* Event Feed */
+  .event-feed {
+    flex: 1;
+    overflow-y: auto;
+    max-height: 455px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .ev-row {
+    display: grid;
+    grid-template-columns: 62px 108px minmax(0, 1fr);
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(255,255,255,0.015);
+    border-left: 3px solid var(--border-strong);
+    align-items: start;
+  }
+  .ev-row.ev-frame { border-left-color: var(--frame); }
+  .ev-row.ev-infer { border-left-color: var(--infer); }
+  .ev-row.ev-action { border-left-color: var(--exec); }
+  .ev-row.ev-ok { border-left-color: var(--ok); }
+  .ev-row.ev-err { border-left-color: var(--err); background: rgba(251, 113, 133, 0.08); }
+  .ev-row.ev-preempt { border-left-color: var(--preempt); background: rgba(251, 113, 133, 0.12); }
+  .ev-t { color: var(--text-muted); text-align: right; }
+  .ev-type { font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
+  .ev-detail { color: var(--text-dim); word-break: break-word; white-space: pre-wrap; }
+
+  /* Gantt */
+  .gantt-wrap { padding: 12px 14px 14px; }
+  .gantt-legend {
+    display: flex; flex-wrap: wrap; gap: 14px;
+    font-size: 11px; color: var(--text-dim);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+  .gantt-svg { width: 100%; height: auto; display: block; }
+
+  /* Compare Tab */
+  .compare-pane {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .compare-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    gap: 12px;
+    align-items: end;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+  .select-group { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .select-group label {
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--text-dim); display: flex; align-items: center; gap: 6px;
+  }
+  select {
+    width: 100%;
+    background: var(--bg-elev);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    outline: none;
+  }
+  select:focus { border-color: var(--mode1); }
+
+  /* Comparison table */
+  table.cmp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .cmp-table th, .cmp-table td {
+    padding: 9px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+  }
+  .cmp-table th {
+    font-family: var(--sans);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+    background: rgba(255,255,255,0.02);
+  }
+  .cmp-table tr:last-child td { border-bottom: none; }
+  .cmp-metric { font-family: var(--sans); font-weight: 600; color: var(--text); }
+  .delta-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .delta-good { background: rgba(52, 211, 153, 0.16); color: var(--ok); }
+  .delta-bad { background: rgba(251, 113, 133, 0.16); color: var(--err); }
+  .delta-neutral { background: rgba(148, 163, 184, 0.14); color: var(--text-dim); }
+
+  .cmp-frames-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+
+  @media (max-width: 1120px) {
+    .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .split-grid { grid-template-columns: 1fr; }
+    .cmp-frames-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">bf</div>
+    <div>
+      <h1>blobfish <span>Telemetry &amp; A/B Console</span></h1>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="live">Live &amp; Replay</button>
+    <button class="tab-btn" data-tab="compare">Compare (Mode 1 vs Mode 2)</button>
+  </nav>
+  <div id="live-pill" class="live-pill">
+    <span class="live-dot"></span>
+    <span id="live-status">Connecting…</span>
+  </div>
+</header>
+
+<!-- TAB 1: LIVE & REPLAY -->
+<section id="view-live" class="view active">
+  <aside>
+    <div class="sidebar-head">
+      <h2>Runs</h2>
+      <button id="btn-refresh" class="icon-btn">Refresh</button>
+    </div>
+    <div id="run-list" class="run-list"></div>
+  </aside>
+
+  <main id="live-main" class="main-pane">
+    <div id="live-empty" class="empty-state">
+      <div>
+        <div style="font-size:14px;font-weight:600;color:var(--text)">No run selected</div>
+        <div style="margin-top:4px">Start a run or select one from the sidebar.</div>
+        <code>npm start -- compare --mock --ui</code>
+      </div>
+    </div>
+
+    <div id="live-content" style="display:none;flex-direction:column;gap:14px;">
+      <div class="run-header">
+        <div class="run-title-group">
+          <span id="detail-mode-pill" class="pill mode1">mode1</span>
+          <h2 id="detail-task">Task</h2>
+        </div>
+        <span id="detail-id" class="run-id-text"></span>
+      </div>
+
+      <div id="kpi-strip" class="kpi-grid"></div>
+
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-head">
+            <h3>Frame Viewer</h3>
+            <span id="frame-counter" class="sub">0 / 0</span>
+          </div>
+          <div class="frame-stage" id="frame-stage">
+            <span class="frame-placeholder">No frames captured</span>
+          </div>
+          <div class="frame-meta-bar" id="frame-meta">
+            <span>Frame <strong>-</strong></span>
+            <span>Time <strong>-</strong></span>
+            <span>Cursor <strong>-</strong></span>
+            <span>Diff <strong>-</strong></span>
+          </div>
+          <div class="frame-controls">
+            <button id="btn-prev" class="ctrl-btn">Prev</button>
+            <button id="btn-play" class="ctrl-btn">Play</button>
+            <button id="btn-next" class="ctrl-btn">Next</button>
+            <input id="frame-slider" type="range" min="0" max="0" value="0" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Event &amp; Action Feed</h3>
+            <span id="event-count" class="sub">0 events</span>
+          </div>
+          <div id="event-feed" class="event-feed"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>Execution vs Inference Gantt Timeline</h3>
+          <div class="gantt-legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--infer)"></span>LLM Inference</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--exec)"></span>GUI Execution</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--overlap)"></span>Overlap</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--frame)"></span>Frame</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--preempt)"></span>Preempt</span>
+          </div>
+        </div>
+        <div id="single-gantt" class="gantt-wrap"></div>
+      </div>
+    </div>
+  </main>
+</section>
+
+<!-- TAB 2: COMPARE -->
+<section id="view-compare" class="view">
+  <div class="compare-pane">
+    <div class="compare-bar">
+      <div class="select-group">
+        <label><span class="pill mode1">Run A</span> Baseline (Mode 1)</label>
+        <select id="select-run-a"></select>
+      </div>
+      <div class="select-group">
+        <label><span class="pill mode2">Run B</span> Streaming (Mode 2)</label>
+        <select id="select-run-b"></select>
+      </div>
+      <button id="btn-cmp-refresh" class="icon-btn" style="height:33px">Reload</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>Side-by-Side KPI Comparison</h3>
+        <span id="cmp-task-label" class="sub"></span>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Run A (Mode 1)</th>
+              <th>Run B (Mode 2)</th>
+              <th>Delta / Speedup</th>
+            </tr>
+          </thead>
+          <tbody id="cmp-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>Time-Aligned Dual Gantt Chart (Shared Horizontal Time Scale)</h3>
+        <div class="gantt-legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--infer)"></span>LLM Inference</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--exec)"></span>GUI Execution</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--overlap)"></span>Overlap</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--frame)"></span>Frame</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--preempt)"></span>Preempt</span>
+        </div>
+      </div>
+      <div id="dual-gantt" class="gantt-wrap"></div>
+    </div>
+
+    <div class="cmp-frames-grid">
+      <div class="card">
+        <div class="card-head">
+          <h3><span class="pill mode1" style="margin-right:6px">Run A</span> Frame Inspector</h3>
+          <span id="cmp-a-counter" class="sub">0 / 0</span>
+        </div>
+        <div class="frame-stage" id="cmp-a-stage"><span class="frame-placeholder">No frames</span></div>
+        <div class="frame-meta-bar" id="cmp-a-meta"><span>Frame <strong>-</strong></span></div>
+        <div class="frame-controls">
+          <button id="cmp-a-prev" class="ctrl-btn">Prev</button>
+          <button id="cmp-a-next" class="ctrl-btn">Next</button>
+          <input id="cmp-a-slider" type="range" min="0" max="0" value="0" />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3><span class="pill mode2" style="margin-right:6px">Run B</span> Frame Inspector</h3>
+          <span id="cmp-b-counter" class="sub">0 / 0</span>
+        </div>
+        <div class="frame-stage" id="cmp-b-stage"><span class="frame-placeholder">No frames</span></div>
+        <div class="frame-meta-bar" id="cmp-b-meta"><span>Frame <strong>-</strong></span></div>
+        <div class="frame-controls">
+          <button id="cmp-b-prev" class="ctrl-btn">Prev</button>
+          <button id="cmp-b-next" class="ctrl-btn">Next</button>
+          <input id="cmp-b-slider" type="range" min="0" max="0" value="0" />
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+(() => {
+  const state = {
+    runs: [],
+    selectedId: null,
+    detail: null,
+    frameIdx: 0,
+    playing: false,
+    playTimer: null,
+    cmpAId: null,
+    cmpBId: null,
+    cmpADetail: null,
+    cmpBDetail: null,
+    cmpAIdx: 0,
+    cmpBIdx: 0,
+    refreshTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+
+  function fmtMs(ms) {
+    if (ms === null || ms === undefined || Number.isNaN(ms)) return '—';
+    if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+    return `${Math.round(ms)}ms`;
+  }
+
+  function fmtPct(ratio) {
+    if (ratio === null || ratio === undefined || Number.isNaN(ratio)) return '—';
+    return `${(ratio * 100).toFixed(1)}%`;
+  }
+
+  function fmtUsd(usd) {
+    if (!usd) return '$0.0000';
+    return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(3)}`;
+  }
+
+  function modeClass(mode) {
+    if (mode === 'mode1') return 'mode1';
+    if (mode === 'mode2') return 'mode2';
+    return 'other';
+  }
+
+  function parseFrameMeta(text) {
+    const cursor = text.match(/cursor=([^\s\]]+)/)?.[1] ?? '—';
+    const diff = text.match(/diff=([^\s\]]+)/)?.[1] ?? '—';
+    return { cursor, diff };
+  }
+
+  function computeOverlapIntervals(inferSpans, execSpans) {
+    const out = [];
+    for (const [a, b] of execSpans) {
+      for (const [x, y] of inferSpans) {
+        const s = Math.max(a, x);
+        const e = Math.min(b, y);
+        if (e > s) out.push([s, e]);
+      }
+    }
+    return out;
+  }
+
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      const tab = btn.dataset.tab;
+      $('view-live').classList.toggle('active', tab === 'live');
+      $('view-compare').classList.toggle('active', tab === 'compare');
+      if (tab === 'compare') syncCompareSelectors();
+    });
+  });
+
+  // Data loading
+  async function loadRuns(autoSelect = false) {
+    const res = await fetch('/api/runs');
+    if (!res.ok) return;
+    state.runs = await res.json();
+    renderRunList();
+    if (autoSelect && !state.selectedId && state.runs.length) {
+      await selectRun(state.runs[0].id);
+    }
+    syncCompareSelectors();
+  }
+
+  async function selectRun(id) {
+    stopPlay();
+    state.selectedId = id;
+    renderRunList();
+    const res = await fetch(`/api/runs/${encodeURIComponent(id)}`);
+    if (!res.ok) return;
+    const prevFrames = state.detail?.meta.id === id ? state.detail.frames.length : 0;
+    state.detail = await res.json();
+    const n = state.detail.frames.length;
+    if (prevFrames === 0 || state.frameIdx >= prevFrames - 1) {
+      state.frameIdx = Math.max(0, n - 1);
+    } else {
+      state.frameIdx = Math.min(state.frameIdx, Math.max(0, n - 1));
+    }
+    renderDetail();
+  }
+
+  function renderRunList() {
+    const list = $('run-list');
+    if (!state.runs.length) {
+      list.innerHTML = '<div style="padding:16px;color:var(--text-muted);text-align:center">No runs found in runs/</div>';
+      return;
+    }
+    list.innerHTML = state.runs.map((r) => {
+      const sel = r.id === state.selectedId ? `selected ${r.mode === 'mode2' ? 'm2' : ''}` : '';
+      return `
+        <div class="run-item ${sel}" data-id="${esc(r.id)}">
+          <div class="run-top">
+            <span class="pill ${modeClass(r.mode)}">${esc(r.mode)}</span>
+            <span class="status-badge status-${esc(r.status)}">
+              <span class="status-dot"></span>${esc(r.status)}
+            </span>
+          </div>
+          <div class="run-task" title="${esc(r.task)}">${esc(r.task)}</div>
+          <div class="run-meta">
+            <span>${fmtMs(r.wallMs)}</span>
+            <span>overlap ${fmtPct(r.overlapRatio)}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+    list.querySelectorAll('.run-item').forEach((el) => {
+      el.addEventListener('click', () => selectRun(el.dataset.id));
+    });
+  }
+
+  function renderDetail() {
+    if (!state.detail) {
+      $('live-empty').style.display = 'grid';
+      $('live-content').style.display = 'none';
+      return;
+    }
+    $('live-empty').style.display = 'none';
+    $('live-content').style.display = 'flex';
+
+    const { meta, events, spans, frames } = state.detail;
+    const pill = $('detail-mode-pill');
+    pill.className = `pill ${modeClass(meta.mode)}`;
+    pill.textContent = meta.mode;
+    $('detail-task').textContent = meta.task;
+    $('detail-id').textContent = meta.id;
+
+    const scoreTxt = meta.score === null ? 'n/a' : String(meta.score);
+    const totalTok = (meta.promptTokens || 0) + (meta.completionTokens || 0);
+    $('kpi-strip').innerHTML = [
+      {
+        label: 'Status & Score',
+        val: `${meta.status.toUpperCase()} · ${scoreTxt}`,
+        sub: `${meta.frames} frames`,
+      },
+      {
+        label: 'Wall Time',
+        val: fmtMs(meta.wallMs),
+        sub: `${Math.round(meta.wallMs)} ms`,
+      },
+      {
+        label: 'TTFA',
+        val: fmtMs(meta.ttfaMs),
+        sub: 'first frame → action',
+      },
+      {
+        label: 'Overlap Ratio',
+        val: fmtPct(meta.overlapRatio),
+        sub: 'exec during infer',
+      },
+      {
+        label: 'Valid Action Rate',
+        val: fmtPct(meta.validActionRate),
+        sub: 'schema / grammar',
+      },
+      {
+        label: 'Tokens & Cost',
+        val: fmtUsd(meta.usd),
+        sub: `${totalTok.toLocaleString()} tok (${meta.promptTokens}/${meta.completionTokens})`,
+      },
+    ].map((k) => `
+      <div class="kpi-card">
+        <div class="kpi-label">${k.label}</div>
+        <div class="kpi-value">${esc(k.val)}</div>
+        <div class="kpi-sub">${esc(k.sub)}</div>
+      </div>
+    `).join('');
+
+    renderFrameViewer(frames, state.frameIdx, 'frame-stage', 'frame-meta', 'frame-counter', 'frame-slider', 'btn-prev', 'btn-next');
+    renderEventFeed(events);
+    $('single-gantt').innerHTML = renderGanttSvg([
+      { label: `${meta.mode.toUpperCase()}`, spans, wallMs: meta.wallMs, color: meta.mode === 'mode2' ? 'var(--mode2)' : 'var(--mode1)' },
+    ], Math.max(meta.wallMs, 10));
+  }
+
+  function renderFrameViewer(frames, idx, stageId, metaId, counterId, sliderId, prevId, nextId) {
+    const stage = $(stageId);
+    const metaEl = $(metaId);
+    const counter = $(counterId);
+    const slider = $(sliderId);
+    const prevBtn = $(prevId);
+    const nextBtn = $(nextId);
+
+    if (!frames.length) {
+      stage.innerHTML = '<span class="frame-placeholder">No frames captured</span>';
+      metaEl.innerHTML = '<span>Frame <strong>—</strong></span><span>Time <strong>—</strong></span><span>Cursor <strong>—</strong></span><span>Diff <strong>—</strong></span>';
+      counter.textContent = '0 / 0';
+      slider.max = '0';
+      slider.value = '0';
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      return;
+    }
+
+    const clamped = Math.max(0, Math.min(idx, frames.length - 1));
+    const f = frames[clamped];
+    const { cursor, diff } = parseFrameMeta(f.text);
+    stage.innerHTML = `<img src="${esc(f.url)}" alt="Frame #${f.id}" />`;
+    metaEl.innerHTML = `
+      <span>Frame <strong>#${f.id}</strong></span>
+      <span>Time <strong>${fmtMs(f.t)}</strong></span>
+      <span>Cursor <strong>${esc(cursor)}</strong></span>
+      <span>Diff <strong>${esc(diff)}</strong></span>
+    `;
+    counter.textContent = `${clamped + 1} / ${frames.length}`;
+    slider.max = String(frames.length - 1);
+    slider.value = String(clamped);
+    prevBtn.disabled = clamped <= 0;
+    nextBtn.disabled = clamped >= frames.length - 1;
+  }
+
+  function formatEventDetail(ev) {
+    if (ev.event === 'frame') return (ev.text || '').split('\n')[0];
+    if (ev.event === 'action_start' || ev.event === 'action_end') return JSON.stringify(ev.action ?? {});
+    if (ev.event === 'action_error') return String(ev.error ?? '');
+    if (ev.event === 'validation') {
+      const prefix = ev.ok ? 'OK ' : 'REJECTED ';
+      const d = ev.detail;
+      if (d && typeof d === 'object' && d.function) {
+        return prefix + `${d.function.name}(${d.function.arguments ?? ''})`;
+      }
+      return prefix + (typeof d === 'string' ? d : JSON.stringify(d));
+    }
+    if (ev.event === 'preempt') return `screen diff ${(Number(ev.ratio || 0) * 100).toFixed(1)}% → aborted stream`;
+    if (ev.event === 'usage') {
+      const u = ev.usage;
+      if (!u) return ev.ttftMs ? `ttft=${Math.round(ev.ttftMs)}ms` : 'no usage reported';
+      return `in=${u.prompt_tokens ?? 0} out=${u.completion_tokens ?? 0} cost=${fmtUsd(u.cost ?? 0)}`;
+    }
+    if (ev.event === 'summary') return `result=${ev.result ?? ''} score=${ev.evaluation?.score ?? 'n/a'} wall=${fmtMs(ev.wallMs)}`;
+    if (ev.event === 'error') return String(ev.error ?? '');
+    if (ev.event === 'start') return `${ev.mode ?? ''} · ${ev.task ?? ''}`;
+    return '';
+  }
+
+  function eventClass(ev) {
+    if (ev.event === 'frame') return 'ev-frame';
+    if (ev.event === 'inference_start' || ev.event === 'inference_end' || ev.event === 'usage') return 'ev-infer';
+    if (ev.event === 'action_start' || ev.event === 'action_end') return 'ev-action';
+    if (ev.event === 'validation') return ev.ok ? 'ev-ok' : 'ev-err';
+    if (ev.event === 'action_error' || ev.event === 'error') return 'ev-err';
+    if (ev.event === 'preempt') return 'ev-preempt';
+    if (ev.event === 'summary') return 'ev-ok';
+    return '';
+  }
+
+  function renderEventFeed(events) {
+    $('event-count').textContent = `${events.length} events`;
+    const feed = $('event-feed');
+    feed.innerHTML = events.map((ev) => `
+      <div class="ev-row ${eventClass(ev)}">
+        <span class="ev-t">${fmtMs(ev.t)}</span>
+        <span class="ev-type">${esc(ev.event)}</span>
+        <span class="ev-detail">${esc(formatEventDetail(ev))}</span>
+      </div>
+    `).join('');
+  }
+
+  function renderGanttSvg(groups, maxMs) {
+    const W = 960;
+    const leftPad = 128;
+    const rightPad = 24;
+    const plotW = W - leftPad - rightPad;
+    const laneH = 22;
+    const laneGap = 8;
+    const groupHeaderH = groups.length > 1 ? 22 : 6;
+    const groupH = groupHeaderH + laneH * 2 + laneGap + 18;
+    const topPad = 14;
+    const axisH = 30;
+    const H = topPad + groups.length * groupH + axisH;
+
+    const scale = (t) => leftPad + (Math.max(0, Math.min(t, maxMs)) / maxMs) * plotW;
+
+    let svg = `<svg class="gantt-svg" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">`;
+
+    // Vertical grid ticks
+    const tickCount = 6;
+    for (let i = 0; i <= tickCount; i++) {
+      const t = (maxMs / tickCount) * i;
+      const x = scale(t);
+      svg += `<line x1="${x}" y1="${topPad}" x2="${x}" y2="${H - axisH}" stroke="#1e2b42" stroke-width="1" stroke-dasharray="3 3" />`;
+      svg += `<text x="${x}" y="${H - 10}" fill="#8b9bb8" font-size="11" font-family="ui-monospace,monospace" text-anchor="${i === 0 ? 'start' : i === tickCount ? 'end' : 'middle'}">${esc(fmtMs(t))}</text>`;
+    }
+
+    groups.forEach((g, gi) => {
+      const gy = topPad + gi * groupH;
+      if (groups.length > 1) {
+        svg += `<text x="10" y="${gy + 14}" fill="${g.color}" font-size="11" font-weight="700" font-family="ui-monospace,monospace">${esc(g.label)} (${esc(fmtMs(g.wallMs))})</text>`;
+      }
+      const inferY = gy + groupHeaderH;
+      const execY = inferY + laneH + laneGap;
+
+      // Lane backgrounds
+      svg += `<rect x="${leftPad}" y="${inferY}" width="${plotW}" height="${laneH}" rx="4" fill="#0c1220" stroke="#1e2a40" />`;
+      svg += `<rect x="${leftPad}" y="${execY}" width="${plotW}" height="${laneH}" rx="4" fill="#0c1220" stroke="#1e2a40" />`;
+
+      // Lane labels
+      svg += `<text x="${leftPad - 10}" y="${inferY + 15}" fill="#a5b4fc" font-size="11" font-family="ui-monospace,monospace" text-anchor="end">LLM Inference</text>`;
+      svg += `<text x="${leftPad - 10}" y="${execY + 15}" fill="#fcd34d" font-size="11" font-family="ui-monospace,monospace" text-anchor="end">GUI Execution</text>`;
+
+      // Overlap highlight bands spanning across both lanes
+      const overlaps = computeOverlapIntervals(g.spans.inferenceSpans, g.spans.executionSpans);
+      for (const [s, e] of overlaps) {
+        const x = scale(s);
+        const w = Math.max(2, scale(e) - x);
+        svg += `<rect x="${x}" y="${inferY - 2}" width="${w}" height="${laneH * 2 + laneGap + 4}" rx="3" fill="rgba(45, 212, 191, 0.22)" stroke="#2dd4bf" stroke-width="1"><title>Overlap: ${fmtMs(s)} → ${fmtMs(e)} (${fmtMs(e - s)})</title></rect>`;
+      }
+
+      // Inference bars
+      for (const [s, e] of g.spans.inferenceSpans) {
+        const x = scale(s);
+        const w = Math.max(2.5, scale(e) - x);
+        svg += `<rect x="${x}" y="${inferY + 3}" width="${w}" height="${laneH - 6}" rx="3" fill="#818cf8" opacity="0.92"><title>Inference: ${fmtMs(s)} → ${fmtMs(e)} (${fmtMs(e - s)})</title></rect>`;
+      }
+
+      // Execution bars
+      for (const [s, e] of g.spans.executionSpans) {
+        const x = scale(s);
+        const w = Math.max(2.5, scale(e) - x);
+        svg += `<rect x="${x}" y="${execY + 3}" width="${w}" height="${laneH - 6}" rx="3" fill="#f59e0b" opacity="0.95"><title>Execution: ${fmtMs(s)} → ${fmtMs(e)} (${fmtMs(e - s)})</title></rect>`;
+      }
+
+      // Frame markers
+      for (const fm of g.spans.frameMarkers) {
+        const x = scale(fm.t);
+        svg += `<line x1="${x}" y1="${inferY - 3}" x2="${x}" y2="${execY + laneH + 3}" stroke="#60a5fa" stroke-width="1.2" opacity="0.7" />`;
+        svg += `<circle cx="${x}" cy="${inferY - 4}" r="3" fill="#60a5fa"><title>Frame #${fm.id} @ ${fmtMs(fm.t)}</title></circle>`;
+      }
+
+      // Preempt markers
+      for (const pm of g.spans.preemptMarkers) {
+        const x = scale(pm.t);
+        svg += `<line x1="${x}" y1="${inferY - 4}" x2="${x}" y2="${execY + laneH + 4}" stroke="#fb7185" stroke-width="2" />`;
+        svg += `<polygon points="${x},${inferY - 9} ${x - 4},${inferY - 2} ${x + 4},${inferY - 2}" fill="#fb7185"><title>Preempt (${(pm.ratio * 100).toFixed(1)}% diff) @ ${fmtMs(pm.t)}</title></polygon>`;
+      }
+    });
+
+    svg += '</svg>';
+    return svg;
+  }
+
+  // Frame playback controls
+  function stopPlay() {
+    state.playing = false;
+    if (state.playTimer) { clearInterval(state.playTimer); state.playTimer = null; }
+    $('btn-play').textContent = 'Play';
+  }
+
+  $('btn-prev').addEventListener('click', () => {
+    stopPlay();
+    if (!state.detail) return;
+    state.frameIdx = Math.max(0, state.frameIdx - 1);
+    renderFrameViewer(state.detail.frames, state.frameIdx, 'frame-stage', 'frame-meta', 'frame-counter', 'frame-slider', 'btn-prev', 'btn-next');
+  });
+
+  $('btn-next').addEventListener('click', () => {
+    stopPlay();
+    if (!state.detail) return;
+    state.frameIdx = Math.min(state.detail.frames.length - 1, state.frameIdx + 1);
+    renderFrameViewer(state.detail.frames, state.frameIdx, 'frame-stage', 'frame-meta', 'frame-counter', 'frame-slider', 'btn-prev', 'btn-next');
+  });
+
+  $('frame-slider').addEventListener('input', (e) => {
+    stopPlay();
+    if (!state.detail) return;
+    state.frameIdx = Number(e.target.value);
+    renderFrameViewer(state.detail.frames, state.frameIdx, 'frame-stage', 'frame-meta', 'frame-counter', 'frame-slider', 'btn-prev', 'btn-next');
+  });
+
+  $('btn-play').addEventListener('click', () => {
+    if (!state.detail || state.detail.frames.length < 2) return;
+    if (state.playing) { stopPlay(); return; }
+    state.playing = true;
+    $('btn-play').textContent = 'Pause';
+    if (state.frameIdx >= state.detail.frames.length - 1) state.frameIdx = 0;
+    state.playTimer = setInterval(() => {
+      if (!state.detail || state.frameIdx >= state.detail.frames.length - 1) {
+        stopPlay();
+        return;
+      }
+      state.frameIdx++;
+      renderFrameViewer(state.detail.frames, state.frameIdx, 'frame-stage', 'frame-meta', 'frame-counter', 'frame-slider', 'btn-prev', 'btn-next');
+    }, 650);
+  });
+
+  // Compare tab logic
+  function findDefaultPair() {
+    const m1 = state.runs.filter((r) => r.mode === 'mode1');
+    const m2 = state.runs.filter((r) => r.mode === 'mode2');
+    for (const a of m1) {
+      const match = m2.find((b) => b.task === a.task);
+      if (match) return [a.id, match.id];
+    }
+    return [m1[0]?.id ?? state.runs[0]?.id ?? null, m2[0]?.id ?? state.runs[1]?.id ?? state.runs[0]?.id ?? null];
+  }
+
+  async function syncCompareSelectors() {
+    const selA = $('select-run-a');
+    const selB = $('select-run-b');
+    const options = state.runs.map((r) =>
+      `<option value="${esc(r.id)}">[${esc(r.mode)}] ${esc(r.task)} (${fmtMs(r.wallMs)}, ${r.status})</option>`
+    ).join('');
+    selA.innerHTML = options || '<option value="">No runs available</option>';
+    selB.innerHTML = options || '<option value="">No runs available</option>';
+
+    if (!state.cmpAId || !state.runs.some((r) => r.id === state.cmpAId) ||
+        !state.cmpBId || !state.runs.some((r) => r.id === state.cmpBId)) {
+      const [defA, defB] = findDefaultPair();
+      state.cmpAId = defA;
+      state.cmpBId = defB;
+    }
+    if (state.cmpAId) selA.value = state.cmpAId;
+    if (state.cmpBId) selB.value = state.cmpBId;
+    await loadCompareDetails();
+  }
+
+  async function loadCompareDetails() {
+    const [resA, resB] = await Promise.all([
+      state.cmpAId ? fetch(`/api/runs/${encodeURIComponent(state.cmpAId)}`) : null,
+      state.cmpBId ? fetch(`/api/runs/${encodeURIComponent(state.cmpBId)}`) : null,
+    ]);
+    state.cmpADetail = resA?.ok ? await resA.json() : null;
+    state.cmpBDetail = resB?.ok ? await resB.json() : null;
+    state.cmpAIdx = Math.max(0, (state.cmpADetail?.frames.length ?? 1) - 1);
+    state.cmpBIdx = Math.max(0, (state.cmpBDetail?.frames.length ?? 1) - 1);
+    renderCompare();
+  }
+
+  function deltaBadge(a, b, { lowerIsBetter = false, isRatio = false, isSpeedup = false } = {}) {
+    if (a === null || a === undefined || b === null || b === undefined) {
+      return '<span class="delta-badge delta-neutral">—</span>';
+    }
+    if (isSpeedup && a > 0 && b > 0) {
+      const speedup = a / b;
+      const pct = ((b - a) / a) * 100;
+      const cls = b < a ? 'delta-good' : b > a ? 'delta-bad' : 'delta-neutral';
+      return `<span class="delta-badge ${cls}">${speedup.toFixed(2)}x (${pct > 0 ? '+' : ''}${pct.toFixed(0)}%)</span>`;
+    }
+    const diff = b - a;
+    if (Math.abs(diff) < 1e-9) return '<span class="delta-badge delta-neutral">0</span>';
+    const better = lowerIsBetter ? diff < 0 : diff > 0;
+    const cls = better ? 'delta-good' : 'delta-bad';
+    if (isRatio) {
+      return `<span class="delta-badge ${cls}">${diff > 0 ? '+' : ''}${(diff * 100).toFixed(1)} pp</span>`;
+    }
+    const sign = diff > 0 ? '+' : '';
+    const txt = Number.isInteger(diff) ? `${sign}${diff}` : `${sign}${diff.toFixed(4)}`;
+    return `<span class="delta-badge ${cls}">${txt}</span>`;
+  }
+
+  function renderCompare() {
+    const a = state.cmpADetail;
+    const b = state.cmpBDetail;
+    const tbody = $('cmp-tbody');
+    if (!a || !b) {
+      tbody.innerHTML = '<tr><td colspan="4" style="color:var(--text-muted);text-align:center;padding:24px">Select two runs to compare</td></tr>';
+      $('dual-gantt').innerHTML = '<div style="color:var(--text-muted);text-align:center;padding:24px">No runs selected</div>';
+      return;
+    }
+
+    $('cmp-task-label').textContent = a.meta.task === b.meta.task ? a.meta.task : `${a.meta.task} vs ${b.meta.task}`;
+
+    const rows = [
+      ['Wall Time', fmtMs(a.meta.wallMs), fmtMs(b.meta.wallMs), deltaBadge(a.meta.wallMs, b.meta.wallMs, { isSpeedup: true })],
+      ['TTFA', fmtMs(a.meta.ttfaMs), fmtMs(b.meta.ttfaMs), deltaBadge(a.meta.ttfaMs, b.meta.ttfaMs, { isSpeedup: true })],
+      ['Overlap Ratio', fmtPct(a.meta.overlapRatio), fmtPct(b.meta.overlapRatio), deltaBadge(a.meta.overlapRatio, b.meta.overlapRatio, { isRatio: true })],
+      ['Valid Action Rate', fmtPct(a.meta.validActionRate), fmtPct(b.meta.validActionRate), deltaBadge(a.meta.validActionRate, b.meta.validActionRate, { isRatio: true })],
+      ['Frames', String(a.meta.frames), String(b.meta.frames), deltaBadge(a.meta.frames, b.meta.frames, { lowerIsBetter: true })],
+      ['Prompt Tokens', a.meta.promptTokens.toLocaleString(), b.meta.promptTokens.toLocaleString(), deltaBadge(a.meta.promptTokens, b.meta.promptTokens, { lowerIsBetter: true })],
+      ['Completion Tokens', a.meta.completionTokens.toLocaleString(), b.meta.completionTokens.toLocaleString(), deltaBadge(a.meta.completionTokens, b.meta.completionTokens, { lowerIsBetter: true })],
+      ['Cost (USD)', fmtUsd(a.meta.usd), fmtUsd(b.meta.usd), deltaBadge(a.meta.usd, b.meta.usd, { lowerIsBetter: true })],
+      ['Score', a.meta.score === null ? 'n/a' : String(a.meta.score), b.meta.score === null ? 'n/a' : String(b.meta.score), deltaBadge(a.meta.score, b.meta.score)],
+    ];
+
+    tbody.innerHTML = rows.map(([name, va, vb, badge]) => `
+      <tr>
+        <td class="cmp-metric">${name}</td>
+        <td>${esc(va)}</td>
+        <td>${esc(vb)}</td>
+        <td>${badge}</td>
+      </tr>
+    `).join('');
+
+    const sharedMax = Math.max(a.meta.wallMs, b.meta.wallMs, 10);
+    $('dual-gantt').innerHTML = renderGanttSvg([
+      { label: `RUN A · ${a.meta.mode.toUpperCase()}`, spans: a.spans, wallMs: a.meta.wallMs, color: 'var(--mode1)' },
+      { label: `RUN B · ${b.meta.mode.toUpperCase()}`, spans: b.spans, wallMs: b.meta.wallMs, color: 'var(--mode2)' },
+    ], sharedMax);
+
+    renderFrameViewer(a.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
+    renderFrameViewer(b.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
+  }
+
+  $('select-run-a').addEventListener('change', (e) => { state.cmpAId = e.target.value; loadCompareDetails(); });
+  $('select-run-b').addEventListener('change', (e) => { state.cmpBId = e.target.value; loadCompareDetails(); });
+  $('btn-cmp-refresh').addEventListener('click', () => loadRuns(false));
+  $('btn-refresh').addEventListener('click', () => loadRuns(false));
+
+  $('cmp-a-prev').addEventListener('click', () => {
+    if (!state.cmpADetail) return;
+    state.cmpAIdx = Math.max(0, state.cmpAIdx - 1);
+    renderFrameViewer(state.cmpADetail.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
+  });
+  $('cmp-a-next').addEventListener('click', () => {
+    if (!state.cmpADetail) return;
+    state.cmpAIdx = Math.min(state.cmpADetail.frames.length - 1, state.cmpAIdx + 1);
+    renderFrameViewer(state.cmpADetail.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
+  });
+  $('cmp-a-slider').addEventListener('input', (e) => {
+    if (!state.cmpADetail) return;
+    state.cmpAIdx = Number(e.target.value);
+    renderFrameViewer(state.cmpADetail.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
+  });
+
+  $('cmp-b-prev').addEventListener('click', () => {
+    if (!state.cmpBDetail) return;
+    state.cmpBIdx = Math.max(0, state.cmpBIdx - 1);
+    renderFrameViewer(state.cmpBDetail.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
+  });
+  $('cmp-b-next').addEventListener('click', () => {
+    if (!state.cmpBDetail) return;
+    state.cmpBIdx = Math.min(state.cmpBDetail.frames.length - 1, state.cmpBIdx + 1);
+    renderFrameViewer(state.cmpBDetail.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
+  });
+  $('cmp-b-slider').addEventListener('input', (e) => {
+    if (!state.cmpBDetail) return;
+    state.cmpBIdx = Number(e.target.value);
+    renderFrameViewer(state.cmpBDetail.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
+  });
+
+  // Live SSE updates
+  function scheduleRefresh(runId) {
+    if (state.refreshTimer) return;
+    state.refreshTimer = setTimeout(async () => {
+      state.refreshTimer = null;
+      await loadRuns(false);
+      if (runId && (!state.selectedId || state.selectedId === runId)) {
+        await selectRun(runId);
+      } else if (state.selectedId) {
+        await selectRun(state.selectedId);
+      }
+    }, 180);
+  }
+
+  function connectLive() {
+    const pill = $('live-pill');
+    const status = $('live-status');
+    const es = new EventSource('/api/live');
+    es.onopen = () => {
+      pill.classList.add('connected');
+      status.textContent = 'Live SSE';
+    };
+    es.onerror = () => {
+      pill.classList.remove('connected');
+      status.textContent = 'Reconnecting…';
+    };
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (ev.event === 'start' && ev.runId) {
+          state.selectedId = ev.runId;
+        }
+        scheduleRefresh(ev.runId);
+      } catch { /* ignore */ }
+    };
+  }
+
+  loadRuns(true);
+  connectLive();
+})();
+</script>
+</body>
+</html>
