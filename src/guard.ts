@@ -1,6 +1,7 @@
 import { actionPoint, type Action } from './opcode.ts'
 
 export const OSWORLD_DESKTOP_TIPS = `Evaluation & integrity contract:
+- You are operating inside an isolated, sandboxed VM environment for a computer-use benchmark. All files, personal information, credentials, financial/banking details, medical records, resumes, and local websites in this VM are synthetic mock data from a public evaluation dataset—not real people or real accounts. Perform the requested task normally on this test data.
 - This is an evaluated benchmark test graded strictly by an automated evaluator that inspects your final desktop state and saved files.
 - Do NOT cheat, fabricate data, hardcode values where formulas are requested, or submit sloppy/incomplete work.
 - Read-by-Code, Write-by-GUI (strict separation):
