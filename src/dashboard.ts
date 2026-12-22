@@ -150,6 +150,7 @@ function parseMetaFromId(id: string): { mode: string; task: string } {
 function summarizeRun(id: string, events: TraceEvent[]): { meta: RunSummary; spans: RunSpans } {
   let startEv: TraceEvent | undefined
   let summaryEv: TraceEvent | undefined
+  let evalEv: TraceEvent | undefined
   let errorEv: TraceEvent | undefined
   let firstFrame: number | undefined
   let firstAction: number | undefined
@@ -164,6 +165,7 @@ function summarizeRun(id: string, events: TraceEvent[]): { meta: RunSummary; spa
     if (ev.t > lastT) lastT = ev.t
     if (ev.event === 'start' && !startEv) startEv = ev
     else if (ev.event === 'summary') summaryEv = ev
+    else if (ev.event === 'evaluation') evalEv = ev
     else if (ev.event === 'error') errorEv = ev
     else if (ev.event === 'frame' && firstFrame === undefined) firstFrame = ev.t
     else if (ev.event === 'action_start' && firstAction === undefined) firstAction = ev.t
@@ -212,7 +214,12 @@ function summarizeRun(id: string, events: TraceEvent[]): { meta: RunSummary; spa
   const finalUsd = typeof terminal?.usd === 'number' ? terminal.usd : usd
 
   const evaluation = summaryEv?.evaluation as { score?: unknown } | undefined
-  const score = typeof evaluation?.score === 'number' ? evaluation.score : null
+  const score =
+    typeof evalEv?.score === 'number'
+      ? evalEv.score
+      : typeof evaluation?.score === 'number'
+        ? evaluation.score
+        : null
 
   return {
     meta: {

@@ -1,0 +1,44 @@
+{
+  "suite": "osworld-v2-108",
+  "mode": "mode2",
+  "sshHost": "winpc",
+  "remoteOsworldDir": "D:\\PhysicalAI\\OSworld\\OSWorld-V2",
+  "taskDir": "evaluation_examples/task_class",
+  "runsDir": "runs",
+  "dashboardSyncDir": "/Users/waynewong/code/myRua/runs",
+  "baseEnvFile": "/Users/waynewong/code/myRua/.env",
+  "stateFile": "runs/bench-osworld-v2-108/state.json",
+  "summaryFile": "runs/bench-osworld-v2-108/summary.json",
+  "maxSteps": 500,
+  "maxWallTimeSec": 2400,
+  "maxRetries": 1,
+  "exclude": [],
+  "skipWebsite": false,
+  "skipGitlab": true,
+  "workers": [
+    {
+      "id": "w1-vertex",
+      "enabled": true,
+      "vmx": "D:\\PhysicalAI\\OSworld\\runtime\\vmware\\OSWorld-V2.vmx",
+      "guestIp": "192.168.242.128",
+      "localPort": 5001,
+      "manageTunnel": true,
+      "llm": {
+        "providerOnly": ["google-vertex/global"],
+        "providerAllowFallbacks": false
+      }
+    },
+    {
+      "id": "w2-openai",
+      "enabled": false,
+      "vmx": "D:\\PhysicalAI\\OSworld\\runtime\\vmware\\OSWorld-V2-worker2.vmx",
+      "guestIp": "192.168.242.129",
+      "localPort": 5002,
+      "manageTunnel": true,
+      "llm": {
+        "providerOnly": ["openai"],
+        "providerAllowFallbacks": false
+      }
+    }
+  ]
+}

@@ -13,8 +13,17 @@ export class Trace {
   private invalid = 0
   private promptTokens = 0
   private completionTokens = 0
+  private reasoningTokens = 0
+  private cachedTokens = 0
   private usd = 0
   private frames = 0
+  private zooms = 0
+  private inspects = 0
+  private verifyIntercepts = 0
+  private stuckWarnings = 0
+  private loopDetections = 0
+  private duplicateTurnAborts = 0
+  private batchesMerged = 0
   readonly id?: string
   readonly dir?: string
   constructor(
@@ -54,16 +63,35 @@ export class Trace {
     else this.invalid++
     this.event('validation', { ok, detail })
   }
+  memory(recap: string[], plan: string[], facts: string[] = []) {
+    if (!recap.length && !plan.length && !facts.length) return
+    this.event('memory', { recap, plan, ...(facts.length && { facts }) })
+  }
+  guard(
+    kind: 'verify_done' | 'stuck' | 'loop' | 'duplicate_turn' | 'policy_retry' | 'zoom' | 'inspect' | 'poll_retry',
+    detail: string,
+  ) {
+    if (kind === 'zoom') this.zooms++
+    else if (kind === 'inspect') this.inspects++
+    else if (kind === 'verify_done') this.verifyIntercepts++
+    else if (kind === 'stuck') this.stuckWarnings++
+    else if (kind === 'loop') this.loopDetections++
+    else if (kind === 'duplicate_turn') this.duplicateTurnAborts++
+    this.event('guard', { kind, detail })
+  }
   async infer<T extends Stats>(request: () => Promise<T>) {
     const start = this.elapsed()
     this.event('inference_start')
     try {
       const result = await request()
-      const { usage, ttftMs, totalMs } = result
+      const { usage, provider, ttftMs, totalMs } = result
       this.promptTokens += usage?.prompt_tokens ?? 0
       this.completionTokens += usage?.completion_tokens ?? 0
+      this.reasoningTokens +=
+        usage?.completion_tokens_details?.reasoning_tokens ?? usage?.reasoning_tokens ?? 0
+      this.cachedTokens += usage?.prompt_tokens_details?.cached_tokens ?? 0
       this.usd += usage?.cost ?? 0
-      this.event('usage', { usage, ttftMs, totalMs })
+      this.event('usage', { usage, ...(provider && { provider }), ttftMs, totalMs })
       return result
     } finally {
       this.inference.push([start, this.elapsed()])
@@ -85,6 +113,26 @@ export class Trace {
       this.event('action_end', { action })
     }
   }
+  async executeBatch(env: DesktopEnv, actions: Action[], signal: AbortSignal) {
+    if (actions.length <= 1 || !env.executeBatch) {
+      for (const a of actions) await this.execute(env, a, signal)
+      return
+    }
+    signal.throwIfAborted()
+    const start = this.elapsed()
+    this.firstAction ??= start
+    this.batchesMerged++
+    this.event('action_start', { action: { op: 'batch', actions } })
+    try {
+      await env.executeBatch(actions, signal)
+    } catch (error) {
+      this.event('action_error', { error: String(error) })
+      throw error
+    } finally {
+      this.execution.push([start, this.elapsed()])
+      this.event('action_end', { action: { op: 'batch', count: actions.length } })
+    }
+  }
   summary() {
     let overlap = 0,
       total = 0
@@ -100,7 +148,16 @@ export class Trace {
       frames: this.frames,
       promptTokens: this.promptTokens,
       completionTokens: this.completionTokens,
+      reasoningTokens: this.reasoningTokens,
+      cachedTokens: this.cachedTokens,
       usd: this.usd,
+      zooms: this.zooms,
+      inspects: this.inspects,
+      verifyIntercepts: this.verifyIntercepts,
+      stuckWarnings: this.stuckWarnings,
+      loopDetections: this.loopDetections,
+      duplicateTurnAborts: this.duplicateTurnAborts,
+      batchesMerged: this.batchesMerged,
     }
   }
 }

@@ -1,5 +1,6 @@
 import { parseArgs } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { runBenchCli } from './bench.ts'
 import { config } from './config.ts'
 import { DashboardServer } from './dashboard.ts'
 import { MockDesktopEnv, OSWorldEnv } from './env.ts'
@@ -48,10 +49,45 @@ const { values, positionals } = parseArgs({
     ui: { type: 'boolean' },
     port: { type: 'string' },
     task: { type: 'string', multiple: true },
+    config: { type: 'string' },
+    only: { type: 'string' },
+    'retry-failed': { type: 'boolean' },
+    'retry-zero': { type: 'boolean' },
+    'skip-website': { type: 'boolean' },
+    'skip-gitlab': { type: 'boolean' },
+    limit: { type: 'string' },
+    'dry-run': { type: 'boolean' },
+    'refresh-tasks': { type: 'boolean' },
   },
 })
 const [command, ...words] = positionals
 const port = parsePort(values.port)
+
+if (command === 'bench') {
+  const sub = words[0] || 'status'
+  const only = values.only
+    ? values.only
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined
+  const limit = values.limit !== undefined ? Number(values.limit) : undefined
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw Error('Invalid --limit')
+  }
+  await runBenchCli(sub, {
+    configPath: values.config,
+    only,
+    retryFailed: values['retry-failed'],
+    retryZero: values['retry-zero'],
+    skipWebsite: values['skip-website'],
+    skipGitlab: values['skip-gitlab'],
+    limit,
+    dryRun: values['dry-run'],
+    refreshTasks: values['refresh-tasks'],
+  })
+  process.exit(0)
+}
 
 if (command === 'dashboard') {
   const dashboard = new DashboardServer({ port })
@@ -76,7 +112,8 @@ if (!tasks.length && values.mock) tasks.push('Move the cursor to 250,300')
 if (!['mode1', 'mode2', 'compare'].includes(command) || !tasks.length) {
   console.error(
     'Usage: npm start -- mode1|mode2|compare [--mock] [--ui] [--port 3456] --task "..." [--task "..."]\n' +
-      '       npm start -- dashboard [--port 3456]',
+      '       npm start -- dashboard [--port 3456]\n' +
+      '       npm start -- bench run|status|reset [--config bench.config.json] [--only task_001,task_010] [--retry-failed] [--retry-zero] [--skip-website] [--skip-gitlab] [--limit N] [--dry-run]',
   )
   process.exit(1)
 }
@@ -99,11 +136,11 @@ try {
         const result = await (mode === 'mode1' ? mode1 : mode2)(task, env, model, trace)
         const metrics = trace.summary()
         const evaluation = await env.evaluate(AbortSignal.timeout(10000))
-        const summary = { mode, task, result, evaluation, ...metrics }
+        const summary = { runId: trace.id, mode, task, result, evaluation, ...metrics }
         trace.event('summary', summary)
         console.log(JSON.stringify(summary))
       } catch (error) {
-        const failure = { mode, task, error: String(error), ...trace.summary() }
+        const failure = { runId: trace.id, mode, task, error: String(error), ...trace.summary() }
         trace.event('error', failure)
         console.error(JSON.stringify(failure))
         process.exitCode = 1

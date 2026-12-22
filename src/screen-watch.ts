@@ -2,10 +2,14 @@ import sharp from 'sharp'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { DesktopEnv, Frame } from './env.ts'
 
-export function grayscale(jpeg: Buffer) {
-  return sharp(jpeg).resize(160, 90, { fit: 'fill' }).greyscale().raw().toBuffer()
+export function grayscale(image: Buffer) {
+  return sharp(image).resize(160, 90, { fit: 'fill' }).greyscale().raw().toBuffer()
 }
-export function diff(a: Buffer, b: Buffer) {
+export function diff(
+  a: Buffer,
+  b: Buffer,
+  roi?: { x: number; y: number; width?: number; height?: number },
+) {
   const tiles = new Set<number>()
   let count = 0
   for (let i = 0; i < 14400; i++) {
@@ -17,7 +21,27 @@ export function diff(a: Buffer, b: Buffer) {
     tiles.add(Math.floor(y / 10) * 16 + Math.floor(x / 10))
   }
   const ratio = count / 14400
-  return { ratio, changed: ratio >= 0.003 || tiles.size >= 2 }
+  let roiRatio = 0
+  if (roi) {
+    const rw = roi.width ?? 1280
+    const rh = roi.height ?? 720
+    const cx = Math.round((roi.x * 160) / rw)
+    const cy = Math.round((roi.y * 90) / rh)
+    const x0 = Math.max(0, cx - 12)
+    const x1 = Math.min(159, cx + 12)
+    const y0 = Math.max(0, cy - 10)
+    const y1 = Math.min(89, cy + 10)
+    let roiCount = 0,
+      roiTotal = 0
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        roiTotal++
+        if (Math.abs(a[y * 160 + x] - b[y * 160 + x]) >= 20) roiCount++
+      }
+    }
+    roiRatio = roiTotal ? roiCount / roiTotal : 0
+  }
+  return { ratio, roiRatio, changed: ratio >= 0.003 || tiles.size >= 2 || roiRatio >= 0.015 }
 }
 export class ScreenWatcher {
   private baseline?: Buffer
@@ -26,6 +50,7 @@ export class ScreenWatcher {
   private since?: number
   private stable = 0
   private empty?: number
+  private focus?: { x: number; y: number; width?: number; height?: number }
   sent(gray: Buffer, time: number) {
     this.baseline = this.previous = gray
     this.last = time
@@ -37,12 +62,15 @@ export class ScreenWatcher {
   busy() {
     this.empty = undefined
   }
+  setFocus(point?: { x: number; y: number; width?: number; height?: number }) {
+    this.focus = point
+  }
   observe(gray: Buffer, time: number) {
-    if (!this.baseline) return { reason: 'initial', ratio: 0 }
-    const { ratio, changed } = diff(this.baseline, gray)
+    if (!this.baseline) return { reason: 'initial', ratio: 0, roiRatio: 0 }
+    const { ratio, roiRatio, changed } = diff(this.baseline, gray, this.focus)
     if (!changed) this.since = undefined
     else {
-      if (this.since === undefined || diff(this.previous!, gray).changed) this.stable = time
+      if (this.since === undefined || diff(this.previous!, gray, this.focus).changed) this.stable = time
       this.since ??= time
     }
     this.previous = gray
@@ -55,19 +83,31 @@ export class ScreenWatcher {
       (time - this.stable >= 200 || time - this.since >= 800)
     )
       reason = 'stable'
-    return { ratio, reason }
+    return { ratio, roiRatio, reason }
   }
   async poll(
     env: DesktopEnv,
     signal: AbortSignal,
     visit: (frame: Frame, gray: Buffer, state: ReturnType<ScreenWatcher['observe']>) => void,
+    onPollError?: (error: unknown, consecutive: number) => void,
   ) {
+    let failures = 0
     while (!signal.aborted) {
       const start = performance.now()
-      const frame = await env.captureScreenshot(signal)
-      const gray = await grayscale(frame.jpeg)
-      if (signal.aborted) return
-      visit(frame, gray, this.observe(gray, performance.now()))
+      try {
+        const frame = await env.captureScreenshot(signal)
+        const gray = await grayscale(frame.raw ?? frame.jpeg)
+        failures = 0
+        if (signal.aborted) return
+        visit(frame, gray, this.observe(gray, performance.now()))
+      } catch (err) {
+        if (signal.aborted) return
+        failures++
+        onPollError?.(err, failures)
+        if (failures >= 5) throw err
+        await sleep(Math.min(1500, 200 * failures), undefined, { signal })
+        continue
+      }
       await sleep(Math.max(0, 250 - performance.now() + start), undefined, { signal })
     }
   }
