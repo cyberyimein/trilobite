@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { MockDesktopEnv } from '../src/env.ts'
 import { LoopGuard } from '../src/guard.ts'
 import { mode1 } from '../src/mode1-agent.ts'
-import { mode2 } from '../src/mode2-agent.ts'
+import { mergeFacts, mode2 } from '../src/mode2-agent.ts'
 import { Trace } from '../src/trace.ts'
 
 test('tool loop feeds back errors and success', async () => {
@@ -219,4 +219,24 @@ test('LoopGuard flags zero-diff stuck streaks and repeated click loops', () => {
   const third = guard.check(false, true)
   assert.match(third.stuck ?? '', /STUCK_WARN/)
   assert.match(third.loop ?? '', /LOOP_DETECTED/)
+})
+
+test('mergeFacts preserves earlier facts, updates matching keys in place, and deduplicates', () => {
+  const step1 = mergeFacts([], [
+    '- Earned credits: 198',
+    '- Remaining English: CAES9542 (6 credits)',
+    '- Grand Total: 50050.13',
+  ])
+  const step2 = mergeFacts(step1, [
+    '- PSYC1001 1A conflicts with CAES9542',
+    '- Grand Total: 50062.93',
+    '- Earned credits: 198',
+    '- none',
+  ])
+  assert.deepEqual(step2, [
+    '- Earned credits: 198',
+    '- Remaining English: CAES9542 (6 credits)',
+    '- Grand Total: 50062.93',
+    '- PSYC1001 1A conflicts with CAES9542',
+  ])
 })

@@ -218,3 +218,43 @@ test('extractBridgePrompt and extractBridgeResult handle ConPTY ANSI and multi-p
   const parsed = extractBridgeResult(resultOut, 'mode2')
   assert.equal(parsed?.score, 0.85)
 })
+
+test('BenchStore routes policy-flagged retries away from the failing worker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bench-policy-'))
+  try {
+    const store = new BenchStore(join(dir, 'state.json'), 'osworld-v2-108', 'mode2')
+    store.syncTasks(sampleTasks().slice(0, 1))
+    const held = new Set<string>()
+    const allWorkerIds = ['w1-vertex', 'w2-openai']
+
+    const claimed = store.claimNext('w2-openai', held, { allWorkerIds })
+    assert.equal(claimed?.id, 'task_001')
+
+    store.finishTask(
+      'task_001',
+      {
+        workerId: 'w2-openai',
+        providerOnly: ['openai'],
+        startedAt: '2026-12-22T00:00:00Z',
+        finishedAt: '2026-12-22T00:00:30Z',
+        wallMs: 30000,
+        score: 0,
+        usd: 0.001,
+        frames: 7,
+        result: 'error',
+        error: 'Error: Invalid prompt: your prompt was flagged as potentially violating our usage policy',
+      },
+      1,
+      held,
+    )
+    assert.equal(store.state.tasks.task_001.status, 'pending')
+    assert.deepEqual(store.state.tasks.task_001.avoidWorkers, ['w2-openai'])
+
+    // w2-openai skips task_001 so w1-vertex picks it up instead
+    assert.equal(store.claimNext('w2-openai', held, { allWorkerIds }), null)
+    const retried = store.claimNext('w1-vertex', held, { allWorkerIds })
+    assert.equal(retried?.id, 'task_001')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

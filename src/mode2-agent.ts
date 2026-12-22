@@ -67,7 +67,7 @@ Output format for each turn:
 - verify_next: <what visual change to confirm on the next frame>
 - remaining: <short list of remaining subgoals>
 @facts
-<Compact persistent ledger of extracted task data (IDs, dates, times, locations, paths, rules, values, checklist [ ]/[x]). Keep to <= 40 concise lines; if no concrete data has been extracted yet, omit @facts or write "- none".>
+<Append or update newly extracted task data (IDs, dates, times, locations, paths, rules, values, checklist [ ]/[x]). Earlier facts are preserved automatically—you only need to write new or updated lines; omit @facts if nothing changed.>
 sync
 
 Batching & pacing rules:
@@ -80,17 +80,34 @@ Batching & pacing rules:
 ${syntax}`
 }
 
-function sanitizeFacts(lines: string[]) {
-  const out: string[] = []
-  let chars = 0
-  for (const raw of lines) {
+function factKey(line: string): string | null {
+  const m = line.match(/^[-*•]?\s*([^:：]{2,48})[:：]\s+\S/)
+  return m ? m[1].trim().toLowerCase() : null
+}
+
+export function mergeFacts(existing: string[], incoming: string[], maxLines = 60, maxChars = 6000): string[] {
+  const merged = existing.map((l) => l.trim()).filter(Boolean)
+  for (const raw of incoming) {
     const line = raw.trim()
-    if (!line) continue
-    if (out.length >= 60 || chars + line.length > 6000) break
-    out.push(line)
-    chars += line.length
+    if (!line || /^-?\s*none\.?$/i.test(line)) continue
+    const norm = line.toLowerCase()
+    if (merged.some((e) => e.toLowerCase() === norm)) continue
+    const key = factKey(line)
+    if (key) {
+      const idx = merged.findIndex((e) => factKey(e) === key)
+      if (idx >= 0) {
+        merged[idx] = line
+        continue
+      }
+    }
+    merged.push(line)
   }
-  return out
+  while (merged.length > maxLines) merged.shift()
+  let chars = merged.reduce((sum, l) => sum + l.length, 0)
+  while (merged.length > 1 && chars > maxChars) {
+    chars -= merged.shift()!.length
+  }
+  return merged
 }
 
 function buildEpisodeMemory(facts: string[], recap: string[], plan: string[], recentActions: string[]) {
@@ -217,23 +234,30 @@ export async function mode2(
       onDelta('\n')
     } catch (error) {
       const msg = String(error)
-      if (!controller.signal.aborted && turnActions.length === 0 && /usage policy|flagged|Invalid prompt/i.test(msg)) {
-        trace.guard('policy_retry', 'compacting context and sanitizing inspect output after upstream policy flag')
+      if (!controller.signal.aborted && /usage policy|flagged|Invalid prompt/i.test(msg)) {
         const memory = buildEpisodeMemory(latestFacts, latestRecap, latestPlan, epochActions)
         compactEpochMessages(messages, memory, 1)
         sanitizeLatestInspectOutput(messages)
         epochImages = 2
-        parser = new StreamingOpcodeParser(
-          latestFrame ? { width: latestFrame.width, height: latestFrame.height } : undefined,
-        )
-        output = ''
-        cleanOutput = ''
-        syncing = false
-        runawayAborted = false
-        terminal = undefined
-        turnZoom = undefined
-        await trace.infer(() => llm.chatStream(messages, { signal: streamSignal, onDelta }))
-        onDelta('\n')
+        if (turnActions.length === 0) {
+          trace.guard('policy_retry', 'compacting context and sanitizing inspect output after upstream policy flag')
+          parser = new StreamingOpcodeParser(
+            latestFrame ? { width: latestFrame.width, height: latestFrame.height } : undefined,
+          )
+          output = ''
+          cleanOutput = ''
+          syncing = false
+          runawayAborted = false
+          terminal = undefined
+          turnZoom = undefined
+          await trace.infer(() => llm.chatStream(messages, { signal: streamSignal, onDelta }))
+          onDelta('\n')
+        } else {
+          trace.guard(
+            'policy_retry',
+            `recovered from mid-stream policy flag after queueing ${turnActions.length} action(s)`,
+          )
+        }
       } else if (!controller.signal.aborted) {
         throw error
       }
@@ -241,7 +265,7 @@ export async function mode2(
     streaming = false
 
     const realFacts = parser.facts.filter((l) => !/^-?\s*none\.?$/i.test(l.trim()))
-    if (realFacts.length) latestFacts = sanitizeFacts(realFacts)
+    if (realFacts.length) latestFacts = mergeFacts(latestFacts, realFacts)
     if (parser.recap.length) latestRecap = parser.recap.slice()
     if (parser.plan.length) latestPlan = parser.plan.slice()
     trace.memory(parser.recap, parser.plan, realFacts)
@@ -291,8 +315,9 @@ export async function mode2(
       settle()
     }
 
+    const maxZooms = Math.max(40, Math.floor(config.steps / 4))
     if (terminal || step >= config.steps) finish(terminal ?? 'step limit')
-    else if (turnZoom && zoomCount < 15) pendingZoom = turnZoom
+    else if (turnZoom && zoomCount < maxZooms) pendingZoom = turnZoom
     else if ((syncing || !config.allowMidflight) && !queue.busy) settle()
     current = undefined
   }

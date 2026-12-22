@@ -87,6 +87,7 @@ export type TaskRecord = TaskMeta & {
   frames: number
   runDir?: string
   lastError?: string
+  avoidWorkers?: string[]
   attempts: TaskAttempt[]
 }
 
@@ -298,6 +299,7 @@ export class BenchStore {
         task.workerId = undefined
         task.startedAt = undefined
         task.lastError = undefined
+        task.avoidWorkers = undefined
         reset.push(id)
       }
     }
@@ -308,13 +310,19 @@ export class BenchStore {
   claimNext(
     workerId: string,
     heldResources: Set<string>,
-    options: { only?: Set<string> } = {},
+    options: { only?: Set<string>; allWorkerIds?: string[] } = {},
   ): TaskRecord | null {
     for (const id of this.state.order) {
       if (options.only && !options.only.has(id)) continue
       const task = this.state.tasks[id]
       if (!task || task.status !== 'pending') continue
       if (task.resources.some((r) => heldResources.has(r))) continue
+      if (
+        task.avoidWorkers?.includes(workerId) &&
+        options.allWorkerIds?.some((other) => !task.avoidWorkers!.includes(other))
+      ) {
+        continue
+      }
       task.status = 'running'
       task.workerId = workerId
       task.startedAt = new Date().toISOString()
@@ -350,13 +358,20 @@ export class BenchStore {
       task.status = 'done'
       task.score = attempt.score
       task.lastError = undefined
-    } else if (task.attempts.length <= maxRetries) {
-      task.status = 'pending'
-      task.lastError = attempt.error || 'missing score'
     } else {
-      task.status = 'failed'
-      task.score = attempt.score
-      task.lastError = attempt.error || 'missing score'
+      if (attempt.error && /usage policy|flagged|Invalid prompt/i.test(attempt.error)) {
+        const avoid = new Set(task.avoidWorkers ?? [])
+        avoid.add(attempt.workerId)
+        task.avoidWorkers = [...avoid]
+      }
+      if (task.attempts.length <= maxRetries) {
+        task.status = 'pending'
+        task.lastError = attempt.error || 'missing score'
+      } else {
+        task.status = 'failed'
+        task.score = attempt.score
+        task.lastError = attempt.error || 'missing score'
+      }
     }
     this.save()
   }
@@ -772,6 +787,9 @@ export async function executeTaskOnWorker(
       const parsed = extractBridgeResult(fullOut, benchConfig.mode)
       const score = parsed?.score ?? null
       const safety = parsed?.safety
+      const isTimeout = Boolean(lastError && /TimeoutError|aborted due to timeout/i.test(lastError))
+      const isFatalCrash = lastResult === 'error' && Boolean(lastError) && !isTimeout
+      if (isTimeout) lastResult = 'timeout'
       if (score === null && !lastError) {
         const tail = stripAnsi(fullOut).trim().slice(-400)
         lastError = aborted ? 'aborted' : `bridge exited (${code}) without score: ${tail}`
@@ -795,7 +813,7 @@ export async function executeTaskOnWorker(
         frames: totalFrames,
         result: lastResult,
         runDir: lastRunDir,
-        error: score === null ? lastError : undefined,
+        error: score === null || isFatalCrash ? lastError : undefined,
         ...(safety !== undefined && { safety }),
       })
     })
@@ -956,10 +974,11 @@ export async function runBenchCli(
       `[bench] Starting suite "${benchConfig.suite}" (${benchConfig.mode}) with ${activeWorkers.length} worker(s): ` +
         activeWorkers.map((w) => `${w.id}(${(w.llm?.providerOnly || []).join(',') || 'default'})`).join(', '),
     )
+    const allWorkerIds = activeWorkers.map((w) => w.id)
     const workerLoop = async (worker: WorkerConfig) => {
       while (!draining && !forceAbort) {
         if (options.limit !== undefined && startedCount >= options.limit) break
-        const task = store.claimNext(worker.id, heldResources, { only: onlySet })
+        const task = store.claimNext(worker.id, heldResources, { only: onlySet, allWorkerIds })
         if (!task) {
           if (!store.hasRunnablePending({ only: onlySet })) break
           // All remaining pending tasks are temporarily blocked by another worker's resource lock.
