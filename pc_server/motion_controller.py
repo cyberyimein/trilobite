@@ -361,6 +361,7 @@ class MotionController:
             if control_metadata:
                 trajectory.update(control_metadata)
             control = reflex.compose_control(trajectory)
+            step_start_pos = tuple(float(value) for value in backend.ee_pos_cm)
             final_position = run_step(
                 lambda intermediate=intermediate, control=control: backend.move_tcp(intermediate, control),
                 allow_sealed_completion=index == steps - 1,
@@ -370,6 +371,11 @@ class MotionController:
                     else None
                 ),
             )
+            step_cmd_cm = math.dist(step_start_pos, intermediate)
+            step_act_cm = math.dist(step_start_pos, final_position)
+            reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)
+            if reflex.locked:
+                raise MotionError(reflex.lock_reason or "HARD_STALL")
             update_hold_state()
             force_value = getattr(backend, "contact_force_n", 0.0)
             contact_force = 0.0 if force_value is None else float(force_value)

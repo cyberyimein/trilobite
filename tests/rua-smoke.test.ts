@@ -535,3 +535,43 @@ test('recordSensor deduplicates stationary identical telemetry frames while keep
   internal.recordSensor({ ...base, observationId: 6, physicsStep: 15, sensor: { ...base.sensor, holdState: 'HOLDING' }, mosaicJpegB64: Buffer.from('new-jpeg-bytes').toString('base64') })
   assert.equal(savedFrames.length, 4, 'image buffer change must save a keyframe')
 })
+
+test('run timeout aborts a hung reset and vision mode filters causalKeyframes', async () => {
+  let resetAborted = false
+  class HungResetEnv extends MockRobotEnv {
+    override async reset(_task?: string, signal?: AbortSignal) {
+      return await new Promise<never>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          resetAborted = true
+          reject(new Error('Reset aborted.'))
+        }, { once: true })
+      })
+    }
+  }
+  const agent = new RuaAgent({
+    env: new HungResetEnv(),
+    brainModel: scriptedBrain([response('TASK_DONE')]),
+    cerebellumModel: deterministicCerebellum(),
+    timeoutMs: 20,
+    terminalTimeoutMs: 30,
+    evaluationTimeoutMs: 30,
+  })
+  const result = await agent.run('Test hung reset timeout.', 'PickCube-v1')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.reason, 'run_timeout')
+  assert.equal(resetAborted, true)
+
+  const vision = new PerceptionRouter('vision')
+  vision.route({
+    episodeId: 'E-vis',
+    epoch: 1,
+    goalId: 'G1',
+    observationId: 1,
+    captureMonoMs: 500,
+    sensor: { holdState: 'HOLDING', centerDepthCm: 12.5 },
+    rawSummary: { contactForceN: 5.0 },
+  })
+  assert.equal(vision.causalKeyframes.length, 1)
+  assert.equal(vision.causalKeyframes[0].sensor.holdState, 'unknown')
+  assert.equal(vision.causalKeyframes[0].rawSummary, undefined)
+})

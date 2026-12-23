@@ -131,10 +131,15 @@ class SimulationClock:
         self._idle_fractional_steps -= steps
         advanced = 0
         for _ in range(steps):
-            if not self._record_control_step():
+            if not self._record_control_step(seal_budget=False):
                 break
             advanced += 1
-            if on_control_step is not None and on_control_step() is False:
+            step_ok = True
+            if on_control_step is not None:
+                step_ok = on_control_step() is not False
+            if self.control_steps >= self.max_control_steps:
+                self._seal("budget_exhausted")
+            if not step_ok or self.sealed:
                 break
         return advanced
 

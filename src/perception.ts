@@ -73,7 +73,7 @@ export class PerceptionRouter {
     const lastFrame = this.frames.at(-1)
     if (!lastFrame || frame.captureMonoMs - lastFrame.captureMonoMs >= this.sampleIntervalMs) {
       this.frames.push(filtered)
-      this.causalFrames.push({ ...frame, sensor: { ...frame.sensor } })
+      this.causalFrames.push(this.mode === 'oracle' ? { ...frame, sensor: { ...frame.sensor } } : filtered)
       const cutoff = frame.captureMonoMs - this.retentionMs
       while (this.frames.length > this.maxFrames || (this.frames[0] && this.frames[0].captureMonoMs < cutoff)) {
         this.frames.shift()

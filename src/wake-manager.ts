@@ -36,7 +36,7 @@ export type WakeExecutionContext = {
 export type WakeManagerOptions<T = unknown> = {
   onFreeze?: (event: WakeEvent) => void
   onPause?: (event: WakeEvent) => void
-  buildBundle: (events: WakeEvent[]) => Promise<WakeBundle> | WakeBundle
+  buildBundle: (events: WakeEvent[], signal?: AbortSignal) => Promise<WakeBundle> | WakeBundle
   onWake: (bundle: WakeBundle, context: WakeExecutionContext) => Promise<T> | T
   criticalCoalesceMs?: number
   recoveryCoalesceMs?: number
@@ -82,6 +82,7 @@ export class WakeManager<T = unknown> {
   private pending: PendingWake[] = []
   private timer?: ReturnType<typeof setTimeout>
   private flight?: Promise<void>
+  private inFlightPriority?: WakePriority
   private controller?: AbortController
   private stopped = false
   private wakeCounter = 0
@@ -124,6 +125,10 @@ export class WakeManager<T = unknown> {
       this.controller?.abort(new Error('Superseded by a critical wake.'))
     } else if (event.priority === 'P1') {
       this.options.onPause?.(event)
+      if (this.inFlightPriority === 'P2') {
+        this.wakeCounter++
+        this.controller?.abort(new Error('Superseded by a P1 wake.'))
+      }
     }
     const promise = new Promise<WakeOutcome<T>>((resolve, reject) => {
       this.pending.push({
@@ -156,11 +161,11 @@ export class WakeManager<T = unknown> {
       context.lockId === this.currentLock
   }
 
-  clearPendingNonCritical() {
+  clearPendingNonCritical(includeP1 = true) {
     if (!this.pending.length) return
     const kept: PendingWake[] = []
     for (const item of this.pending) {
-      if (item.event.priority === 'P0') kept.push(item)
+      if (item.event.priority === 'P0' || (!includeP1 && item.event.priority === 'P1')) kept.push(item)
       else item.resolve({ stale: true, generation: this.wakeCounter })
     }
     this.pending = kept
@@ -242,12 +247,18 @@ export class WakeManager<T = unknown> {
       }
     }
     const containsP0 = events.some((event) => event.priority === 'P0')
+    const batchPriority: WakePriority = containsP0
+      ? 'P0'
+      : events.some((event) => event.priority === 'P1')
+        ? 'P1'
+        : 'P2'
     if (!containsP0) this.wakeCounter++
     const generation = this.wakeCounter
     const lockGeneration = this.lockCounter
     const lockId = this.currentLock
     const controller = new AbortController()
     this.controller = controller
+    this.inFlightPriority = batchPriority
     const context: WakeExecutionContext = {
       wakeGeneration: generation,
       lockGeneration,
@@ -257,7 +268,11 @@ export class WakeManager<T = unknown> {
     }
     const work = (async () => {
       try {
-        const bundle = await this.options.buildBundle(events)
+        const bundle = await this.options.buildBundle(events, controller.signal)
+        if (controller.signal.aborted || !context.isCurrent()) {
+          for (const item of pending) item.resolve({ stale: true, generation })
+          return
+        }
         bundle.events = events
         bundle.wakeGeneration = generation
         const value = await this.options.onWake(bundle, context)
@@ -275,7 +290,10 @@ export class WakeManager<T = unknown> {
           for (const item of pending) item.reject(failure)
         }
       } finally {
-        if (this.controller === controller) this.controller = undefined
+        if (this.controller === controller) {
+          this.controller = undefined
+          this.inFlightPriority = undefined
+        }
       }
     })()
     this.flight = work

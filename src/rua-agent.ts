@@ -64,6 +64,7 @@ export class RuaAgent {
   private done = false
   private terminalStarted = false
   private terminalTransition?: Promise<void>
+  private runAbortController?: AbortController
   private finish?: (result: RuaResult) => void
   private finalResult?: RuaResult
   private latestDiagnosis?: string
@@ -94,6 +95,7 @@ export class RuaAgent {
     this.done = false
     this.terminalStarted = false
     this.terminalTransition = undefined
+    this.runAbortController = new AbortController()
     this.finalResult = undefined
     this.recentCerebellumObservations = []
     this.recoveryDenials.clear()
@@ -116,8 +118,11 @@ export class RuaAgent {
         await this.recordFinalTrace(result)
         return result
       }
-      const reset = await this.options.env.reset(environmentTask)
-      if (this.terminalStarted) {
+      const reset = await Promise.race([
+        this.options.env.reset(environmentTask, this.runAbortController.signal),
+        terminal.then(() => undefined),
+      ])
+      if (!reset || this.terminalStarted) {
         const result = await terminal
         await this.recordFinalTrace(result)
         return result
@@ -204,7 +209,7 @@ export class RuaAgent {
           this.requestWake({ code: 'ALERT_SOFT', detail: 'Unable to pause scheduler after ' + event.code + ': ' + String(error) })
         })
       },
-      buildBundle: (events) => this.buildWakeBundle(events),
+      buildBundle: (events, wakeSignal) => this.buildWakeBundle(events, wakeSignal),
       onWake: (bundle, context) => this.handleBrainWake(bundle, context),
     })
   }
@@ -324,15 +329,18 @@ export class RuaAgent {
     if (latest) void this.scheduler.onTelemetry(latest)
   }
 
-  private async buildWakeBundle(events: WakeEvent[]): Promise<WakeBundle> {
+  private async buildWakeBundle(events: WakeEvent[], wakeSignal?: AbortSignal): Promise<WakeBundle> {
     let highResSnapshot
     let snapshotError: string | undefined
+    const snapshotSignal = wakeSignal && this.runAbortController
+      ? AbortSignal.any([wakeSignal, this.runAbortController.signal])
+      : wakeSignal ?? this.runAbortController?.signal
     try {
-      highResSnapshot = await this.options.env.highResSnapshot()
+      highResSnapshot = await this.options.env.highResSnapshot(snapshotSignal)
     } catch (error) {
       snapshotError = 'High-resolution snapshot unavailable: ' + String(error)
     }
-    const latest = this.options.env.latestTelemetry ?? this.scheduler?.latestFrame
+    const latest = this.perception.latest(this.episodeId) ?? this.options.env.latestTelemetry ?? this.scheduler?.latestFrame
     const activeLockId = this.wakeManager?.activeLockId
     const latestSensor = latest?.sensor
       ? (activeLockId
@@ -481,7 +489,8 @@ export class RuaAgent {
     }
 
     if (recoveryApproved || turn.plan.queue_op === 'REPLACE_ALL' || turn.plan.queue_op === 'PREEMPT_INSERT') {
-      this.wakeManager?.clearPendingNonCritical()
+      const includeP1 = bundle.events.some((event) => event.priority === 'P0' || event.priority === 'P1')
+      this.wakeManager?.clearPendingNonCritical(includeP1)
     }
     const installed = await this.installPlan(turn.plan, recoveryApproved, context.isCurrent)
     if (!installed || !context.isCurrent() || this.goals.locked) {
@@ -736,6 +745,7 @@ export class RuaAgent {
       return { claimed: false, completion: this.terminalTransition }
     }
     this.terminalStarted = true
+    this.runAbortController?.abort(new Error('Terminal transition: ' + reason))
     if (this.goalTimer) clearTimeout(this.goalTimer)
     this.goalTimer = undefined
     if (this.recoveryRetryTimer) clearTimeout(this.recoveryRetryTimer)

@@ -206,3 +206,33 @@ test('brainMessages returns a copied array so callers cannot replace the append-
   assert.equal(brain.brainMessages[0].content, systemPrompt)
   assert.equal(brain.brainMessages.length, 2)
 })
+
+test('P1 wake immediately aborts an in-flight P2 lookahead wake', async () => {
+  let p2Aborted = false
+  let p2Started!: () => void
+  const waitP2 = new Promise<void>((resolve) => { p2Started = resolve })
+  const seenCodes: string[] = []
+  const manager = new WakeManager({
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    buildBundle: (events) => ({ ...bundle(), events }),
+    onWake: async (b, ctx) => {
+      const code = b.events[0].code
+      seenCodes.push(code)
+      if (code === 'LOOKAHEAD_REQUEST') {
+        p2Started()
+        await new Promise<void>((resolve) => {
+          ctx.signal.addEventListener('abort', () => { p2Aborted = true; resolve() }, { once: true })
+        })
+      }
+      return code
+    },
+  })
+  const p2 = manager.emit({ code: 'LOOKAHEAD_REQUEST', priority: 'P2' })
+  await waitP2
+  const p1 = manager.emit({ code: 'ALERT_SOFT', priority: 'P1' })
+  const [p2Res, p1Res] = await Promise.all([p2, p1])
+  assert.equal(p2Aborted, true)
+  assert.equal(p2Res.stale, true)
+  assert.equal(p1Res.stale, false)
+  assert.deepEqual(seenCodes, ['LOOKAHEAD_REQUEST', 'ALERT_SOFT'])
+})

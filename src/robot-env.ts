@@ -18,14 +18,14 @@ import type {
 export type SubmitResult = { receipt: ActionReceipt; telemetry: TelemetryFrame }
 export interface RobotEnv {
   readonly latestTelemetry?: TelemetryFrame
-  reset(task?: string): Promise<ResetResponse>
+  reset(task?: string, signal?: AbortSignal): Promise<ResetResponse>
   syncGoal(goal: Goal, goalSeq: number): Promise<GoalAck>
   submitOpcode(action: RobotAction): Promise<SubmitResult>
   requestRecovery(episodeId: string, requestId: string, lockId: string): Promise<RecoveryAck>
   preempt(req: PreemptRequest): Promise<PreemptAck>
-  highResSnapshot(): Promise<HighResSnapshot>
-  evaluate(): Promise<EvaluateResult>
-  health(): Promise<Record<string, unknown>>
+  highResSnapshot(signal?: AbortSignal): Promise<HighResSnapshot>
+  evaluate(signal?: AbortSignal): Promise<EvaluateResult>
+  health(signal?: AbortSignal): Promise<Record<string, unknown>>
   close(): Promise<void> | void
   subscribeTelemetry?(listener: (frame: TelemetryFrame) => void): () => void
   onReflexEvent?(listener: (event: ReflexEvent) => void): () => void
@@ -321,6 +321,13 @@ export class ManiSkillRobotEnv implements RobotEnv {
     const message = parseWire(data)
     if (!message) return
     if (message.type === 'telemetry' && typeof message.episodeId === 'string' && typeof message.observationId === 'number' && isRecord(message.sensor)) {
+      if (
+        this.latestFrame &&
+        this.latestFrame.episodeId === message.episodeId &&
+        message.observationId <= this.latestFrame.observationId
+      ) {
+        return
+      }
       this.latestFrame = message as unknown as TelemetryFrame
       this.listeners.forEach((listener) => listener(this.latestFrame!))
     } else if (message.type === 'reflex_event') {
@@ -334,11 +341,12 @@ export class ManiSkillRobotEnv implements RobotEnv {
     }
   }
 
-  async reset(task = config.maniskillTask) {
+  async reset(task = config.maniskillTask, signal?: AbortSignal) {
     if (this.closed) throw new Error('ManiSkill environment is closed.')
     const result = (await this.http('/reset', {
       method: 'POST',
       body: JSON.stringify({ task, observationMode: config.observationMode }),
+      ...(signal && { signal }),
     }))
     const normalized = normalizeResetResponse(result)
     this.episodeId = normalized.episodeId
@@ -369,7 +377,21 @@ export class ManiSkillRobotEnv implements RobotEnv {
     const receiptWait = this.waitForWireMessage((message) => matchesTerminalReceipt(action, message))
     socket.send(JSON.stringify(action))
     const receipt = await receiptWait
-    if (receipt.status === 'COMPLETED' && typeof receipt.completionObservationId !== 'number') {
+    if (receipt.status !== 'COMPLETED') {
+      const fallbackFrame: TelemetryFrame = this.latestFrame ?? {
+        episodeId: action.episodeId,
+        epoch: action.epoch,
+        goalId: action.goalId,
+        observationId: action.observationId,
+        captureMonoMs: performance.now(),
+        sensor: {},
+      }
+      return {
+        receipt: receipt as unknown as ActionReceipt,
+        telemetry: fallbackFrame,
+      }
+    }
+    if (typeof receipt.completionObservationId !== 'number') {
       throw new Error('Completed receipt is missing completionObservationId.')
     }
     const completionObservationId = typeof receipt.completionObservationId === 'number'
@@ -436,16 +458,16 @@ export class ManiSkillRobotEnv implements RobotEnv {
     return (await response) as unknown as PreemptAck
   }
 
-  async highResSnapshot() {
-    return normalizeHighResSnapshot(await this.http('/snapshot/highres'))
+  async highResSnapshot(signal?: AbortSignal) {
+    return normalizeHighResSnapshot(await this.http('/snapshot/highres', signal ? { signal } : undefined))
   }
 
-  async evaluate() {
-    return normalizeEvaluateResult(await this.http('/evaluate', { method: 'POST', body: '{}' }))
+  async evaluate(signal?: AbortSignal) {
+    return normalizeEvaluateResult(await this.http('/evaluate', { method: 'POST', body: '{}', ...(signal && { signal }) }))
   }
 
-  async health() {
-    return (await this.http('/health')) as Record<string, unknown>
+  async health(signal?: AbortSignal) {
+    return (await this.http('/health', signal ? { signal } : undefined)) as Record<string, unknown>
   }
 
   subscribeTelemetry(listener: (frame: TelemetryFrame) => void) {

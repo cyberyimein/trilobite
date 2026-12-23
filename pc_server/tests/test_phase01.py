@@ -1272,5 +1272,28 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertEqual(obs_bump["sensor"]["contactState"], "SOFT_TOUCH")
         self.assertEqual(obs_bump["sensor"]["contactDir"], "right")
 
+    def test_p1_realtime_final_idle_step_and_unevaluated_reset_guard(self):
+        # P1-16: 1-step real_time clock must invoke on_control_step before sealing
+        clock = SimulationClock(mode="real_time", control_hz=20.0, max_control_steps=1)
+        clock.reset()
+        calls = []
+        steps = clock.advance_wall_time(50.0, on_control_step=lambda: (calls.append(clock.sealed) or True))
+        self.assertEqual(steps, 1)
+        self.assertEqual(calls, [False])
+        self.assertTrue(clock.sealed)
+
+        # P1-17: ActionExecutor.reset() refuses unevaluated sealed episode before mutating task
+        backend = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=1))
+        executor = ActionExecutor(backend)
+        executor.reset(task="PickCube-v1")
+        backend.clock.step_control()
+        self.assertTrue(backend.clock.sealed)
+        with self.assertRaisesRegex(RuntimeError, "evaluated"):
+            executor.reset(task="StackCube-v1")
+        self.assertEqual(backend.task, "PickCube-v1")
+        executor.evaluate()
+        executor.reset(task="StackCube-v1")
+        self.assertEqual(backend.task, "StackCube-v1")
+
 if __name__ == "__main__":
     unittest.main()

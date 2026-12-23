@@ -213,6 +213,8 @@ def _mosaic_jpeg_b64(
     observation: dict[str, Any],
     sensor: dict[str, Any] | None = None,
     raw_observation: dict[str, Any] | None = None,
+    *,
+    show_hud: bool = True,
 ) -> str:
     """Build a 512x256 wrist/base mosaic with projected TCP crosshair and compact HUD; fallback to tiny JPEG."""
     views = observation.get("cameraViews") or {}
@@ -253,7 +255,7 @@ def _mosaic_jpeg_b64(
             canvas = Image.new("RGB", (tile_w * len(images), tile_h), (24, 24, 24))
             for index, image in enumerate(images):
                 canvas.paste(image, (index * tile_w, 0))
-            if isinstance(sensor, dict):
+            if show_hud and isinstance(sensor, dict):
                 hud = ImageDraw.Draw(canvas)
                 ee_pos = sensor.get("eePosCm")
                 z_str = f"{ee_pos[2]:.1f}" if isinstance(ee_pos, (list, tuple)) and len(ee_pos) >= 3 and isinstance(ee_pos[2], (int, float)) else "?"
@@ -293,9 +295,13 @@ def build_telemetry_message(
     }
     for key, default in sensor_defaults.items():
         sensor.setdefault(key, default)
-    hold_state = executor.reflex.hold_state.value
-    hold_profile = executor.reflex.hold_profile
-    locked = bool(executor.reflex.locked)
+    raw_dict = observation if isinstance(observation, dict) else {}
+    hold_state = str(raw_dict.get("_snapshotHoldState", executor.reflex.hold_state.value))
+    hold_profile = str(raw_dict.get("_snapshotHoldProfile", executor.reflex.hold_profile))
+    locked = bool(raw_dict.get("_snapshotLocked", executor.reflex.locked))
+    lock_id = raw_dict.get("_snapshotLockId", executor.reflex.lock_id)
+    snap_epoch = raw_dict.get("_snapshotEpoch", executor.active_epoch)
+    snap_goal_id = raw_dict.get("_snapshotGoalId", executor.active_goal_id or "")
     active_reflexes = sensor.get("activeReflexes")
     active_reflexes = list(active_reflexes) if isinstance(active_reflexes, list) else []
     if hold_state in {"HOLDING", "SLIP_COMPENSATING"}:
@@ -333,32 +339,37 @@ def build_telemetry_message(
     if executor.active_constraints.get("keepLevel") and "KEEP_LEVEL" not in active_reflexes:
         active_reflexes.append("KEEP_LEVEL")
     sensor.update({
-        "holdState": hold_state,
-        "holdProfile": hold_profile,
+        "holdState": "unknown" if mode == "vision" else hold_state,
+        "holdProfile": "unknown" if mode == "vision" else hold_profile,
         "reflexLocked": locked,
-        "lockId": executor.reflex.lock_id,
+        "lockId": lock_id,
         "forceCalibrationVerified": executor.reflex.force_calibration_verified,
         "degradedMode": executor.reflex.degraded_mode,
         "reflexState": executor.reflex.get_state(),
         "reflexMetrics": executor.reflex.get_metrics(),
-        "activeReflexes": active_reflexes,
+        "activeReflexes": [] if mode == "vision" else active_reflexes,
         "motionState": "RUNNING" if executor._active_action_context is not None else "IDLE",
         "wsWarn": "REFLEX_LOCKED" if locked else sensor.get("wsWarn", "none"),
-        "minJointMargin": min_joint_margin,
-        "objReliefCm": obj_relief,
-        "signals": signals,
+        "minJointMargin": "unknown" if mode == "vision" else min_joint_margin,
+        "objReliefCm": "unknown" if mode == "vision" else obj_relief,
+        "signals": [] if mode == "vision" else signals,
     })
     frame: dict[str, Any] = {
         "type": message_type,
-        "episodeId": executor.episode_id,
-        "epoch": executor.active_epoch,
-        "goalId": executor.active_goal_id or "",
+        "episodeId": wire.get("episodeId", executor.episode_id),
+        "epoch": snap_epoch,
+        "goalId": snap_goal_id,
         "observationId": wire.get("observationId", 0),
         "captureMonoMs": wire.get("captureMonoMs", executor.backend.clock.capture_mono_ms()),
         "physicsStep": wire.get("physicsStep", executor.backend.clock.physics_steps),
         "sensor": sensor,
         "reflexMetrics": executor.reflex.get_metrics(),
-        "mosaicJpegB64": _mosaic_jpeg_b64(observation or wire, sensor=sensor, raw_observation=observation),
+        "mosaicJpegB64": _mosaic_jpeg_b64(
+            observation or wire,
+            sensor=sensor,
+            raw_observation=observation,
+            show_hud=(mode != "vision"),
+        ),
     }
     if mode == "oracle" and "rawSummary" in wire:
         frame["rawSummary"] = wire["rawSummary"]
@@ -655,7 +666,7 @@ def create_app(
 
     @app.post("/evaluate", dependencies=auth_dependencies)
     async def evaluate_endpoint() -> dict[str, Any]:
-        result = await asyncio.to_thread(service.backend.evaluate)
+        result = await asyncio.to_thread(service.evaluate)
         return normalize_evaluate(result, service.backend.clock.snapshot())
 
     @app.get("/health", dependencies=auth_dependencies)
@@ -674,6 +685,7 @@ def create_app(
             return
         await socket.accept()
         connection_id = uuid.uuid4().hex
+        conn_buffer = LatestFrameBuffer()
         service.register_session(connection_id)
         opcode_tail: asyncio.Task[Any] | None = None
         background_tasks: set[asyncio.Task[Any]] = set()
@@ -701,11 +713,11 @@ def create_app(
                 else:
                     receipt = await submit_opcode_nonblocking(service, payload)
                 if receipt.get("type") == "receipt" and receipt.get("status") not in TERMINAL_STATUSES:
-                    buffer.publish_priority(opcode_ack(payload))
+                    conn_buffer.publish_priority(opcode_ack(payload))
                 else:
-                    buffer.publish_priority(receipt)
+                    conn_buffer.publish_priority(receipt)
                 observation = await asyncio.to_thread(service.capture_observation)
-                buffer.publish_telemetry(build_telemetry_message(service, observation))
+                conn_buffer.publish_telemetry(build_telemetry_message(service, observation))
             finally:
                 pending_opcodes[:] = [item for item in pending_opcodes if item[1] is not cancel_event]
 
@@ -726,17 +738,17 @@ def create_app(
             result = await asyncio.to_thread(callable_value, *arguments)
             if message_type == "preempt_ack":
                 result = {"type": "preempt_ack", "cancelled": bool(result), **(response_fields or {})}
-            buffer.publish_priority(result)
+            conn_buffer.publish_priority(result)
             if message_type == "goal_ack" and result.get("episodeId") == service.episode_id and result.get("goalId") == service.active_goal_id:
                 observation = await asyncio.to_thread(service.capture_observation)
-                buffer.publish_telemetry(build_telemetry_message(service, observation))
+                conn_buffer.publish_telemetry(build_telemetry_message(service, observation))
 
         try:
             while True:
                 try:
                     payload = await asyncio.wait_for(socket.receive_json(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    queued = buffer.pop()
+                    queued = conn_buffer.pop() or buffer.pop()
                     if queued:
                         await socket.send_json(queued)
                     continue
@@ -814,7 +826,7 @@ def create_app(
                     buffer.publish_priority(event)
                 await socket.send_json(response)
                 while True:
-                    queued = buffer.pop()
+                    queued = conn_buffer.pop() or buffer.pop()
                     if queued is None:
                         break
                     if queued != response:

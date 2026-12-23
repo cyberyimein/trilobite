@@ -101,6 +101,8 @@ class ActionExecutor:
 
     def reset(self, episode_id: str | None = None, seed: int | None = None, **options: Any) -> dict[str, Any]:
         with self._lock:
+            if self.backend.clock.sealed and not getattr(self.backend.clock, "_evaluated", True):
+                raise RuntimeError("sealed episode must be evaluated before reset")
             next_episode_id = f"episode-{uuid.uuid4().hex}"
             while next_episode_id in self._used_episode_ids:
                 next_episode_id = f"episode-{uuid.uuid4().hex}"
@@ -178,11 +180,31 @@ class ActionExecutor:
         with self._lock:
             request_id = str(request_id)
             if not self._is_strict_integer(epoch) or not self._is_strict_integer(goal_seq):
-                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "invalid_goal_version"}
+                return {
+                    "type": "goal_ack",
+                    "requestId": request_id,
+                    "episodeId": str(episode_id),
+                    "epoch": epoch,
+                    "goalSeq": goal_seq,
+                    "goalId": str(goal_id),
+                    "locked": self.reflex.locked,
+                    "status": "FAILED",
+                    "note": "invalid_goal_version",
+                }
             parsed_epoch = epoch
             parsed_goal_seq = goal_seq
             if constraints is not None and not isinstance(constraints, dict):
-                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "invalid_constraints"}
+                return {
+                    "type": "goal_ack",
+                    "requestId": request_id,
+                    "episodeId": str(episode_id),
+                    "epoch": parsed_epoch,
+                    "goalSeq": parsed_goal_seq,
+                    "goalId": str(goal_id),
+                    "locked": self.reflex.locked,
+                    "status": "FAILED",
+                    "note": "invalid_constraints",
+                }
             payload = {
                 "episodeId": str(episode_id),
                 "epoch": parsed_epoch,
@@ -490,11 +512,22 @@ class ActionExecutor:
     def capture_observation(self) -> dict[str, Any]:
         with self._lock:
             observation = self.backend.capture_observation()
+            if isinstance(observation, dict):
+                observation["_snapshotEpoch"] = self.active_epoch
+                observation["_snapshotGoalId"] = self.active_goal_id or ""
+                observation["_snapshotHoldState"] = self.reflex.hold_state.value
+                observation["_snapshotHoldProfile"] = self.reflex.hold_profile
+                observation["_snapshotLocked"] = bool(self.reflex.locked)
+                observation["_snapshotLockId"] = self.reflex.lock_id
             self.last_observation = observation
             if self.reflex.locked and self.reflex.lock_id is not None:
                 self._post_lock_id = self.reflex.lock_id
                 self._post_lock_observation_id = observation["observationId"]
             return observation
+
+    def evaluate(self) -> dict[str, Any]:
+        with self._lock:
+            return self.backend.evaluate()
 
     def queue_opcode(self, command: dict[str, Any]) -> dict[str, Any]:
         """Queue an opcode for a later interruptible execution boundary."""
@@ -947,6 +980,7 @@ class ActionExecutor:
             "reflexState": self.reflex.get_state(),
             "reflexMetrics": self.reflex.get_metrics(),
             "pendingActions": len(self._queued_actions),
+            "activeAction": self._active_action_context is not None,
             "backend": self.backend_mode,
             "reflexMode": "control_step_baseline",
             "clock": self.backend.clock.snapshot(),

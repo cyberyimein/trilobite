@@ -283,6 +283,11 @@ export class DecisionScheduler {
     let goal = queue.activeGoal
     if (!goal || frame.episodeId !== queue.episodeId || frame.epoch !== queue.epoch) return
     if (frame.goalId && frame.goalId !== goal.goalId) return
+    if (!queue.goalAcked || queue.locked || this.reflexFrozen) return
+    if (frame.sensor.reflexLocked === true) {
+      this.reflexFrozen = true
+      return
+    }
 
     if (this.canVerify(goal, frame)) {
       const next = queue.advance(frame.observationId)
@@ -311,13 +316,8 @@ export class DecisionScheduler {
       if (!queue.goalAcked || queue.locked) return
     }
 
-    if (!queue.goalAcked || queue.locked || this.reflexFrozen) return
     if (frame.epoch !== goal.epoch || (frame.goalId && frame.goalId !== goal.goalId)) return
     if (this.lastVisualVerificationObservationId === frame.observationId) return
-    if (frame.sensor.reflexLocked === true) {
-      this.reflexFrozen = true
-      return
-    }
     if (frame.sensor.holdState === 'CLOSING' || frame.sensor.holdState === 'SLIP_COMPENSATING') return
     if (
       this.pendingVisualDone && this.pendingVisualGoalId === goal.goalId && this.lastReceipt &&
@@ -547,6 +547,7 @@ export class DecisionScheduler {
 
   private completeVisualVerification(goal: Goal, frame: TelemetryFrame, receipt?: ActionReceipt) {
     if (!this.pendingVisualDone || this.pendingVisualGoalId !== goal.goalId) return
+    if (this.reflexFrozen || this.options.goals.locked || frame.sensor.reflexLocked === true) return
     if (receipt && !this.visualReceiptFrameMatches(receipt, frame)) return
     this.pendingVisualDone = false
     this.pendingVisualGoalId = undefined
