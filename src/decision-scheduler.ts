@@ -1,0 +1,651 @@
+import { GoalQueue, evaluateSuccessChecks } from './goal-queue.ts'
+import type { Cerebellum, CerebellumTurn } from './cerebellum.ts'
+import type { PerceptionRouter } from './perception.ts'
+import type { RobotEnv } from './robot-env.ts'
+import type { ActionReceipt, Goal, PreemptAck, PreemptRequest, ReflexEvent, RobotAction, TelemetryFrame } from './robot-types.ts'
+
+type SchedulerOptions = {
+  goals: GoalQueue
+  perception: PerceptionRouter
+  cerebellum: Cerebellum
+  env: RobotEnv
+  actionValidForMs?: number
+  maxEmptyGripRetries?: number
+  waitTimeoutMs?: number
+  p1Threshold?: number
+  onEscalate?: (reason: string, detail?: string) => void
+  onP1Escalation?: (reason: string, detail?: string) => void
+  onAlert?: (reason: string, detail?: string) => void
+  onReflexObserved?: (event: ReflexEvent) => void
+  onCriticalReflex?: (event: ReflexEvent) => void
+  inferCerebellum?: (request: () => Promise<CerebellumTurn>, frame: TelemetryFrame) => Promise<CerebellumTurn>
+  onVisualVerify?: (goal: Goal, frame: TelemetryFrame, receipt?: ActionReceipt) => void
+  onPlanCompleted?: (frame: TelemetryFrame) => void
+  onActionSubmitFailed?: (action: RobotAction, before: TelemetryFrame, error: unknown) => void
+  onActionCompleted?: (action: RobotAction, receipt: ActionReceipt, before: TelemetryFrame, after: TelemetryFrame) => void
+  onCerebellumResult?: (result: { parseFailure: boolean; noAction: boolean; observation?: string; observationMissing?: boolean }) => void
+  onGoalActivated?: (goal?: Goal, meta?: { advanced?: boolean }) => void
+}
+
+export class DecisionScheduler {
+  private flight?: Promise<void>
+  private coalesced?: TelemetryFrame
+  private nextActionId = 1
+  private batchSeq = 0
+  private lastReceipt?: ActionReceipt
+  private lastAction?: RobotAction
+  private lastActionFrame?: TelemetryFrame
+  private activeBatchId?: string
+  private pendingVisualDone = false
+  private pendingVisualGoalId?: string
+  private lastVisualVerificationObservationId?: number
+  private reflexFrozen = false
+  private dispatchGeneration = 0
+  private cerebellumAbortController?: AbortController
+  private dependentActionInFlight = false
+  private noActionStreak = 0
+  private parseErrorStreak = 0
+  private p1Escalated = false
+  private waitingObservationId?: number
+  private waitingSignature?: string
+  private waitingTimer?: ReturnType<typeof setTimeout>
+  private emptyGripAttempts = 0
+  private lastEmptyReceiptId = -1
+  private stopped = false
+  private readonly unsubscribe?: () => void
+  private readonly unsubscribeReflex?: () => void
+  latestFrame?: TelemetryFrame
+  lastActionObservationId?: number
+
+  constructor(private options: SchedulerOptions) {
+    this.unsubscribe = options.env.subscribeTelemetry?.((frame) => {
+      void this.onTelemetry(frame)
+    })
+    this.unsubscribeReflex = options.env.onReflexEvent?.((event) => this.onReflexEvent(event))
+  }
+
+  get busy() {
+    return !!this.flight
+  }
+
+  get isStopped() {
+    return this.stopped
+  }
+
+  get pendingDependentAction() {
+    return this.dependentActionInFlight
+  }
+
+  get counters() {
+    return { noActionStreak: this.noActionStreak, parseErrorStreak: this.parseErrorStreak, emptyGripAttempts: this.emptyGripAttempts }
+  }
+
+  async onTelemetry(frame: TelemetryFrame) {
+    if (this.stopped) return
+    const accepted = this.options.perception.route(frame)
+    if (!accepted) return
+    this.latestFrame = accepted
+    if (this.flight) {
+      this.coalesced = accepted
+      return
+    }
+    this.flight = this.drainFlight(accepted)
+    try {
+      await this.flight
+    } finally {
+      this.flight = undefined
+    }
+  }
+
+  async idle() {
+    while (this.flight) await this.flight
+  }
+
+  stop() {
+    this.stopped = true
+    this.cerebellumAbortController?.abort()
+    if (this.waitingTimer) clearTimeout(this.waitingTimer)
+    this.unsubscribe?.()
+    this.unsubscribeReflex?.()
+  }
+
+  async preemptActive(reason = 'goal_preempted'): Promise<PreemptAck | undefined> {
+    this.dispatchGeneration++
+    this.cerebellumAbortController?.abort()
+    const goal = this.options.goals.activeGoal
+    if (!goal) return undefined
+    return this.options.env.preempt({
+      episodeId: this.options.goals.episodeId,
+      epoch: goal.epoch,
+      goalId: goal.goalId,
+      ...(this.activeBatchId && { batchId: this.activeBatchId }),
+      reason,
+    })
+  }
+
+  async freeze(reason = 'critical_event') {
+    this.reflexFrozen = true
+    return this.preemptActive(reason)
+  }
+
+  async resume(isCurrent: () => boolean = () => true) {
+    return this.syncActiveGoal(isCurrent)
+  }
+
+  async appendGoals(goals: Goal[], isCurrent: () => boolean = () => true) {
+    if (!isCurrent()) return false
+    const queue = this.options.goals
+    const snapshot = queue.snapshot()
+    const hadActive = !!queue.activeGoal
+    queue.append(goals)
+    const installEpoch = queue.epoch
+    let accepted = true
+    const needsSync = !hadActive || !queue.goalAcked || this.reflexFrozen
+    if (needsSync) accepted = await this.syncActiveGoal(isCurrent)
+    if (!isCurrent()) {
+      if (needsSync) queue.abandonInstall(installEpoch, queue.goalSeq)
+      else queue.restore(snapshot)
+      this.clearGoalState()
+      return false
+    }
+    if (!accepted) {
+      queue.restore(snapshot)
+      this.clearGoalState()
+      return false
+    }
+    return true
+  }
+
+  async activateCurrentGoal() {
+    return this.syncActiveGoal()
+  }
+
+  async replaceGoals(goals: Goal[], newEpoch: number, isCurrent: () => boolean = () => true) {
+    if (!isCurrent()) return false
+    const queue = this.options.goals
+    const snapshot = queue.snapshot()
+    await this.preemptActive('goal_replaced')
+    if (!isCurrent()) return false
+    if (!queue.replaceAll(goals, newEpoch)) return false
+    const installEpoch = queue.epoch
+    const accepted = await this.syncActiveGoal(isCurrent)
+    if (!isCurrent()) {
+      queue.abandonInstall(installEpoch, queue.goalSeq)
+      this.clearGoalState()
+      return false
+    }
+    if (!accepted) {
+      queue.restore(snapshot)
+      this.clearGoalState()
+      return false
+    }
+    return true
+  }
+
+  async preemptInsert(goals: Goal[], newEpoch: number, isCurrent: () => boolean = () => true) {
+    if (!isCurrent()) return false
+    const queue = this.options.goals
+    const snapshot = queue.snapshot()
+    await this.preemptActive('goal_preempted')
+    if (!isCurrent()) return false
+    if (!queue.preemptInsert(goals, newEpoch)) return false
+    const installEpoch = queue.epoch
+    const accepted = await this.syncActiveGoal(isCurrent)
+    if (!isCurrent()) {
+      queue.abandonInstall(installEpoch, queue.goalSeq)
+      this.clearGoalState()
+      return false
+    }
+    if (!accepted) {
+      queue.restore(snapshot)
+      this.clearGoalState()
+      return false
+    }
+    return true
+  }
+
+  async requestRecovery(requestId: string, lockId: string) {
+    const ack = await this.options.env.requestRecovery(this.options.goals.episodeId, requestId, lockId)
+    if (ack.approved && !ack.locked) {
+      const queue = this.options.goals
+      const current = queue.activeGoal
+      if (current) {
+        const nextEpoch = queue.epoch + 1
+        queue.replaceAll([{ ...current, epoch: nextEpoch }, ...queue.pending], nextEpoch)
+        await this.syncActiveGoal()
+      } else {
+        this.reflexFrozen = false
+      }
+    }
+    return ack
+  }
+
+  private async syncActiveGoal(isCurrent: () => boolean = () => true, advanced = false) {
+    if (!isCurrent()) return false
+    const goal = this.options.goals.activeGoal
+    this.options.onGoalActivated?.(goal, { advanced })
+    this.clearGoalState()
+    if (!goal) return true
+    try {
+      const ack = await this.options.env.syncGoal(goal, this.options.goals.goalSeq)
+      if (!isCurrent()) return false
+      const accepted = this.options.goals.markGoalAck(ack)
+      if (accepted) {
+        this.reflexFrozen = ack.locked
+        const latest = this.options.env.latestTelemetry
+        if (latest) await this.onTelemetry(latest)
+      }
+      return accepted && isCurrent()
+    } catch (error) {
+      this.escalate('goal_sync_failed', String(error))
+      return false
+    }
+  }
+
+  private onReflexEvent(event: ReflexEvent) {
+    if (event.episodeId !== this.options.goals.episodeId) return
+    this.options.onReflexObserved?.(event)
+    if (event.severity !== 'CRITICAL' && event.locked !== true) return
+    this.reflexFrozen = true
+    this.dispatchGeneration++
+    this.cerebellumAbortController?.abort()
+    this.options.onCriticalReflex?.(event)
+  }
+
+  private dispatchIsCurrent(epoch: number, goalId: string, generation: number) {
+    const queue = this.options.goals
+    return !this.reflexFrozen && this.dispatchGeneration === generation &&
+      queue.epoch === epoch && queue.activeGoal?.goalId === goalId
+  }
+
+  private async drainFrom(first: TelemetryFrame) {
+    let frame: TelemetryFrame | undefined = first
+    while (frame) {
+      this.coalesced = undefined
+      await this.process(frame)
+      frame = this.coalesced
+    }
+  }
+
+  private async drainFlight(first: TelemetryFrame) {
+    let current = this.drainFrom(first)
+    for (;;) {
+      await current
+      const next = this.coalesced
+      this.coalesced = undefined
+      if (!next) return
+      current = this.drainFrom(next)
+    }
+  }
+
+  private async process(frame: TelemetryFrame) {
+    const queue = this.options.goals
+    let goal = queue.activeGoal
+    if (!goal || frame.episodeId !== queue.episodeId || frame.epoch !== queue.epoch) return
+    if (frame.goalId && frame.goalId !== goal.goalId) return
+
+    if (this.canVerify(goal, frame)) {
+      const next = queue.advance(frame.observationId)
+      this.clearGoalState()
+      if (!next) {
+        this.options.onPlanCompleted?.(frame)
+        return
+      }
+      goal = next
+      try {
+        const ack = await this.options.env.syncGoal(next, queue.goalSeq)
+        queue.markGoalAck(ack)
+        if (queue.goalAcked && !queue.locked) this.options.onGoalActivated?.(next, { advanced: true })
+        const latest = this.options.env.latestTelemetry
+        if (latest) {
+          const accepted = this.options.perception.route(latest)
+          if (accepted) {
+            this.latestFrame = accepted
+            this.coalesced = this.newerOf(this.coalesced, accepted)
+          }
+        }
+      } catch (error) {
+        this.escalate('goal_sync_failed', String(error))
+        return
+      }
+      if (!queue.goalAcked || queue.locked) return
+    }
+
+    if (!queue.goalAcked || queue.locked || this.reflexFrozen) return
+    if (frame.epoch !== goal.epoch || (frame.goalId && frame.goalId !== goal.goalId)) return
+    if (this.lastVisualVerificationObservationId === frame.observationId) return
+    if (frame.sensor.reflexLocked === true) {
+      this.reflexFrozen = true
+      return
+    }
+    if (frame.sensor.holdState === 'CLOSING' || frame.sensor.holdState === 'SLIP_COMPENSATING') return
+    if (
+      this.pendingVisualDone && this.pendingVisualGoalId === goal.goalId && this.lastReceipt &&
+      this.lastReceipt.status === 'COMPLETED' && this.visualReceiptFrameMatches(this.lastReceipt, frame)
+    ) {
+      this.completeVisualVerification(goal, frame, this.lastReceipt)
+      return
+    }
+    if (this.dependentActionInFlight) return
+    if (this.lastActionObservationId !== undefined && frame.observationId <= this.lastActionObservationId) return
+    if (this.waitingObservationId !== undefined) {
+      if (frame.observationId <= this.waitingObservationId || this.waitingSignature === this.waitSignature(frame)) return
+      this.waitingObservationId = undefined
+      this.waitingSignature = undefined
+      if (this.waitingTimer) clearTimeout(this.waitingTimer)
+      this.waitingTimer = undefined
+    }
+    if (this.handleEmptyGrip(goal, frame)) return
+
+    const capturedEpoch = queue.epoch
+    const capturedGoalId = goal.goalId
+    const capturedGeneration = this.dispatchGeneration
+    const abortController = new AbortController()
+    this.cerebellumAbortController = abortController
+    let batchId: string | undefined
+    let completedAllActions = true
+    let previousId: number | undefined
+    let actionFrame = frame
+    let streamedCount = 0
+    let streamChain: Promise<void> = Promise.resolve()
+
+    const executeOne = async (parsed: CerebellumTurn['actions'][number]) => {
+      if (!completedAllActions || abortController.signal.aborted || !this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
+        completedAllActions = false
+        return
+      }
+      if (!batchId) {
+        this.batchSeq++
+        batchId = goal.epoch + '-' + queue.goalSeq + '-' + this.batchSeq
+        this.activeBatchId = batchId
+      }
+      const action: RobotAction = {
+        type: 'opcode',
+        episodeId: queue.episodeId,
+        epoch: goal.epoch,
+        goalId: goal.goalId,
+        batchId,
+        id: this.nextActionId++,
+        observationId: actionFrame.observationId,
+        validForMs: this.options.actionValidForMs ?? 900,
+        dependsOn: previousId === undefined ? [] : [previousId],
+        ...(this.requiresHolding(goal, parsed.op, parsed.args) && { requires: { holdState: 'HOLDING' as const } }),
+        op: parsed.op,
+        args: parsed.args,
+      }
+      this.dependentActionInFlight = action.dependsOn.length > 0
+      let result
+      try {
+        result = await this.options.env.submitOpcode(action)
+      } catch (error) {
+        this.dependentActionInFlight = false
+        completedAllActions = false
+        this.options.onActionSubmitFailed?.(action, actionFrame, error)
+        this.escalate('opcode_submit_failed', String(error))
+        return
+      }
+      this.dependentActionInFlight = false
+      this.lastReceipt = result.receipt
+      this.lastAction = action
+      this.lastActionFrame = actionFrame
+      this.lastActionObservationId = action.observationId
+      this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry)
+      previousId = action.id
+      this.coalesced = this.newerOf(this.coalesced, this.options.perception.route(result.telemetry))
+      actionFrame = this.coalesced ?? result.telemetry
+      if (result.receipt.status !== 'COMPLETED') {
+        completedAllActions = false
+        return
+      }
+      if (
+        result.telemetry.sensor.reflexLocked === true ||
+        result.telemetry.sensor.holdState === 'CLOSING' ||
+        result.telemetry.sensor.holdState === 'SLIP_COMPENSATING' ||
+        result.telemetry.sensor.holdState === 'EMPTY' ||
+        result.receipt.note === 'STEP_CLAMPED' ||
+        result.receipt.note === 'WORKSPACE_CLAMPED' ||
+        result.receipt.note === 'CONTACT_STOP'
+      ) {
+        completedAllActions = false
+      }
+    }
+
+    let turn: CerebellumTurn
+    try {
+      const request = () =>
+        this.options.cerebellum.run(goal, frame, abortController.signal, {
+          onAction: (parsed) => {
+            streamedCount++
+            streamChain = streamChain.then(() => executeOne(parsed))
+          },
+        })
+      turn = this.options.inferCerebellum
+        ? await this.options.inferCerebellum(request, frame)
+        : await request()
+    } catch (error) {
+      await streamChain
+      this.activeBatchId = undefined
+      if (abortController.signal.aborted || !this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) return
+      this.parseErrorStreak++
+      this.escalateAfterStreak('cerebellum_error', String(error))
+      return
+    } finally {
+      if (this.cerebellumAbortController === abortController) this.cerebellumAbortController = undefined
+    }
+    if (abortController.signal.aborted || !this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
+      await streamChain
+      this.activeBatchId = undefined
+      return
+    }
+    if (turn.ambiguityError) {
+      await streamChain
+      this.activeBatchId = undefined
+      this.recordNoAction()
+      this.parseErrorStreak++
+      this.options.onCerebellumResult?.({ parseFailure: true, noAction: true, observationMissing: turn.observationMissing })
+      this.escalateAfterStreak('ambiguous_cerebellum_output', turn.ambiguityError)
+      return
+    }
+    if (turn.errors.length) {
+      this.parseErrorStreak++
+      this.escalateAfterStreak('cerebellum_parse_error', turn.errors.join(' '))
+    } else {
+      this.parseErrorStreak = 0
+      if (!turn.noAction) this.p1Escalated = false
+    }
+    this.options.onCerebellumResult?.({
+      parseFailure: turn.errors.length > 0,
+      noAction: turn.noAction,
+      observation: turn.observation,
+      observationMissing: turn.observationMissing,
+    })
+    if (turn.control === 'alert') {
+      await streamChain
+      this.activeBatchId = undefined
+      this.escalate(turn.alertReason || 'unspecified_alert')
+      return
+    }
+    if (turn.waitRequested && !turn.actions.length) {
+      await streamChain
+      this.activeBatchId = undefined
+      this.noActionStreak = 0
+      this.setWaiting(frame)
+      return
+    }
+    if (turn.noAction) this.recordNoAction()
+    else this.noActionStreak = 0
+
+    const visualOnlyDone = turn.control === 'done' && !goal.successChecks?.length
+    if (visualOnlyDone) {
+      this.pendingVisualDone = true
+      this.pendingVisualGoalId = goal.goalId
+    }
+    if (!turn.actions.length) {
+      await streamChain
+      this.activeBatchId = undefined
+      if (visualOnlyDone) this.completeVisualVerification(goal, frame)
+      return
+    }
+    if (turn.errors.length === 0) {
+      for (let index = streamedCount; index < turn.actions.length; index++) {
+        const parsed = turn.actions[index]
+        streamChain = streamChain.then(() => executeOne(parsed))
+      }
+    }
+    await streamChain
+    this.activeBatchId = undefined
+    if (visualOnlyDone) {
+      const completedFrame = this.coalesced ?? actionFrame
+      const completedReceipt = this.lastReceipt
+      if (completedAllActions && completedReceipt?.status === 'COMPLETED' && this.visualReceiptFrameMatches(completedReceipt, completedFrame)) {
+        this.completeVisualVerification(goal, completedFrame, completedReceipt)
+      } else if (completedReceipt && completedReceipt.status !== 'COMPLETED') {
+        this.pendingVisualDone = false
+        this.pendingVisualGoalId = undefined
+        this.escalate('visual_verification_action_failed', completedReceipt.note)
+      }
+    }
+    if (turn.waitRequested) this.setWaiting(this.coalesced ?? actionFrame)
+  }
+
+  private canVerify(goal: Goal, frame: TelemetryFrame) {
+    if (!goal.successChecks?.length || !this.lastReceipt || !this.lastAction || !this.lastActionFrame) return false
+    if (
+      this.lastReceipt.status !== 'COMPLETED' ||
+      this.lastReceipt.episodeId !== frame.episodeId ||
+      this.lastReceipt.epoch !== goal.epoch ||
+      this.lastReceipt.goalId !== goal.goalId ||
+      this.lastReceipt.id !== this.lastAction.id ||
+      this.lastReceipt.actionObservationId !== this.lastAction.observationId ||
+      this.lastAction.epoch !== goal.epoch ||
+      this.lastAction.goalId !== goal.goalId ||
+      this.lastReceipt.completionObservationId === undefined ||
+      this.lastReceipt.validForMs === undefined ||
+      this.lastReceipt.actionCaptureMonoMs === undefined ||
+      this.lastReceipt.startedMonoMs === undefined ||
+      this.lastReceipt.completedMonoMs === undefined ||
+      frame.observationId < this.lastReceipt.completionObservationId ||
+      frame.observationId <= this.lastActionFrame.observationId
+    )
+      return false
+    const { actionCaptureMonoMs, startedMonoMs, validForMs, completedMonoMs } = this.lastReceipt
+    if (validForMs !== undefined && (!Number.isFinite(validForMs) || validForMs <= 0 || validForMs > this.lastAction.validForMs)) return false
+    if (typeof actionCaptureMonoMs === 'number' && typeof startedMonoMs === 'number' && typeof validForMs === 'number' &&
+      (startedMonoMs < actionCaptureMonoMs || startedMonoMs - actionCaptureMonoMs > validForMs)) return false
+    if (frame.captureMonoMs < this.lastActionFrame.captureMonoMs || (typeof completedMonoMs === 'number' && frame.captureMonoMs < completedMonoMs))
+      return false
+    const result = evaluateSuccessChecks(goal.successChecks, frame.sensor)
+    return result.valid && result.passed
+  }
+
+  private visualReceiptFrameMatches(receipt: ActionReceipt, frame: TelemetryFrame) {
+    return receipt.status === 'COMPLETED' && receipt.episodeId === frame.episodeId && receipt.epoch === frame.epoch &&
+      receipt.goalId === frame.goalId && typeof receipt.completionObservationId === 'number' &&
+      frame.observationId >= receipt.completionObservationId &&
+      (receipt.completedMonoMs === undefined || frame.captureMonoMs >= receipt.completedMonoMs)
+  }
+
+  private completeVisualVerification(goal: Goal, frame: TelemetryFrame, receipt?: ActionReceipt) {
+    if (!this.pendingVisualDone || this.pendingVisualGoalId !== goal.goalId) return
+    if (receipt && !this.visualReceiptFrameMatches(receipt, frame)) return
+    this.pendingVisualDone = false
+    this.pendingVisualGoalId = undefined
+    this.lastVisualVerificationObservationId = frame.observationId
+    if (this.options.onVisualVerify) this.options.onVisualVerify(goal, frame, receipt)
+    else this.escalate('visual_verification_required', 'The visual-only Goal requested verification.')
+    if (this.options.onPlanCompleted) {
+      const next = this.options.goals.advance(frame.observationId)
+      if (!next) this.options.onPlanCompleted(frame)
+      else void this.syncActiveGoal(() => true, true)
+    }
+  }
+
+  private handleEmptyGrip(goal: Goal, frame: TelemetryFrame) {
+    if (
+      frame.sensor.holdState !== 'EMPTY' ||
+      !this.lastReceipt ||
+      !this.lastAction ||
+      this.lastAction.goalId !== goal.goalId ||
+      this.lastAction.epoch !== goal.epoch ||
+      this.lastAction.op !== 'grip' ||
+      this.lastAction.args[0] !== 'hold' ||
+      this.lastReceipt.status !== 'COMPLETED' ||
+      frame.observationId <= this.lastActionObservationId! ||
+      this.lastReceipt.id === this.lastEmptyReceiptId
+    )
+      return false
+    this.lastEmptyReceiptId = this.lastReceipt.id
+    this.emptyGripAttempts++
+    if (this.emptyGripAttempts >= (this.options.maxEmptyGripRetries ?? 2)) {
+      this.escalate('grip_empty', 'The grasp retry budget is exhausted.')
+      return true
+    }
+    return false
+  }
+
+  private requiresHolding(goal: Goal, op: string, args: (number | string)[]) {
+    if (goal.kind === 'TRANSPORT') return op === 'move_delta' || op === 'move_ee' || op === 'move_to'
+    return goal.kind === 'GRASP' && (op === 'move_delta' || op === 'move_ee') && typeof args[2] === 'number' && args[2] > 0
+  }
+
+  private clearGoalState() {
+    this.lastReceipt = undefined
+    this.lastAction = undefined
+    this.lastActionFrame = undefined
+    this.lastActionObservationId = undefined
+    this.pendingVisualDone = false
+    this.pendingVisualGoalId = undefined
+    this.lastVisualVerificationObservationId = undefined
+    this.p1Escalated = false
+    this.waitingObservationId = undefined
+    this.waitingSignature = undefined
+    if (this.waitingTimer) clearTimeout(this.waitingTimer)
+    this.waitingTimer = undefined
+    this.emptyGripAttempts = 0
+    this.lastEmptyReceiptId = -1
+  }
+
+  private recordNoAction() {
+    this.noActionStreak++
+    this.escalateAfterStreak('no_action', 'The Cerebellum returned no actionable opcode.')
+  }
+
+  private escalateAfterStreak(reason: string, detail: string) {
+    if (
+      !this.p1Escalated &&
+      (this.noActionStreak >= (this.options.p1Threshold ?? 3) || this.parseErrorStreak >= (this.options.p1Threshold ?? 3))
+    ) {
+      this.p1Escalated = true
+      this.options.onP1Escalation?.(reason, detail)
+      this.escalate('P1:' + reason, detail)
+    }
+  }
+
+  private setWaiting(frame: TelemetryFrame) {
+    if (this.waitingTimer) clearTimeout(this.waitingTimer)
+    this.waitingObservationId = frame.observationId
+    this.waitingSignature = this.waitSignature(frame)
+    this.waitingTimer = setTimeout(() => {
+      this.waitingTimer = undefined
+      this.waitingObservationId = undefined
+      this.waitingSignature = undefined
+      this.escalate('wait_timeout', 'No relevant state change arrived before the wait deadline.')
+    }, this.options.waitTimeoutMs ?? 3000)
+    this.waitingTimer.unref?.()
+  }
+
+  private waitSignature(frame: TelemetryFrame) {
+    return JSON.stringify({ sensor: frame.sensor, image: frame.mosaicJpegB64 })
+  }
+
+  private escalate(reason: string, detail?: string) {
+    this.options.onEscalate?.(reason, detail)
+    this.options.onAlert?.(reason, detail)
+  }
+
+  private newerOf(first?: TelemetryFrame, second?: TelemetryFrame) {
+    if (!first) return second
+    if (!second) return first
+    return second.observationId > first.observationId ? second : first
+  }
+}

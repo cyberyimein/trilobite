@@ -1,0 +1,883 @@
+import { config } from './config.ts'
+import type {
+  ActionReceipt,
+  EvaluateResult,
+  Goal,
+  GoalAck,
+  HighResSnapshot,
+  PreemptAck,
+  PreemptRequest,
+  ReflexEvent,
+  RecoveryAck,
+  ResetResponse,
+  RobotAction,
+  SensorPacket,
+  TelemetryFrame,
+} from './robot-types.ts'
+
+export type SubmitResult = { receipt: ActionReceipt; telemetry: TelemetryFrame }
+export interface RobotEnv {
+  readonly latestTelemetry?: TelemetryFrame
+  reset(task?: string): Promise<ResetResponse>
+  syncGoal(goal: Goal, goalSeq: number): Promise<GoalAck>
+  submitOpcode(action: RobotAction): Promise<SubmitResult>
+  requestRecovery(episodeId: string, requestId: string, lockId: string): Promise<RecoveryAck>
+  preempt(req: PreemptRequest): Promise<PreemptAck>
+  highResSnapshot(): Promise<HighResSnapshot>
+  evaluate(): Promise<EvaluateResult>
+  health(): Promise<Record<string, unknown>>
+  close(): Promise<void> | void
+  subscribeTelemetry?(listener: (frame: TelemetryFrame) => void): () => void
+  onReflexEvent?(listener: (event: ReflexEvent) => void): () => void
+}
+
+type WireMessage = Record<string, unknown>
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object'
+}
+function parseWire(data: unknown): WireMessage | undefined {
+  if (isRecord(data)) return data
+  try {
+    const text = typeof data === 'string' ? data : String(data)
+    const parsed: unknown = JSON.parse(text)
+    return isRecord(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const terminalReceiptStatuses = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'STALE'])
+
+export function websocketControlUrl(baseUrl: string, token?: string) {
+  const address = new URL('/ws/control', baseUrl)
+  address.protocol = address.protocol === 'https:' ? 'wss:' : 'ws:'
+  if (token) address.searchParams.set('token', token)
+  return address.toString()
+}
+
+export function normalizeResetResponse(value: unknown): ResetResponse {
+  if (!isRecord(value) || typeof value.episodeId !== 'string' || !value.episodeId) {
+    throw new Error('Reset response is missing episodeId.')
+  }
+  return {
+    ...value,
+    episodeId: value.episodeId,
+    task: typeof value.task === 'string' ? value.task : config.maniskillTask,
+    clock: isRecord(value.clock) ? value.clock : {},
+    observation: isRecord(value.observation) ? value.observation as unknown as TelemetryFrame : undefined,
+  }
+}
+
+export function normalizeEvaluateResult(value: unknown): EvaluateResult {
+  if (!isRecord(value)) return { success: undefined, score: null, terminated: false, truncated: false, raw: value }
+  const raw = isRecord(value.raw) ? value.raw : isRecord(value.result) ? value.result : value
+  const success = typeof value.success === 'boolean'
+    ? value.success
+    : typeof raw.success === 'boolean'
+      ? raw.success
+      : typeof raw.score === 'number'
+        ? raw.score >= 1
+        : undefined
+  const score = typeof value.score === 'number' || value.score === null
+    ? value.score
+    : typeof raw.score === 'number'
+      ? raw.score
+      : typeof success === 'boolean'
+        ? Number(success)
+        : null
+  return {
+    success,
+    score,
+    terminated: value.terminated === true,
+    truncated: value.truncated === true,
+    terminationReason: typeof value.terminationReason === 'string' ? value.terminationReason : null,
+    raw,
+  }
+}
+
+export function normalizeHighResSnapshot(value: unknown): HighResSnapshot {
+  if (!isRecord(value)) return { type: 'snapshot' }
+  const cameraViews = isRecord(value.cameraViews) ? value.cameraViews : {}
+  const views = Object.entries(cameraViews).flatMap(([name, view]) =>
+    isRecord(view) && view.rgb !== undefined ? [{ name: name.toLowerCase(), rgb: view.rgb }] : [],
+  )
+  const findRgb = (...terms: string[]) => views.find((view) => terms.some((term) => view.name.includes(term)))?.rgb
+  const wristRgb = value.wristRgb ?? findRgb('wrist', 'hand')
+  const sideRgb = value.sideRgb ?? findRgb('side')
+  const baseRgb = value.baseRgb ?? findRgb('base', 'main', 'external', 'agent') ??
+    views.find((view) => !/wrist|hand|side/.test(view.name))?.rgb ?? views[0]?.rgb
+  return {
+    ...value,
+    type: 'snapshot',
+    ...(baseRgb !== undefined && { baseRgb: baseRgb as HighResSnapshot['baseRgb'] }),
+    ...(wristRgb !== undefined && { wristRgb: wristRgb as HighResSnapshot['wristRgb'] }),
+    ...(sideRgb !== undefined && { sideRgb: sideRgb as HighResSnapshot['sideRgb'] }),
+  }
+}
+
+export function matchesTerminalReceipt(action: RobotAction, message: WireMessage) {
+  return message.type === 'receipt' && terminalReceiptStatuses.has(String(message.status)) &&
+    message.episodeId === action.episodeId && message.epoch === action.epoch &&
+    message.goalId === action.goalId && message.id === action.id
+}
+
+export function matchesRecoveryAck(episodeId: string, requestId: string, lockId: string, message: WireMessage) {
+  return message.type === 'recovery_ack' && message.episodeId === episodeId &&
+    message.requestId === requestId && message.lockId === lockId
+}
+
+export function matchesPreemptAck(req: PreemptRequest, requestId: string, message: WireMessage) {
+  return message.type === 'preempt_ack' && message.requestId === requestId &&
+    message.episodeId === req.episodeId && message.epoch === req.epoch && message.goalId === req.goalId &&
+    (req.batchId === undefined ? message.batchId === undefined || message.batchId === null : message.batchId === req.batchId)
+}
+
+type MessageWaiter = {
+  predicate: (message: WireMessage) => boolean
+  resolve: (message: WireMessage) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+export class ManiSkillRobotEnv implements RobotEnv {
+  private socket?: WebSocket
+  private connectingSocket?: WebSocket
+  private connecting?: Promise<WebSocket>
+  private connectingReject?: (error: Error) => void
+  private sequence = 0
+  private heartbeat?: ReturnType<typeof setInterval>
+  private listeners = new Set<(frame: TelemetryFrame) => void>()
+  private reflexListeners = new Set<(event: ReflexEvent) => void>()
+  private waiters = new Set<MessageWaiter>()
+  private latestFrame?: TelemetryFrame
+  private readonly baseUrl: string
+  private readonly token?: string
+  private episodeId = ''
+  private closed = false
+  private hasConnectedOnce = false
+
+  constructor(baseUrl = config.maniskillUrl, token = config.ruaServerToken) {
+    this.baseUrl = baseUrl.replace(/\/$/, '')
+    this.token = token
+  }
+
+  private headers() {
+    return {
+      'Content-Type': 'application/json',
+      ...(this.token && { Authorization: 'Bearer ' + this.token }),
+    }
+  }
+
+  private async http(path: string, init?: RequestInit) {
+    const response = await fetch(this.baseUrl + path, {
+      ...init,
+      headers: { ...this.headers(), ...(init?.headers ?? {}) },
+    })
+    if (!response.ok) throw new Error('ManiSkill request failed: ' + response.status + ' ' + path)
+    return response.json()
+  }
+
+  private async connect() {
+    if (this.closed) throw new Error('ManiSkill environment is closed.')
+    if (this.socket?.readyState === WebSocket.OPEN) return this.socket
+    if (this.connecting) return this.connecting
+    this.connecting = new Promise<WebSocket>((resolve, reject) => {
+      this.connectingReject = reject
+      const socket = new WebSocket(websocketControlUrl(this.baseUrl, this.token))
+      this.connectingSocket = socket
+      let connectionSettled = false
+      const onOpen = () => {
+        if (this.closed) {
+          socket.close(1000, 'Environment closed.')
+          if (!connectionSettled) {
+            connectionSettled = true
+            this.connectingReject = undefined
+            reject(new Error('ManiSkill environment is closed.'))
+          }
+          return
+        }
+        connectionSettled = true
+        this.connectingReject = undefined
+        this.connectingSocket = undefined
+        socket.removeEventListener('error', onError)
+        socket.removeEventListener('open', onOpen)
+        this.socket = socket
+        const isReconnect = this.hasConnectedOnce
+        this.hasConnectedOnce = true
+        this.startHeartbeat(socket)
+        socket.addEventListener('message', (event) => this.receiveWireMessage(event.data))
+        if (isReconnect) void this.reconcileAfterReconnect()
+        resolve(socket)
+      }
+      const onError = () => {
+        if (connectionSettled) return
+        connectionSettled = true
+        this.connectingReject = undefined
+        this.connectingSocket = undefined
+        socket.removeEventListener('open', onOpen)
+        reject(new Error('Unable to connect to ManiSkill control WebSocket.'))
+      }
+      socket.addEventListener('open', onOpen, { once: true })
+      socket.addEventListener('error', onError, { once: true })
+      socket.addEventListener('close', () => {
+        if (!connectionSettled) {
+          connectionSettled = true
+          this.connectingReject = undefined
+          this.connectingSocket = undefined
+          reject(new Error('ManiSkill control WebSocket closed before connection.'))
+        }
+        if (this.socket === socket) this.socket = undefined
+        if (this.heartbeat) clearInterval(this.heartbeat)
+        for (const waiter of this.waiters) {
+          clearTimeout(waiter.timer)
+          waiter.reject(new Error('ManiSkill control WebSocket closed.'))
+        }
+        this.waiters.clear()
+      })
+    }).finally(() => {
+      this.connecting = undefined
+    })
+    return this.connecting
+  }
+
+  private startHeartbeat(socket: WebSocket) {
+    if (this.heartbeat) clearInterval(this.heartbeat)
+    this.heartbeat = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping', at: performance.now() }))
+    }, 500)
+    this.heartbeat.unref?.()
+  }
+
+  private async reconcileAfterReconnect() {
+    try {
+      const state = await this.health()
+      if (this.closed) return
+      const serverEpisode = typeof state.episodeId === 'string' ? state.episodeId : this.episodeId
+      const reflex = isRecord(state.reflex) ? state.reflex : undefined
+      const locked = state.locked === true || reflex?.locked === true
+      const lockId = typeof state.lockId === 'string'
+        ? state.lockId
+        : typeof reflex?.lockId === 'string'
+          ? reflex.lockId
+          : undefined
+      if (serverEpisode && this.episodeId && serverEpisode !== this.episodeId) {
+        const event: ReflexEvent = {
+          episodeId: this.episodeId,
+          epoch: typeof state.epoch === 'number' ? state.epoch : 0,
+          goalId: typeof state.goalId === 'string' ? state.goalId : '',
+          code: 'DISCONNECTED',
+          severity: 'CRITICAL',
+          locked: true,
+          ...(lockId && { lockId }),
+          detail: `Server episode changed during reconnect (${this.episodeId} -> ${serverEpisode}).`,
+        }
+        this.reflexListeners.forEach((listener) => listener(event))
+        return
+      }
+      if (locked) {
+        const event: ReflexEvent = {
+          episodeId: this.episodeId || serverEpisode,
+          epoch: typeof state.epoch === 'number' ? state.epoch : 0,
+          goalId: typeof state.goalId === 'string' ? state.goalId : '',
+          code: 'WATCHDOG_STOP',
+          severity: 'CRITICAL',
+          locked: true,
+          ...(lockId && { lockId }),
+          detail: 'PC server is locked after WebSocket reconnect; Brain recovery is required.',
+        }
+        this.reflexListeners.forEach((listener) => listener(event))
+      }
+    } catch {
+      // Ignore transient health errors during reconnect; heartbeat/watchdog will surface disconnects.
+    }
+  }
+
+  waitForWireMessage(predicate: (message: WireMessage) => boolean, timeoutMs = 30_000) {
+    return new Promise<WireMessage>((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error('ManiSkill environment is closed.'))
+        return
+      }
+      if (this.latestFrame && predicate(this.latestFrame as unknown as WireMessage)) {
+        resolve(this.latestFrame as unknown as WireMessage)
+        return
+      }
+      const waiter: MessageWaiter = {
+        predicate,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.waiters.delete(waiter)
+          reject(new Error('Timed out waiting for ManiSkill response.'))
+        }, timeoutMs),
+      }
+      const timer = waiter.timer
+      timer.unref?.()
+      this.waiters.add(waiter)
+    })
+  }
+
+  receiveWireMessage(data: unknown) {
+    const message = parseWire(data)
+    if (!message) return
+    if (message.type === 'telemetry' && typeof message.episodeId === 'string' && typeof message.observationId === 'number' && isRecord(message.sensor)) {
+      this.latestFrame = message as unknown as TelemetryFrame
+      this.listeners.forEach((listener) => listener(this.latestFrame!))
+    } else if (message.type === 'reflex_event') {
+      this.reflexListeners.forEach((listener) => listener(message as unknown as ReflexEvent))
+    }
+    for (const waiter of [...this.waiters]) {
+      if (!waiter.predicate(message)) continue
+      clearTimeout(waiter.timer)
+      this.waiters.delete(waiter)
+      waiter.resolve(message)
+    }
+  }
+
+  async reset(task = config.maniskillTask) {
+    if (this.closed) throw new Error('ManiSkill environment is closed.')
+    const result = (await this.http('/reset', {
+      method: 'POST',
+      body: JSON.stringify({ task, observationMode: config.observationMode }),
+    }))
+    const normalized = normalizeResetResponse(result)
+    this.episodeId = normalized.episodeId
+    if (normalized.observation) this.receiveWireMessage(normalized.observation)
+    return normalized
+  }
+
+  async syncGoal(goal: Goal, goalSeq: number) {
+    const socket = await this.connect()
+    const requestId = 'goal-' + ++this.sequence
+    const response = this.waitForWireMessage((message) => message.type === 'goal_ack' && message.requestId === requestId)
+    socket.send(
+      JSON.stringify({
+        type: 'sync_goal',
+        requestId,
+        episodeId: this.episodeId,
+        epoch: goal.epoch,
+        goalSeq,
+        goalId: goal.goalId,
+        constraints: goal.constraints,
+      }),
+    )
+    return (await response) as unknown as GoalAck
+  }
+
+  async submitOpcode(action: RobotAction): Promise<SubmitResult> {
+    const socket = await this.connect()
+    const receiptWait = this.waitForWireMessage((message) => matchesTerminalReceipt(action, message))
+    socket.send(JSON.stringify(action))
+    const receipt = await receiptWait
+    if (receipt.status === 'COMPLETED' && typeof receipt.completionObservationId !== 'number') {
+      throw new Error('Completed receipt is missing completionObservationId.')
+    }
+    const completionObservationId = typeof receipt.completionObservationId === 'number'
+      ? receipt.completionObservationId
+      : action.observationId + 1
+    const telemetry = await this.waitForWireMessage((message) =>
+      message.type === 'telemetry' &&
+      message.episodeId === receipt.episodeId &&
+      message.epoch === receipt.epoch &&
+      message.goalId === receipt.goalId &&
+      typeof message.observationId === 'number' &&
+      message.observationId >= completionObservationId,
+    )
+    this.validateReceiptTiming(action, receipt, telemetry)
+    return {
+      receipt: receipt as unknown as ActionReceipt,
+      telemetry: telemetry as unknown as TelemetryFrame,
+    }
+  }
+
+  private validateReceiptTiming(action: RobotAction, receipt: WireMessage, telemetry: WireMessage) {
+    const actionObservationId = receipt.actionObservationId
+    if (receipt.status === 'COMPLETED' && typeof actionObservationId !== 'number') {
+      throw new Error('Completed receipt is missing actionObservationId.')
+    }
+    if (typeof actionObservationId === 'number' && actionObservationId !== action.observationId) {
+      throw new Error('Receipt action observation does not match the submitted opcode.')
+    }
+    const validForMs = receipt.validForMs
+    if (receipt.status === 'COMPLETED' && (typeof validForMs !== 'number' || !Number.isFinite(validForMs) || validForMs <= 0 || validForMs > action.validForMs)) {
+      throw new Error('Receipt validity window is invalid or exceeds the submitted opcode window.')
+    }
+    const actionCaptureMonoMs = receipt.actionCaptureMonoMs
+    const startedMonoMs = receipt.startedMonoMs
+    if (receipt.status === 'COMPLETED' && (typeof actionCaptureMonoMs !== 'number' || typeof startedMonoMs !== 'number')) {
+      throw new Error('Completed receipt is missing action timing fields.')
+    }
+    if (receipt.status === 'COMPLETED' && (typeof receipt.completedMonoMs !== 'number' || !Number.isFinite(receipt.completedMonoMs))) {
+      throw new Error('Completed receipt is missing completedMonoMs.')
+    }
+    if (receipt.status === 'COMPLETED' && typeof actionCaptureMonoMs === 'number' && typeof startedMonoMs === 'number' && typeof validForMs === 'number') {
+      if (!Number.isFinite(actionCaptureMonoMs) || !Number.isFinite(startedMonoMs) || startedMonoMs < actionCaptureMonoMs || startedMonoMs - actionCaptureMonoMs > validForMs) {
+        throw new Error('Receipt was started after the action validity window expired.')
+      }
+    }
+    if (receipt.status === 'COMPLETED' && typeof telemetry.captureMonoMs === 'number' &&
+      (!Number.isFinite(telemetry.captureMonoMs) || telemetry.captureMonoMs < Number(receipt.completedMonoMs))) {
+      throw new Error('Completion telemetry predates its terminal receipt.')
+    }
+  }
+
+  async requestRecovery(episodeId: string, requestId: string, lockId: string) {
+    const socket = await this.connect()
+    const response = this.waitForWireMessage((message) => matchesRecoveryAck(episodeId, requestId, lockId, message))
+    socket.send(JSON.stringify({ type: 'request_recovery', episodeId, requestId, lockId }))
+    return (await response) as unknown as RecoveryAck
+  }
+
+  async preempt(req: PreemptRequest): Promise<PreemptAck> {
+    const socket = await this.connect()
+    const requestId = 'preempt-' + ++this.sequence
+    const response = this.waitForWireMessage((message) => matchesPreemptAck(req, requestId, message))
+    socket.send(JSON.stringify({ type: 'preempt', ...req, requestId }))
+    return (await response) as unknown as PreemptAck
+  }
+
+  async highResSnapshot() {
+    return normalizeHighResSnapshot(await this.http('/snapshot/highres'))
+  }
+
+  async evaluate() {
+    return normalizeEvaluateResult(await this.http('/evaluate', { method: 'POST', body: '{}' }))
+  }
+
+  async health() {
+    return (await this.http('/health')) as Record<string, unknown>
+  }
+
+  subscribeTelemetry(listener: (frame: TelemetryFrame) => void) {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  onReflexEvent(listener: (event: ReflexEvent) => void) {
+    this.reflexListeners.add(listener)
+    return () => this.reflexListeners.delete(listener)
+  }
+
+  get latestTelemetry() {
+    return this.latestFrame
+  }
+
+  close() {
+    if (this.closed) return
+    this.closed = true
+    if (this.heartbeat) clearInterval(this.heartbeat)
+    this.heartbeat = undefined
+    const closeError = new Error('ManiSkill environment closed before a response arrived.')
+    for (const waiter of this.waiters) {
+      clearTimeout(waiter.timer)
+      waiter.reject(closeError)
+    }
+    this.waiters.clear()
+    this.listeners.clear()
+    this.reflexListeners.clear()
+    this.latestFrame = undefined
+    const socket = this.socket ?? this.connectingSocket
+    this.socket = undefined
+    this.connectingSocket = undefined
+    const rejectConnection = this.connectingReject
+    this.connectingReject = undefined
+    rejectConnection?.(new Error('ManiSkill environment closed before connecting.'))
+    if (socket && socket.readyState !== WebSocket.CLOSED) {
+      try {
+        socket.close(1000, 'Environment closed.')
+      } catch {
+        // The connection may already be closing; close() still released local resources.
+      }
+    }
+  }
+}
+
+type MockOptions = { graspSucceeds?: boolean; recoveryApproved?: boolean }
+export class MockRobotEnv implements RobotEnv {
+  private static nextEpisode = 1
+  readonly submittedActions: RobotAction[] = []
+  readonly preemptHistory: PreemptRequest[] = []
+  private listeners = new Set<(frame: TelemetryFrame) => void>()
+  private reflexListeners = new Set<(event: ReflexEvent) => void>()
+  private receipts = new Map<number, ActionReceipt>()
+  private actionPayloads = new Map<number, string>()
+  private observationTimes = new Map<number, number>()
+  private sensor: SensorPacket = {
+    eePosCm: [0, 0, 10],
+    eeRpyDeg: [0, 0, 0],
+    eeVelCmS: [0, 0, 0],
+    holdState: 'OPEN',
+    holdProfile: 'off',
+    contactState: 'FREE',
+    contactDir: 'none',
+    contactSurface: 'none',
+    activeReflexes: [],
+    reflexLocked: false,
+    signals: ['stationary'],
+  }
+  private episodeId = ''
+  private epoch = 0
+  private goalSeq = 0
+  private goalId = ''
+  private observationId = 0
+  private captureMonoMs = 0
+  private locked = false
+  private lockId = ''
+  private graspSucceeds: boolean
+  private recoveryApproved: boolean
+  private currentFrame?: TelemetryFrame
+  private closed = false
+
+  constructor(options: MockOptions = {}) {
+    this.graspSucceeds = options.graspSucceeds ?? true
+    this.recoveryApproved = options.recoveryApproved ?? false
+  }
+
+  async reset(task = config.maniskillTask): Promise<ResetResponse> {
+    this.closed = false
+    this.episodeId = 'mock-E' + MockRobotEnv.nextEpisode++
+    this.epoch = 0
+    this.goalSeq = 0
+    this.goalId = ''
+    this.observationId = 0
+    this.captureMonoMs = 0
+    this.locked = false
+    this.lockId = ''
+    this.receipts.clear()
+    this.actionPayloads.clear()
+    this.observationTimes.clear()
+    this.submittedActions.length = 0
+    this.sensor = {
+      eePosCm: [0, 0, 10],
+      eeRpyDeg: [0, 0, 0],
+      eeVelCmS: [0, 0, 0],
+      holdState: 'OPEN',
+      holdProfile: 'off',
+      contactState: 'FREE',
+      contactDir: 'none',
+      contactSurface: 'none',
+      activeReflexes: [],
+      reflexLocked: false,
+      signals: ['stationary'],
+    }
+    this.currentFrame = this.makeTelemetry()
+    return {
+      episodeId: this.episodeId,
+      task,
+      clock: { mode: 'paused', scale: 1, physicsSteps: 0, controlSteps: 0 },
+      observation: this.currentFrame,
+      physicsHz: 100,
+      controlHz: 20,
+      maxSteps: 50,
+      clockMode: 'paused',
+      timeScale: 1,
+    }
+  }
+
+  async syncGoal(goal: Goal, goalSeq: number): Promise<GoalAck> {
+    if (!this.episodeId) await this.reset()
+    if (goal.epoch < this.epoch || (goal.epoch === this.epoch && goalSeq < this.goalSeq)) {
+      throw new Error('Stale goal synchronization.')
+    }
+    if (goal.epoch === this.epoch && goalSeq === this.goalSeq) {
+      if (goal.goalId !== this.goalId) throw new Error('Conflicting goal synchronization.')
+      return {
+        episodeId: this.episodeId,
+        epoch: this.epoch,
+        goalSeq,
+        goalId: goal.goalId,
+        locked: this.locked,
+      }
+    }
+    this.epoch = goal.epoch
+    this.goalSeq = goalSeq
+    this.goalId = goal.goalId
+    this.currentFrame = this.makeTelemetry()
+    return {
+      episodeId: this.episodeId,
+      epoch: this.epoch,
+      goalSeq,
+      goalId: goal.goalId,
+      locked: this.locked,
+    }
+  }
+
+  async submitOpcode(action: RobotAction): Promise<SubmitResult> {
+    this.submittedActions.push(action)
+    const priorPayload = this.actionPayloads.get(action.id)
+    if (priorPayload !== undefined) {
+      if (priorPayload === JSON.stringify(action)) {
+        return { receipt: this.receipts.get(action.id)!, telemetry: this.currentFrame ?? this.makeTelemetry() }
+      }
+      return {
+        receipt: {
+          episodeId: action.episodeId,
+          epoch: action.epoch,
+          goalId: action.goalId,
+          id: action.id,
+          status: 'FAILED',
+          note: 'Action id was reused with a different payload.',
+        },
+        telemetry: this.currentFrame ?? this.makeTelemetry(),
+      }
+    }
+    if (!this.episodeId || action.episodeId !== this.episodeId) return this.failedReceipt(action, 'STALE', 'Episode mismatch.')
+    if (action.epoch !== this.epoch || action.goalId !== this.goalId) return this.failedReceipt(action, 'STALE', 'Goal version mismatch.')
+    if (this.locked) return this.failedReceipt(action, 'FAILED', 'REFLEX_LOCKED')
+    const newestId = this.currentFrame?.observationId ?? 0
+    if (action.observationId !== newestId) return this.failedReceipt(action, 'STALE', 'Observation is stale or unknown.')
+    if (!Number.isFinite(action.validForMs) || action.validForMs <= 0) {
+      return this.failedReceipt(action, 'STALE', 'Action validity window is invalid.')
+    }
+    const capturedAt = this.observationTimes.get(action.observationId)
+    if (capturedAt === undefined || performance.now() - capturedAt > action.validForMs) {
+      return this.failedReceipt(action, 'STALE', 'Action observation expired before start.')
+    }
+    for (const dependency of action.dependsOn) {
+      if (this.receipts.get(dependency)?.status !== 'COMPLETED') {
+        return this.failedReceipt(action, 'FAILED', 'Action dependency is not completed.')
+      }
+    }
+    if (action.requires?.holdState && this.sensor.holdState !== action.requires.holdState) {
+      return this.failedReceipt(action, 'FAILED', 'Required hold state is not satisfied.')
+    }
+
+    const started = performance.now()
+    const actionFrameCaptureMonoMs = this.currentFrame?.captureMonoMs ?? 0
+    this.actionPayloads.set(action.id, JSON.stringify(action))
+    const [first, second, third] = action.args
+    if (action.op === 'align_pixel') {
+      const position = this.position()
+      position[0] += (Number(first) - 128) / 100
+      position[1] += (128 - Number(second)) / 100
+      this.sensor.eePosCm = position
+    } else if (action.op === 'move_delta' || action.op === 'move_ee') {
+      const position = this.position()
+      position[0] += Number(first)
+      position[1] += Number(second)
+      position[2] += Number(third)
+      this.sensor.eePosCm = position
+    } else if (action.op === 'move_to') {
+      this.sensor.eePosCm = [Number(first), Number(second), Number(third)]
+    } else if (action.op === 'descend') {
+      const position = this.position()
+      position[2] = Math.max(0, position[2] + Number(first))
+      this.sensor.eePosCm = position
+      this.sensor.contactState = 'SOFT_TOUCH'
+      this.sensor.contactDir = 'bottom'
+      this.sensor.contactSurface = 'table'
+      this.sensor.signals = ['soft_touch_bottom']
+    } else if (action.op === 'grip' && first === 'hold') {
+      this.sensor.holdState = 'CLOSING'
+      this.sensor.holdProfile = typeof second === 'string' ? (second as SensorPacket['holdProfile']) : 'normal'
+      this.sensor.activeReflexes = ['GRASP_HOLD:' + this.sensor.holdProfile]
+      this.sensor.signals = ['grip_closing']
+      this.publish(this.makeTelemetry())
+      this.sensor.holdState = this.graspSucceeds ? 'HOLDING' : 'EMPTY'
+      this.sensor.signals = [this.graspSucceeds ? 'holding_stable' : 'grip_empty']
+    } else if (action.op === 'grip' && first === 'release') {
+      this.sensor.holdState = 'OPEN'
+      this.sensor.holdProfile = 'off'
+      this.sensor.activeReflexes = []
+      this.sensor.signals = ['grip_open']
+    } else if (action.op === 'grip' && first === 'set') {
+      this.sensor.gripWidthCm = Number(second)
+    } else if (action.op === 'home') {
+      this.sensor.eePosCm = [0, 0, 10]
+    } else if (action.op === 'rotate') {
+      const rpy = this.sensor.eeRpyDeg
+      this.sensor.eeRpyDeg = Array.isArray(rpy) ? [rpy[0], rpy[1], rpy[2] + Number(first)] : [0, 0, Number(first)]
+    } else if (action.op === 'orient') {
+      this.sensor.eeRpyDeg = [Number(first), Number(second), Number(third)]
+    }
+
+    this.sensor.reflexLocked = this.locked
+    const telemetry = this.makeTelemetry()
+    this.publish(telemetry)
+    const receipt: ActionReceipt = {
+      episodeId: this.episodeId,
+      epoch: action.epoch,
+      goalId: action.goalId,
+      id: action.id,
+      status: 'COMPLETED',
+      note: this.sensor.holdState === 'CLOSING' ? 'CLOSING' : String(this.sensor.holdState ?? 'completed'),
+      elapsedMs: Math.round(performance.now() - started),
+      actionObservationId: action.observationId,
+      completionObservationId: telemetry.observationId,
+      actionCaptureMonoMs: actionFrameCaptureMonoMs,
+      startedMonoMs: actionFrameCaptureMonoMs,
+      completedMonoMs: telemetry.captureMonoMs,
+      observationId: telemetry.observationId,
+      validForMs: action.validForMs,
+    }
+    this.receipts.set(action.id, receipt)
+    return { receipt, telemetry }
+  }
+
+  private failedReceipt(action: RobotAction, status: ActionReceipt['status'], note: string): SubmitResult {
+    const prior = this.receipts.get(action.id)
+    if (prior) return { receipt: prior, telemetry: this.currentFrame ?? this.makeTelemetry() }
+    const telemetry = this.makeTelemetry()
+    this.publish(telemetry)
+    const receipt: ActionReceipt = {
+      episodeId: action.episodeId,
+      epoch: action.epoch,
+      goalId: action.goalId,
+      id: action.id,
+      status,
+      note,
+      actionObservationId: action.observationId,
+      completionObservationId: telemetry.observationId,
+      actionCaptureMonoMs: telemetry.captureMonoMs - 500,
+      startedMonoMs: telemetry.captureMonoMs - 500,
+      completedMonoMs: telemetry.captureMonoMs,
+      observationId: telemetry.observationId,
+      validForMs: action.validForMs,
+    }
+    this.receipts.set(action.id, receipt)
+    this.actionPayloads.set(action.id, JSON.stringify(action))
+    return { receipt, telemetry }
+  }
+
+  private position(): [number, number, number] {
+    const current = this.sensor.eePosCm
+    return Array.isArray(current) ? [...current] as [number, number, number] : [0, 0, 0]
+  }
+
+  private makeTelemetry(): TelemetryFrame {
+    this.observationId++
+    this.captureMonoMs += 500
+    const frame: TelemetryFrame = {
+      episodeId: this.episodeId,
+      epoch: this.epoch,
+      goalId: this.goalId,
+      observationId: this.observationId,
+      captureMonoMs: this.captureMonoMs,
+      physicsStep: this.observationId * 10,
+      sensor: { ...this.sensor },
+    }
+    this.currentFrame = frame
+    this.observationTimes.set(frame.observationId, performance.now())
+    while (this.observationTimes.size > 100) this.observationTimes.delete(this.observationTimes.keys().next().value!)
+    return frame
+  }
+
+  private publish(frame: TelemetryFrame) {
+    this.listeners.forEach((listener) => listener(frame))
+  }
+
+  subscribeTelemetry(listener: (frame: TelemetryFrame) => void) {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  onReflexEvent(listener: (event: ReflexEvent) => void) {
+    this.reflexListeners.add(listener)
+    return () => this.reflexListeners.delete(listener)
+  }
+
+  async requestRecovery(episodeId: string, requestId: string, lockId: string): Promise<RecoveryAck> {
+    if (episodeId !== this.episodeId) {
+      return { episodeId, requestId, lockId, approved: false, locked: this.locked, reason: 'episode_mismatch' }
+    }
+    const approved = this.locked && lockId === this.lockId && this.recoveryApproved
+    if (approved) {
+      this.locked = false
+      this.sensor.reflexLocked = false
+      this.currentFrame = this.makeTelemetry()
+      this.publish(this.currentFrame)
+    }
+    return {
+      episodeId: this.episodeId,
+      requestId,
+      lockId,
+      approved,
+      locked: this.locked,
+      reason: approved ? undefined : 'state_unverified',
+    }
+  }
+
+  triggerCollision(code = 'COLLISION') {
+    this.locked = true
+    this.lockId = 'mock-lock-' + this.observationId
+    this.sensor.reflexLocked = true
+    this.sensor.contactState = 'COLLISION'
+    this.sensor.signals = [code.toLowerCase()]
+    const frame = this.makeTelemetry()
+    this.publish(frame)
+    const event: ReflexEvent = {
+      episodeId: this.episodeId,
+      epoch: this.epoch,
+      goalId: this.goalId,
+      lockId: this.lockId,
+      code,
+      severity: 'CRITICAL',
+      locked: true,
+      observationId: frame.observationId,
+    }
+    this.reflexListeners.forEach((listener) => listener(event))
+    return event
+  }
+
+  async preempt(req: PreemptRequest): Promise<PreemptAck> {
+    this.preemptHistory.push({ ...req })
+    const cancelled = req.episodeId === this.episodeId && req.epoch === this.epoch && req.goalId === this.goalId
+    return { ...req, cancelled }
+  }
+
+  setHoldState(state: SensorPacket['holdState']) {
+    this.sensor.holdState = state
+    this.sensor.signals = [state === 'SLIP_COMPENSATING' ? 'slip_compensating' : String(state).toLowerCase()]
+    const frame = this.makeTelemetry()
+    this.publish(frame)
+    return frame
+  }
+
+  sampleTelemetry() {
+    const frame = this.makeTelemetry()
+    this.publish(frame)
+    return frame
+  }
+
+  async highResSnapshot(): Promise<HighResSnapshot> {
+    return {
+      type: 'snapshot',
+      episodeId: this.episodeId,
+      observationId: this.currentFrame?.observationId,
+      captureMonoMs: this.currentFrame?.captureMonoMs,
+      physicsStep: this.currentFrame?.physicsStep,
+      sensor: { ...this.sensor },
+      mosaicJpegB64: this.currentFrame?.mosaicJpegB64,
+    }
+  }
+
+  async evaluate(): Promise<EvaluateResult> {
+    return { success: false, score: 0, terminated: false, truncated: false, terminationReason: null, raw: { detail: 'Mock evaluator has no task truth.' } }
+  }
+
+  async health() {
+    return {
+      healthy: true,
+      episodeId: this.episodeId,
+      epoch: this.epoch,
+      goalId: this.goalId,
+      locked: this.locked,
+      observationId: this.currentFrame?.observationId,
+    }
+  }
+
+  get latestTelemetry() {
+    return this.currentFrame
+  }
+
+  close() {
+    if (this.closed) return
+    this.closed = true
+    this.listeners.clear()
+    this.reflexListeners.clear()
+    this.receipts.clear()
+    this.actionPayloads.clear()
+    this.observationTimes.clear()
+    this.currentFrame = undefined
+  }
+}

@@ -1,0 +1,6 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pillow>=10.0.0
+pydantic>=2.0.0
+
+# mani_skill and numpy come from the existing Windows PC ManiSkill3 environment.

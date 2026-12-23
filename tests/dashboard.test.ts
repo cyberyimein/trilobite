@@ -162,7 +162,14 @@ test('DashboardServer HTTP routes, error handling, and live SSE with Trace', asy
     assert.match(htmlRes.headers.get('content-type') ?? '', /text\/html/)
     const html = await htmlRes.text()
     assert.match(html, /blobfish/)
-    assert.match(html, /Compare \(Mode 1 vs Mode 2\)/)
+    assert.match(html, /Telemetry Console/)
+    assert.doesNotMatch(html, /view-compare|Compare \(Mode 1 vs Mode 2\)/)
+
+    const iconRes = await fetch(url + '/blobfish-icon.png')
+    assert.equal(iconRes.status, 200)
+    assert.equal(iconRes.headers.get('content-type'), 'image/png')
+    const icon = Buffer.from(await iconRes.arrayBuffer())
+    assert.equal(icon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
 
     // GET /api/runs
     const runsRes = await fetch(url + '/api/runs')

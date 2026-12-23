@@ -6,6 +6,11 @@ function positive(name: string, fallback: number) {
   if (!Number.isSafeInteger(value) || value < 1) throw Error('Invalid ' + name)
   return value
 }
+function positiveNumber(name: string, fallback: number) {
+  const value = Number(e[name] ?? fallback)
+  if (!Number.isFinite(value) || value <= 0) throw Error('Invalid ' + name)
+  return value
+}
 function list(raw?: string) {
   return (raw ?? '')
     .split(',')
@@ -19,10 +24,28 @@ const providerAllowFallbacks =
     : providerOnly.length > 0
       ? false
       : undefined
-export const config = {
-  base: (e.LLM_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/$/, ''),
+const model = e.LLM_MODEL || 'google/gemini-2.5-flash'
+const maxTokens = positive('LLM_MAX_TOKENS', 4096)
+const cache = e.CACHE_CONTROL || 'auto'
+const base = (e.LLM_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/$/, '')
+const observationMode = e.OBSERVATION_MODE || 'sensors'
+if (!['vision', 'sensors', 'oracle'].includes(observationMode)) throw Error('Invalid OBSERVATION_MODE')
+const reflexDefaultHoldProfile = e.REFLEX_DEFAULT_HOLD_PROFILE || 'normal'
+if (!['off', 'fragile', 'normal', 'firm'].includes(reflexDefaultHoldProfile)) {
+  throw Error('Invalid REFLEX_DEFAULT_HOLD_PROFILE')
+}
+const sharedProfile = {
+  base,
   key: e.LLM_API_KEY,
-  model: e.LLM_MODEL || 'google/gemini-2.5-flash',
+  model,
+  providerOnly,
+  providerAllowFallbacks,
+  cache,
+}
+export const config = {
+  base,
+  key: e.LLM_API_KEY,
+  model,
   providerOnly,
   providerAllowFallbacks,
   reasoningEffort: e.LLM_REASONING_EFFORT?.trim() || undefined,
@@ -32,14 +55,36 @@ export const config = {
   steps: positive('MAX_STEPS', 50),
   timeout: positive('MAX_WALL_TIME_SEC', 180) * 1000,
   preempt: e.PREEMPT_ON_MAJOR_CHANGE === 'true',
-  cache: e.CACHE_CONTROL || 'auto',
+  cache,
   dashboardPort: positive('DASHBOARD_PORT', 3456),
   epochSize: positive('EPOCH_SIZE', 6),
-  maxTokens: positive('LLM_MAX_TOKENS', 4096),
+  maxTokens,
   recapWindow: positive('RECAP_WINDOW', 5),
   allowMidflight: e.ALLOW_MIDFLIGHT_FRAME === 'true',
   batchActions: e.BATCH_ACTIONS !== 'false',
   rulerOverlay: e.RULER_OVERLAY !== 'false',
   verifyBeforeDone: e.VERIFY_BEFORE_DONE !== 'false',
   protocol: (e.MODE2_PROTOCOL || 'rolling') as 'rolling' | 'plain',
+  brain: {
+    ...sharedProfile,
+    model: e.BRAIN_MODEL || model,
+    reasoningEffort: e.BRAIN_REASONING_EFFORT?.trim() || 'xhigh',
+    maxTokens: positive('BRAIN_MAX_TOKENS', 4096),
+  },
+  cerebellum: {
+    ...sharedProfile,
+    model: e.CEREBELLUM_MODEL || model,
+    reasoningEffort: e.CEREBELLUM_REASONING_EFFORT?.trim() || 'low',
+    maxTokens: positive('CEREBELLUM_MAX_TOKENS', 256),
+  },
+  maniskillUrl: (e.MANISKILL_URL || 'http://127.0.0.1:8000').replace(/\/$/, ''),
+  maniskillTask: e.MANISKILL_TASK || 'PickCube-v1',
+  ruaServerToken: e.RUA_SERVER_TOKEN || undefined,
+  fastFps: positiveNumber('FAST_FPS', 3),
+  wakeCoalesceMs: positive('WAKE_COALESCE_MS', 400),
+  maxStepCm: positiveNumber('MAX_STEP_CM', 8),
+  reflexForceStopN: positiveNumber('REFLEX_FORCE_STOP_N', 15),
+  reflexTouchStopN: positiveNumber('REFLEX_TOUCH_STOP_N', 2.5),
+  reflexDefaultHoldProfile: reflexDefaultHoldProfile as 'off' | 'fragile' | 'normal' | 'firm',
+  observationMode: observationMode as 'vision' | 'sensors' | 'oracle',
 }

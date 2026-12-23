@@ -1,0 +1,176 @@
+import { config } from './config.ts'
+import type { ObservationMode, SensorPacket, TelemetryFrame } from './robot-types.ts'
+
+const UNKNOWN = 'unknown'
+function value(value: unknown, suffix = ''): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(Number(value.toFixed(2))) + suffix
+  if (typeof value === 'string') return value
+  return UNKNOWN
+}
+function vector(value: unknown, suffix = '') {
+  return Array.isArray(value) && value.length === 3 ? value.map((part) => valueNumber(part, suffix)).join(', ') : UNKNOWN
+}
+function valueNumber(value: unknown, suffix = '') {
+  return typeof value === 'number' && Number.isFinite(value) ? String(Number(value.toFixed(2))) + suffix : UNKNOWN
+}
+function depthGrid(value: unknown) {
+  if (!Array.isArray(value) || value.length !== 9) return UNKNOWN
+  return `[${value.slice(0, 3).map((n) => valueNumber(n)).join(', ')} | ${value.slice(3, 6).map((n) => valueNumber(n)).join(', ')} | ${value.slice(6, 9).map((n) => valueNumber(n)).join(', ')}]`
+}
+
+export function formatSensorPacket(frame: TelemetryFrame) {
+  const sensor = frame.sensor
+  const time = value(frame.captureMonoMs / 1000, 's')
+  const position = vector(sensor.eePosCm)
+  const rpy = vector(sensor.eeRpyDeg)
+  const velocity = vector(sensor.eeVelCmS)
+  const depth = depthGrid(sensor.depthGridCm)
+  const gripState = value(sensor.holdState)
+  const gripProfile = value(sensor.holdProfile)
+  const width = value(sensor.gripWidthCm, 'cm')
+  const contact = value(sensor.contactState)
+  const direction = value(sensor.contactDir)
+  const surface = value(sensor.contactSurface)
+  const reflexes = Array.isArray(sensor.activeReflexes) ? sensor.activeReflexes.join(', ') || 'none' : UNKNOWN
+  const locked = typeof sensor.reflexLocked === 'boolean' ? String(sensor.reflexLocked) : UNKNOWN
+  const margin = value(sensor.minJointMargin)
+  const warning = value(sensor.wsWarn)
+  const signals = Array.isArray(sensor.signals) ? sensor.signals.join(', ') || 'none' : UNKNOWN
+  return [
+    `[SENSOR_PACKET #${frame.observationId} t=${time} epoch=${frame.epoch} goal=${frame.goalId} state=${value(sensor.motionState)}]`,
+    `POSE: pos=(${position})cm rpy=(${rpy})deg vel=(${velocity})cm/s`,
+    `DEPTH_3x3(cm): ${depth} (center=${value(sensor.centerDepthCm, 'cm')}, relief=${value(sensor.objReliefCm, 'cm')})`,
+    `GRIP: state=${gripState} profile=${gripProfile} width=${width}`,
+    `CONTACT: state=${contact} dir=${direction} surface=${surface}`,
+    `REFLEX: active=[${reflexes}] locked=${locked}`,
+    `LIMITS: min_joint_margin=${margin} ws_warn=${warning}`,
+    `SIGNALS: ${signals}`,
+  ].join('\n')
+}
+
+export class PerceptionRouter {
+  private latestByEpisode = new Map<string, TelemetryFrame>()
+  private frames: TelemetryFrame[] = []
+  private causalFrames: TelemetryFrame[] = []
+  private anomalies: Array<{ frame?: TelemetryFrame; receipt?: unknown }> = []
+
+  constructor(
+    readonly mode: ObservationMode = config.observationMode,
+    readonly maxFrames = 20,
+    readonly retentionMs = 10_000,
+    readonly sampleIntervalMs = 500,
+  ) {}
+
+  route(frame: TelemetryFrame): TelemetryFrame | undefined {
+    const prior = this.latestByEpisode.get(frame.episodeId)
+    if (prior && frame.observationId <= prior.observationId) return undefined
+    const filtered = this.filter(frame)
+    this.latestByEpisode.set(frame.episodeId, filtered)
+    if (this.frames.at(-1)?.episodeId !== frame.episodeId) {
+      this.frames = []
+      this.causalFrames = []
+    }
+    const lastFrame = this.frames.at(-1)
+    if (!lastFrame || frame.captureMonoMs - lastFrame.captureMonoMs >= this.sampleIntervalMs) {
+      this.frames.push(filtered)
+      this.causalFrames.push({ ...frame, sensor: { ...frame.sensor } })
+      const cutoff = frame.captureMonoMs - this.retentionMs
+      while (this.frames.length > this.maxFrames || (this.frames[0] && this.frames[0].captureMonoMs < cutoff)) {
+        this.frames.shift()
+        this.causalFrames.shift()
+      }
+    }
+    return filtered
+  }
+
+  ingest(frame: TelemetryFrame) {
+    return this.route(frame)
+  }
+
+  latest(episodeId?: string) {
+    if (episodeId) return this.latestByEpisode.get(episodeId)
+    let latest: TelemetryFrame | undefined
+    for (const frame of this.latestByEpisode.values()) {
+      if (!latest || frame.captureMonoMs > latest.captureMonoMs) latest = frame
+    }
+    return latest
+  }
+
+  get keyframes() {
+    return [...this.frames]
+  }
+
+  get causalKeyframes() {
+    return [...this.causalFrames]
+  }
+
+  retainAnomaly(frame?: TelemetryFrame, receipt?: unknown) {
+    this.anomalies.push({ frame: frame ? this.filter(frame) : undefined, receipt })
+    if (this.anomalies.length > 100) this.anomalies.shift()
+  }
+
+  get anomalyFrames() {
+    return [...this.anomalies]
+  }
+
+  format(frame: TelemetryFrame) {
+    return formatSensorPacket(this.filter(frame))
+  }
+
+  private filter(frame: TelemetryFrame): TelemetryFrame {
+    const clone: TelemetryFrame = { ...frame, sensor: { ...frame.sensor } }
+    if (this.mode !== 'oracle') {
+      const privilegedKeys = [
+        'oracleFields',
+        'targetTruth',
+        'targetIsGrasped',
+        'isGrasping',
+        'objectPoseCm',
+        'cubePoseCm',
+        'slipVelocity',
+        'slipRate',
+        'extra',
+        'oracle',
+      ]
+      delete clone.oracle
+      for (const key of privilegedKeys) {
+        delete clone[key]
+        delete clone.sensor[key]
+      }
+      if (this.mode === 'sensors' && clone.rawSummary && typeof clone.rawSummary === 'object') {
+        const sanitized: Record<string, unknown> = { ...clone.rawSummary }
+        for (const key of privilegedKeys) delete sanitized[key]
+        if (Object.keys(sanitized).length > 0) clone.rawSummary = sanitized
+        else delete clone.rawSummary
+      } else {
+        delete clone.rawSummary
+      }
+    }
+    if (this.mode === 'vision') {
+      clone.sensor = {
+        eePosCm: UNKNOWN,
+        eeRpyDeg: UNKNOWN,
+        eeVelCmS: UNKNOWN,
+        depthGridCm: UNKNOWN,
+        centerDepthCm: UNKNOWN,
+        objReliefCm: UNKNOWN,
+        holdState: 'unknown',
+        holdProfile: 'unknown',
+        gripWidthCm: UNKNOWN,
+        contactState: 'unknown',
+        contactDir: 'unknown',
+        contactSurface: 'unknown',
+        activeReflexes: UNKNOWN,
+        wsWarn: UNKNOWN,
+        minJointMargin: UNKNOWN,
+        motionState: UNKNOWN,
+        reflexLocked: UNKNOWN,
+        signals: UNKNOWN,
+      }
+    }
+    if (this.mode === 'sensors') {
+      delete clone.sensor.oracle
+    }
+    return clone
+  }
+}

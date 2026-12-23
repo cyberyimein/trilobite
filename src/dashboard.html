@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>blobfish — Telemetry &amp; A/B Console</title>
+<title>blobfish — Telemetry Console</title>
+<link rel="icon" type="image/png" href="/blobfish-icon.png" />
 <style>
   :root {
     color-scheme: light;
@@ -114,8 +115,8 @@
     background: var(--surface-glass);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    display: flex;
+    justify-content: space-between;
     align-items: center;
     gap: 14px;
     flex-shrink: 0;
@@ -139,7 +140,6 @@
     box-shadow: inset 0 1px rgba(255, 255, 255, 0.9);
     display: grid;
     place-items: center;
-    color: var(--ink);
   }
 
   .brand-copy {
@@ -172,46 +172,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  /* Segmented Navigation Tabs */
-  .tabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    background: var(--surface-muted);
-    padding: 3px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--line);
-    justify-self: center;
-  }
-
-  .tab-btn {
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--muted);
-    min-height: 34px;
-    padding: 0 14px;
-    border-radius: var(--radius-sm);
-    font-family: var(--font-ui);
-    font-size: 12.5px;
-    font-weight: 500;
-    letter-spacing: -0.01em;
-    cursor: pointer;
-    transition: background 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
-    white-space: nowrap;
-  }
-
-  .tab-btn:hover {
-    color: var(--ink);
-    background: rgba(250, 252, 254, 0.6);
-  }
-
-  .tab-btn.active {
-    background: var(--surface);
-    color: var(--ink);
-    border-color: var(--line);
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
   }
 
   .topbar-right {
@@ -531,7 +491,7 @@
     min-height: 0;
     display: none;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
 
   /* Mode A Empty State */
@@ -604,8 +564,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 8px 14px;
-    min-height: 44px;
+    padding: 6px 14px;
+    min-height: 38px;
   }
 
   .run-header-left {
@@ -709,7 +669,7 @@
   }
 
   .kpi-card {
-    padding: 9px 13px;
+    padding: 6px 12px;
     border-right: 1px solid var(--line);
     min-width: 0;
   }
@@ -755,13 +715,18 @@
     text-overflow: ellipsis;
   }
 
-  /* Cards & Split View — Flexible height so Gantt stays above the fold */
+  /* Cards & Split View — Flexible height so Gantt / RUA dock stays above the fold */
   .split-grid {
     flex: 1 1 0;
-    min-height: 240px;
+    min-height: 260px;
     display: grid;
     grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
-    gap: 12px;
+    gap: 10px;
+  }
+
+  #live-content.is-rua .split-grid {
+    grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+    min-height: 280px;
   }
 
   .card {
@@ -778,6 +743,147 @@
 
   .gantt-card {
     flex-shrink: 0;
+  }
+
+  #rua-dashboard { display: none; gap: 8px; flex-shrink: 0; }
+  #rua-dashboard .card-head { padding: 4px 10px; gap: 8px; min-height: 26px; }
+  #rua-dashboard .card-head h3 { font-size: 12.5px; }
+  #rua-dashboard .card-head .sub { font-size: 10.5px; }
+
+  .rua-timeline-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-family: var(--font-ui);
+    font-size: 10.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .rua-meta-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .rua-meta-item strong { color: var(--ink); font-weight: 600; }
+  .rua-swatch { width: 8px; height: 8px; display: inline-block; flex-shrink: 0; }
+  .rua-swatch-diamond { width: 7px; height: 7px; transform: rotate(45deg); display: inline-block; flex-shrink: 0; }
+
+  .rua-track-wrap { padding: 5px 10px 4px; background: var(--surface); }
+  .rua-track-grid { display: grid; grid-template-columns: 74px minmax(0, 1fr); column-gap: 8px; row-gap: 3px; align-items: center; }
+  .rua-lane-label { font: 10px/1 var(--font-ui); color: var(--muted); text-align: right; white-space: nowrap; }
+  .rua-lane-plot {
+    position: relative;
+    height: 15px;
+    background: #edf2f8;
+    border: 1px solid var(--line);
+    cursor: crosshair;
+    overflow: hidden;
+  }
+  .rua-gridline {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-left: 1px dashed rgba(180, 196, 216, 0.72);
+    pointer-events: none;
+  }
+  .rua-span {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    min-width: 3px;
+    display: flex;
+    align-items: center;
+    padding: 0 3px;
+    overflow: hidden;
+    font: 600 9px/1 var(--font-ui);
+    color: #fafcfe;
+    white-space: nowrap;
+    letter-spacing: -0.02em;
+    opacity: 0.93;
+  }
+  .rua-span:hover { opacity: 1; outline: 1px solid var(--ink); z-index: 2; }
+  .rua-span-brain { background: var(--infer); }
+  .rua-span-cerebellum { background: var(--exec); }
+  .rua-reflex-dot {
+    position: absolute;
+    top: 50%;
+    width: 7px;
+    height: 7px;
+    margin-left: -3.5px;
+    margin-top: -3.5px;
+    transform: rotate(45deg);
+    cursor: pointer;
+    z-index: 2;
+  }
+  .rua-playhead {
+    position: absolute;
+    top: -1px;
+    bottom: -1px;
+    width: 1.5px;
+    background: var(--ink);
+    pointer-events: none;
+    z-index: 3;
+  }
+  .rua-axis-row {
+    grid-column: 2;
+    position: relative;
+    height: 13px;
+    margin-top: 1px;
+    font: 9.5px/1 var(--font-ui);
+    color: var(--subtle);
+    font-variant-numeric: tabular-nums;
+  }
+  .rua-axis-tick { position: absolute; top: 1px; white-space: nowrap; transform: translateX(-50%); }
+  .rua-axis-tick.start { transform: none; }
+  .rua-axis-tick.end { transform: translateX(-100%); }
+
+  .rua-panels { display: grid; grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr); gap: 8px; }
+  .rua-state-wrap { display: flex; flex-direction: column; flex: 1; }
+  .rua-state-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; background: var(--line); }
+  .rua-state-cell { padding: 4px 8px; background: var(--surface); min-width: 0; }
+  .rua-state-label { color: var(--muted); font: 9px/1.15 var(--font-ui); text-transform: uppercase; letter-spacing: .06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rua-state-value { margin-top: 2px; color: var(--ink); font: 600 11px/1.2 var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rua-state-value.is-alert { color: var(--danger); }
+  .rua-reflex-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px;
+    border-top: 1px solid var(--line);
+    background: var(--surface);
+    min-height: 24px;
+    flex: 1;
+  }
+  .rua-reflex-list { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; flex: 1; }
+  .rua-reflex-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    font: 500 10px/1.25 var(--font-ui);
+    color: var(--ink);
+    background: var(--surface-muted);
+    border: 1px solid var(--line);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rua-reflex-none { font: 10.5px/1.2 var(--font-ui); color: var(--subtle); }
+  .rua-step-tag { font: 10px/1 var(--font-ui); color: var(--subtle); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+  .rua-cost-wrap { overflow-x: auto; flex: 1; }
+  .rua-cost-table { width: 100%; border-collapse: collapse; font: 10.5px/1.25 var(--font-ui); font-variant-numeric: tabular-nums; }
+  .rua-cost-table th, .rua-cost-table td { padding: 4px 7px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  .rua-cost-table tbody tr:last-child td { border-bottom: none; }
+  .rua-cost-table th:first-child, .rua-cost-table td:first-child { text-align: left; }
+  .rua-cost-table th { color: var(--muted); font-weight: 500; font-size: 9.5px; text-transform: uppercase; letter-spacing: .04em; padding: 3px 7px; background: var(--surface-subtle); }
+  .rua-cost-table td { color: var(--ink); }
+  .rua-layer-dot { display: inline-block; width: 6px; height: 6px; margin-right: 5px; vertical-align: 1px; }
+  @media (max-width: 960px) {
+    #live-content.is-rua .split-grid { grid-template-columns: 1fr; }
+    .rua-panels { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 520px) {
+    .rua-state-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .rua-track-grid { grid-template-columns: 60px minmax(0, 1fr); }
   }
 
   .card-head {
@@ -817,28 +923,22 @@
   /* Frame Viewer */
   .frame-stage {
     flex: 1 1 0;
-    min-height: 150px;
+    min-height: 180px;
     background: #171d20;
     display: flex;
     align-items: center;
     justify-content: center;
     position: relative;
     overflow: hidden;
-    padding: 6px;
-  }
-
-  .cmp-frames-grid .frame-stage {
-    min-height: 240px;
-    max-height: 380px;
+    padding: 4px;
   }
 
   .frame-stage img {
-    max-width: 100%;
-    max-height: 100%;
+    width: 100%;
+    height: 100%;
     object-fit: contain;
     display: block;
     border-radius: 0;
-    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
   }
 
   .frame-placeholder {
@@ -850,12 +950,12 @@
   .frame-meta-bar {
     display: flex;
     flex-wrap: wrap;
-    gap: 14px;
-    padding: 6px 14px;
+    gap: 12px;
+    padding: 4px 12px;
     border-top: 1px solid var(--line);
     background: var(--surface-subtle);
     font-family: var(--font-ui);
-    font-size: 11px;
+    font-size: 10.5px;
     color: var(--muted);
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
@@ -871,7 +971,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 14px;
+    padding: 5px 12px;
     border-top: 1px solid var(--line);
     background: var(--surface);
     flex-shrink: 0;
@@ -903,13 +1003,15 @@
     color: var(--ink);
   }
 
-  .ctrl-btn.primary-ctrl {
+  .ctrl-btn.primary-ctrl,
+  .ctrl-btn[aria-pressed="true"] {
     background: var(--ink);
     border-color: var(--ink);
     color: #fffefb;
   }
 
-  .ctrl-btn.primary-ctrl:hover {
+  .ctrl-btn.primary-ctrl:hover,
+  .ctrl-btn[aria-pressed="true"]:hover {
     opacity: 0.9;
     background: var(--ink);
     color: #fffefb;
@@ -921,6 +1023,20 @@
   }
 
   /* Event Feed */
+  .event-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .event-tools .sub { max-width: none; }
+
+  .event-feed .event-empty {
+    padding: 16px 8px;
+    color: var(--muted);
+    text-align: center;
+  }
+
   .event-feed {
     flex: 1 1 0;
     min-height: 0;
@@ -988,6 +1104,7 @@
 
   .ev-t { color: var(--subtle); text-align: right; }
   .ev-type { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+  .ev-type.ev-output-type { overflow: visible; }
   .ev-detail { color: var(--muted); word-break: break-word; white-space: pre-wrap; }
 
   /* Gantt */
@@ -1006,158 +1123,6 @@
   .swatch { width: 10px; height: 10px; border-radius: 0; display: inline-block; }
   .gantt-svg { width: 100%; height: auto; display: block; }
 
-  /* Compare Tab */
-  .compare-pane {
-    flex: 1;
-    overflow-y: auto;
-    padding: 18px 20px 32px;
-  }
-
-  .compare-shell {
-    max-width: 1220px;
-    margin: 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-  }
-
-  .compare-head {
-    display: flex;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-
-  .compare-head h2 {
-    font-family: var(--font-display);
-    font-size: 28px;
-    font-weight: 600;
-    color: var(--ink);
-    letter-spacing: -0.015em;
-    line-height: 1.15;
-    margin-top: 4px;
-  }
-
-  .compare-bar {
-    display: grid;
-    grid-template-columns: 1fr 1fr auto;
-    gap: 14px;
-    align-items: end;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-lg);
-    padding: 15px 16px;
-    box-shadow: var(--shadow-card);
-  }
-
-  .select-group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-  .select-group label {
-    font-family: var(--font-ui);
-    font-size: 11px;
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
-
-  select {
-    width: 100%;
-    height: 36px;
-    background: var(--surface-subtle);
-    color: var(--ink);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    padding: 0 11px;
-    font-family: var(--font-ui);
-    font-size: 12px;
-    outline: none;
-    transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease;
-  }
-
-  select:hover { border-color: var(--line-strong); }
-  select:focus {
-    background: var(--surface);
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
-  }
-
-  /* Comparison Table */
-  table.cmp-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-family: var(--font-ui);
-    font-size: 12.5px;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .cmp-table th, .cmp-table td {
-    padding: 11px 16px;
-    text-align: left;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .cmp-table th {
-    font-family: var(--font-ui);
-    font-size: 10.5px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.07em;
-    color: var(--muted);
-    background: var(--surface-subtle);
-  }
-
-  .cmp-table tbody tr:hover td {
-    background: rgba(233, 239, 246, 0.55);
-  }
-
-  .cmp-table tr:last-child td { border-bottom: none; }
-
-  .cmp-metric {
-    font-family: var(--font-display);
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--ink);
-  }
-
-  /* Crisp Delta Badges (4px radius, never 999px) */
-  .delta-badge {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: var(--radius-xs);
-    font-family: var(--font-ui);
-    font-size: 11px;
-    font-weight: 600;
-    border: 1px solid transparent;
-  }
-
-  .delta-good {
-    background: var(--ok-bg);
-    color: var(--ok);
-    border-color: rgba(21, 122, 110, 0.24);
-  }
-
-  .delta-bad {
-    background: var(--danger-bg);
-    color: var(--danger);
-    border-color: rgba(194, 53, 74, 0.22);
-  }
-
-  .delta-neutral {
-    background: var(--surface-muted);
-    color: var(--muted);
-    border-color: var(--line);
-  }
-
-  .cmp-frames-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-  }
-
   /* Responsive Breakpoints */
   @media (max-width: 1300px) {
     header.topbar { padding: 7px 12px; gap: 10px; }
@@ -1171,24 +1136,13 @@
     .split-grid { flex: none; grid-template-columns: 1fr; }
     .split-grid .frame-stage { min-height: 240px; max-height: 360px; }
     .split-grid .event-feed { max-height: 320px; }
-    .cmp-frames-grid { grid-template-columns: 1fr; }
     aside { width: 256px; }
   }
 
   @media (max-width: 820px) {
     body { overflow: auto; }
     .view { overflow: visible; }
-    header.topbar {
-      grid-template-columns: 1fr auto;
-      grid-template-areas:
-        "brand right"
-        "tabs tabs";
-      margin: 0;
-    }
-    .brand { grid-area: brand; }
-    .topbar-right { grid-area: right; }
-    .tabs { grid-area: tabs; width: 100%; justify-self: stretch; }
-    .tab-btn { flex: 1; min-height: 38px; text-align: center; }
+    header.topbar { margin: 0; }
 
     #view-live {
       flex-direction: column;
@@ -1200,8 +1154,6 @@
     }
     .main-pane { overflow: visible; padding: 0 0 20px; }
     .run-id-text { display: none; }
-    .compare-bar { grid-template-columns: 1fr; }
-    .compare-pane { padding: 14px 12px 24px; }
   }
 
   @media (max-width: 520px) {
@@ -1218,27 +1170,15 @@
 <header class="topbar">
   <div class="brand">
     <div class="logo-badge" aria-hidden="true">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <circle cx="18.2" cy="5.5" r="1.4" stroke="#0e7490" stroke-width="1.4"/>
-        <circle cx="20.4" cy="8.8" r="0.9" fill="#0e7490"/>
-        <path d="M5.5 14.2C5.5 10.6 8.3 8.2 12.2 8.2C16.1 8.2 19 10.7 19 14.1C19 17.2 16.5 18.8 12.2 18.8C8.1 18.8 5.5 17.3 5.5 14.2Z" stroke="#0f172a" stroke-width="1.5" fill="rgba(14,116,144,0.09)"/>
-        <path d="M5.6 13.8L3 11.8V16.4L5.6 14.8" stroke="#0f172a" stroke-width="1.4" stroke-linejoin="round"/>
-        <circle cx="14.7" cy="12.7" r="1" fill="#0f172a"/>
-        <path d="M12.3 15.6C13.2 16.2 14.6 16.2 15.6 15.5" stroke="#0e7490" stroke-width="1.35" stroke-linecap="round"/>
-      </svg>
+      <img src="/blobfish-icon.png" width="28" height="28" alt="" />
     </div>
     <div class="brand-copy">
       <div class="brand-title-row">
         <h1>blobfish</h1>
       </div>
-      <span class="brand-sub">telemetry &amp; A/B console</span>
+      <span class="brand-sub">telemetry console</span>
     </div>
   </div>
-
-  <nav class="tabs" role="tablist" aria-label="Workspace Views">
-    <button class="tab-btn active" data-tab="live" role="tab" aria-selected="true">Live &amp; Replay</button>
-    <button class="tab-btn" data-tab="compare" role="tab" aria-selected="false">Compare (Mode 1 vs Mode 2)</button>
-  </nav>
 
   <div class="topbar-right">
     <div id="live-pill" class="live-pill">
@@ -1282,7 +1222,7 @@
         </div>
         <h2>Blobfish Console</h2>
         <p>Select a recorded run from the sidebar or start a live session to inspect frames, events, and execution overlap.</p>
-        <code>npm start -- compare --mock --ui</code>
+        <code>npm start -- mode2 --mock --ui</code>
       </div>
     </div>
 
@@ -1306,7 +1246,7 @@
       <div class="split-grid">
         <div class="card">
           <div class="card-head">
-            <h3>Frame Viewer</h3>
+            <h3 id="frame-viewer-title">Frame Viewer</h3>
             <span id="frame-counter" class="sub">0 / 0</span>
           </div>
           <div class="frame-stage" id="frame-stage">
@@ -1329,9 +1269,33 @@
         <div class="card">
           <div class="card-head">
             <h3>Event &amp; Action Feed</h3>
-            <span id="event-count" class="sub">0 events</span>
+            <div class="event-tools">
+              <button class="ctrl-btn" type="button" data-event-filter="actions" aria-pressed="false" aria-controls="event-feed">Actions</button>
+              <button class="ctrl-btn" type="button" data-event-filter="outputs" aria-pressed="false" aria-controls="event-feed">Model outputs</button>
+              <span id="event-count" class="sub">0 events</span>
+            </div>
           </div>
           <div id="event-feed" class="event-feed"></div>
+        </div>
+      </div>
+
+      <div id="rua-dashboard">
+        <div class="card">
+          <div class="card-head">
+            <h3>3-Track Timeline</h3>
+            <div id="rua-track-summary" class="rua-timeline-meta"></div>
+          </div>
+          <div id="rua-track" class="rua-track-wrap"></div>
+        </div>
+        <div class="rua-panels">
+          <div class="card">
+            <div class="card-head"><h3>Sensor &amp; Reflex State</h3><span id="rua-sensor-time" class="sub">No samples</span></div>
+            <div id="rua-sensor-state" class="rua-state-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Per-Layer Cost &amp; Cache Readout</h3><span id="rua-cost-sub" class="sub"></span></div>
+            <div id="rua-layer-cost" class="rua-cost-wrap"></div>
+          </div>
         </div>
       </div>
 
@@ -1352,97 +1316,6 @@
   </main>
 </section>
 
-<!-- TAB 2: COMPARE -->
-<section id="view-compare" class="view">
-  <div class="compare-pane">
-    <div class="compare-shell">
-      <div class="compare-head">
-        <div>
-          <div class="kicker">BLOBFISH / A/B BENCHMARK</div>
-          <h2>Mode 1 vs Mode 2 Comparison</h2>
-        </div>
-        <button id="btn-cmp-refresh" class="btn-primary">Reload Runs</button>
-      </div>
-
-      <div class="compare-bar">
-        <div class="select-group">
-          <label for="select-run-a"><span class="pill mode1">Run A</span> Baseline (Mode 1)</label>
-          <select id="select-run-a"></select>
-        </div>
-        <div class="select-group">
-          <label for="select-run-b"><span class="pill mode2">Run B</span> Streaming (Mode 2)</label>
-          <select id="select-run-b"></select>
-        </div>
-        <button id="btn-cmp-swap" class="btn-secondary" style="height:36px">Swap</button>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h3>Side-by-Side KPI Comparison</h3>
-          <span id="cmp-task-label" class="sub"></span>
-        </div>
-        <div style="overflow-x:auto">
-          <table class="cmp-table">
-            <thead>
-              <tr>
-                <th>Metric</th>
-                <th>Run A (Mode 1)</th>
-                <th>Run B (Mode 2)</th>
-                <th>Delta / Speedup</th>
-              </tr>
-            </thead>
-            <tbody id="cmp-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h3>Time-Aligned Dual Gantt Chart</h3>
-          <div class="gantt-legend">
-            <span class="legend-item"><span class="swatch" style="background:var(--infer)"></span>LLM Inference</span>
-            <span class="legend-item"><span class="swatch" style="background:var(--exec)"></span>GUI Execution</span>
-            <span class="legend-item"><span class="swatch" style="background:var(--overlap)"></span>Overlap</span>
-            <span class="legend-item"><span class="swatch" style="background:var(--frame)"></span>Frame</span>
-            <span class="legend-item"><span class="swatch" style="background:var(--preempt)"></span>Preempt</span>
-          </div>
-        </div>
-        <div id="dual-gantt" class="gantt-wrap"></div>
-      </div>
-
-      <div class="cmp-frames-grid">
-        <div class="card">
-          <div class="card-head">
-            <h3><span class="pill mode1">Run A</span> Frame Inspector</h3>
-            <span id="cmp-a-counter" class="sub">0 / 0</span>
-          </div>
-          <div class="frame-stage" id="cmp-a-stage"><span class="frame-placeholder">No frames</span></div>
-          <div class="frame-meta-bar" id="cmp-a-meta"><span>Frame <strong>—</strong></span></div>
-          <div class="frame-controls">
-            <button id="cmp-a-prev" class="ctrl-btn">Prev</button>
-            <button id="cmp-a-next" class="ctrl-btn">Next</button>
-            <input id="cmp-a-slider" type="range" min="0" max="0" value="0" aria-label="Run A frame timeline" />
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3><span class="pill mode2">Run B</span> Frame Inspector</h3>
-            <span id="cmp-b-counter" class="sub">0 / 0</span>
-          </div>
-          <div class="frame-stage" id="cmp-b-stage"><span class="frame-placeholder">No frames</span></div>
-          <div class="frame-meta-bar" id="cmp-b-meta"><span>Frame <strong>—</strong></span></div>
-          <div class="frame-controls">
-            <button id="cmp-b-prev" class="ctrl-btn">Prev</button>
-            <button id="cmp-b-next" class="ctrl-btn">Next</button>
-            <input id="cmp-b-slider" type="range" min="0" max="0" value="0" aria-label="Run B frame timeline" />
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
-
 <script>
 (() => {
   const state = {
@@ -1450,18 +1323,17 @@
     selectedId: null,
     detail: null,
     frameIdx: 0,
+    eventFilter: '',
     playing: false,
     playTimer: null,
-    cmpAId: null,
-    cmpBId: null,
-    cmpADetail: null,
-    cmpBDetail: null,
-    cmpAIdx: 0,
-    cmpBIdx: 0,
     refreshTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
+  const modelOutputLabels = new Map([
+    ['brain_plan', 'Brain output'],
+    ['cerebellum_output', 'Cerebellum output'],
+  ]);
 
   function esc(str) {
     return String(str ?? '')
@@ -1483,8 +1355,13 @@
   }
 
   function fmtUsd(usd) {
-    if (!usd) return '$0.0000';
+    if (usd === null || usd === undefined || Number.isNaN(usd)) return '—';
+    if (usd === 0) return '$0.0000';
     return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(3)}`;
+  }
+
+  function fmtTokens(tokens) {
+    return tokens === null || tokens === undefined || Number.isNaN(tokens) ? '—' : Number(tokens).toLocaleString();
   }
 
   function modeClass(mode) {
@@ -1511,22 +1388,6 @@
     return out;
   }
 
-  // Tabs
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.tab-btn').forEach((b) => {
-        b.classList.remove('active');
-        b.setAttribute('aria-selected', 'false');
-      });
-      btn.classList.add('active');
-      btn.setAttribute('aria-selected', 'true');
-      const tab = btn.dataset.tab;
-      $('view-live').classList.toggle('active', tab === 'live');
-      $('view-compare').classList.toggle('active', tab === 'compare');
-      if (tab === 'compare') syncCompareSelectors();
-    });
-  });
-
   // Data loading
   async function loadRuns(autoSelect = false) {
     const res = await fetch('/api/runs');
@@ -1536,7 +1397,6 @@
     if (autoSelect && !state.selectedId && state.runs.length) {
       await selectRun(state.runs[0].id);
     }
-    syncCompareSelectors();
   }
 
   async function selectRun(id) {
@@ -1603,6 +1463,11 @@
     $('live-content').style.display = 'flex';
 
     const { meta, events, spans, frames } = state.detail;
+    const isRua = meta.mode === 'rua';
+    $('live-content').classList.toggle('is-rua', isRua);
+    $('rua-dashboard').style.display = isRua ? 'grid' : 'none';
+    document.querySelector('.gantt-card').style.display = isRua ? 'none' : '';
+    $('frame-viewer-title').textContent = isRua ? 'Dual-Camera Mosaic Frame Viewer' : 'Frame Viewer';
     const pill = $('detail-mode-pill');
     pill.className = `pill ${modeClass(meta.mode)}`;
     pill.textContent = meta.mode;
@@ -1658,6 +1523,7 @@
     `).join('');
 
     renderEventFeed(events, frames);
+    renderRuaDashboard();
     syncLiveFrame(true);
   }
 
@@ -1665,7 +1531,216 @@
     if (!state.detail) return;
     renderFrameViewer(state.detail.frames, state.frameIdx, 'frame-stage', 'frame-meta', 'frame-counter', 'frame-slider', 'btn-prev', 'btn-next');
     renderSingleGantt();
+    renderRuaSensorState();
+    renderRuaTimeline();
     syncEventFeedHighlight(scrollFeed);
+  }
+
+  function findNearestFrameIdx(frames, targetT) {
+    if (!frames || !frames.length) return -1;
+    let bestIdx = 0;
+    let bestDiff = Math.abs(frames[0].t - targetT);
+    for (let i = 1; i < frames.length; i++) {
+      const diff = Math.abs(frames[i].t - targetT);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function findSensorSample(series, targetT) {
+    if (!series || !series.length) return null;
+    if (targetT === null || targetT === undefined) return series[series.length - 1];
+    let best = series[0];
+    let bestDiff = Math.abs(best.t - targetT);
+    for (let i = 1; i < series.length; i++) {
+      const diff = Math.abs(series[i].t - targetT);
+      if (diff <= bestDiff) {
+        bestDiff = diff;
+        best = series[i];
+      }
+    }
+    return best;
+  }
+
+  function summarizeTrackSpans(spans) {
+    const calls = spans.length;
+    const usageCalls = spans.filter((s) => s.usagePresent).length;
+    const costCalls = spans.filter((s) => (s.usd || 0) > 0).length;
+    const promptTokens = spans.reduce((sum, s) => sum + (s.promptTokens || 0), 0);
+    const completionTokens = spans.reduce((sum, s) => sum + (s.completionTokens || 0), 0);
+    const cachedTokens = spans.reduce((sum, s) => sum + (s.cachedTokens || 0), 0);
+    const images = spans.reduce((sum, s) => sum + (s.images || 0), 0);
+    const usd = spans.reduce((sum, s) => sum + (s.usd || 0), 0);
+    return {
+      calls,
+      promptTokens: usageCalls > 0 ? promptTokens : null,
+      completionTokens: usageCalls > 0 ? completionTokens : null,
+      images,
+      usd: costCalls > 0 ? usd : null,
+      cacheReadRatio: usageCalls > 0 && promptTokens > 0 ? cachedTokens / promptTokens : null,
+      usageCoverage: calls > 0 ? usageCalls / calls : 0,
+      costCoverage: calls > 0 ? costCalls / calls : 0,
+    };
+  }
+
+  function renderRuaSensorState() {
+    if (!state.detail || state.detail.meta.mode !== 'rua') return;
+    const activeFrame = state.detail.frames.length
+      ? state.detail.frames[Math.max(0, Math.min(state.frameIdx, state.detail.frames.length - 1))]
+      : null;
+    const sample = findSensorSample(state.detail.sensorSeries, activeFrame ? activeFrame.t : null);
+    $('rua-sensor-time').textContent = sample ? `Obs ${sample.observationId} · ${fmtMs(sample.t)}` : 'No samples';
+    const sensorCells = [
+      ['Hold', sample?.holdState ?? '—', false],
+      ['Contact', sample?.contactState ?? '—', false],
+      ['Z', sample?.zCm === undefined ? '—' : `${sample.zCm.toFixed(2)} cm`, false],
+      ['Depth', sample?.centerDepthCm === undefined ? '—' : `${sample.centerDepthCm.toFixed(2)} cm`, false],
+      ['Locked', sample?.locked === undefined ? '—' : (sample.locked ? 'YES' : 'no'), sample?.locked === true],
+    ];
+    const reflexes = sample?.activeReflexes?.length
+      ? sample.activeReflexes.map((r) => `<span class="rua-reflex-chip" title="${esc(r)}">${esc(r)}</span>`).join('')
+      : '<span class="rua-reflex-none">none</span>';
+    const stepTag = sample?.physicsStep !== undefined ? `<span class="rua-step-tag">step ${sample.physicsStep}</span>` : '';
+    $('rua-sensor-state').innerHTML = `
+      <div class="rua-state-grid">${sensorCells.map(([label, value, alert]) => `
+        <div class="rua-state-cell"><div class="rua-state-label">${esc(label)}</div><div class="rua-state-value${alert ? ' is-alert' : ''}" title="${esc(value)}">${esc(value)}</div></div>
+      `).join('')}</div>
+      <div class="rua-reflex-bar">
+        <span class="rua-state-label">Reflexes</span>
+        <div class="rua-reflex-list">${reflexes}</div>
+        ${stepTag}
+      </div>
+    `;
+  }
+
+  function renderRuaDashboard() {
+    if (!state.detail || state.detail.meta.mode !== 'rua') return;
+    renderRuaSensorState();
+
+    const summary = state.detail.robotSummary;
+    const tracks = state.detail.tracks || { brain: [], cerebellum: [], reflex: [] };
+    const isLiveFallback = !summary && (tracks.brain.length > 0 || tracks.cerebellum.length > 0);
+    const brainLayer = summary ? summary.brain : isLiveFallback ? summarizeTrackSpans(tracks.brain) : null;
+    const cerebLayer = summary ? summary.cerebellum : isLiveFallback ? summarizeTrackSpans(tracks.cerebellum) : null;
+    const costSub = $('rua-cost-sub');
+
+    if (!brainLayer || !cerebLayer) {
+      costSub.textContent = '';
+      $('rua-layer-cost').innerHTML = '<div class="rua-state-cell" style="color:var(--subtle);font:11px var(--font-ui)">Layer usage is unavailable.</div>';
+      return;
+    }
+
+    const totalCalls = (brainLayer.calls || 0) + (cerebLayer.calls || 0);
+    const totalImages = Number(brainLayer.images || 0) + Number(cerebLayer.images || 0);
+    const totalUsd = (brainLayer.usd || 0) + (cerebLayer.usd || 0);
+    costSub.textContent = `${isLiveFallback ? 'Live · ' : ''}${totalCalls} calls · ${totalImages} img · ${fmtUsd(totalUsd)}`;
+
+    const rows = [
+      ['Brain', 'var(--infer)', brainLayer],
+      ['Cerebellum', 'var(--exec)', cerebLayer],
+    ];
+    $('rua-layer-cost').innerHTML = `
+      <table class="rua-cost-table">
+        <thead><tr><th>Layer</th><th>Input</th><th>Output</th><th>Img</th><th>USD</th><th>Cache</th><th>Usage</th><th>Cost</th></tr></thead>
+        <tbody>${rows.map(([label, color, layer]) => `
+          <tr>
+            <td><span class="rua-layer-dot" style="background:${color}"></span>${label}</td>
+            <td>${fmtTokens(layer.promptTokens)}</td>
+            <td>${fmtTokens(layer.completionTokens)}</td>
+            <td>${Number(layer.images || 0)}</td>
+            <td>${fmtUsd(layer.usd)}</td>
+            <td>${fmtPct(layer.cacheReadRatio)}</td>
+            <td>${fmtPct(layer.usageCoverage)}</td>
+            <td>${fmtPct(layer.costCoverage)}</td>
+          </tr>`).join('')}</tbody>
+      </table>
+    `;
+  }
+
+  function renderRuaTimeline() {
+    if (!state.detail || state.detail.meta.mode !== 'rua') return;
+    const detail = state.detail;
+    const tracks = detail.tracks || { brain: [], cerebellum: [], reflex: [] };
+    const maxMs = Math.max(1, detail.meta.wallMs, ...tracks.reflex.map((event) => event.t));
+    const pct = (time) => Math.max(0, Math.min(100, (time / maxMs) * 100));
+    const totalDur = (spans) => spans.reduce((sum, s) => sum + Math.max(0, s.endMs - s.startMs), 0);
+    const brainDur = totalDur(tracks.brain);
+    const cerebDur = totalDur(tracks.cerebellum);
+    const activeFrame = detail.frames.length
+      ? detail.frames[Math.max(0, Math.min(state.frameIdx, detail.frames.length - 1))]
+      : null;
+    const playheadPct = activeFrame ? pct(activeFrame.t) : null;
+    const hasCritical = tracks.reflex.some((ev) => ev.severity.toUpperCase() === 'CRITICAL' || ev.locked);
+
+    $('rua-track-summary').innerHTML = `
+      <span class="rua-meta-item"><span class="rua-swatch" style="background:var(--infer)"></span>Brain <strong>${tracks.brain.length}</strong> · ${esc(fmtMs(brainDur))}</span>
+      <span class="rua-meta-item"><span class="rua-swatch" style="background:var(--exec)"></span>Cerebellum <strong>${tracks.cerebellum.length}</strong> · ${esc(fmtMs(cerebDur))}</span>
+      <span class="rua-meta-item"><span class="rua-swatch-diamond" style="background:${hasCritical ? 'var(--danger)' : 'var(--warning)'}"></span>Reflex <strong>${tracks.reflex.length}</strong></span>
+      ${activeFrame ? `<span class="rua-meta-item">Playhead <strong>#${activeFrame.id} · ${esc(fmtMs(activeFrame.t))}</strong></span>` : ''}
+    `;
+
+    const gridTicks = [0, 25, 50, 75, 100];
+    const gridLinesHtml = gridTicks.slice(1, -1).map((p) => `<span class="rua-gridline" style="left:${p}%"></span>`).join('');
+    const playheadHtml = playheadPct !== null ? `<span class="rua-playhead" style="left:${playheadPct}%"></span>` : '';
+
+    const renderSpanBars = (spans, cls, name) => spans.map((span) => {
+      const leftPct = pct(span.startMs);
+      const widthPct = Math.max(0.35, pct(Math.max(span.endMs, span.startMs + 2)) - leftPct);
+      const durMs = Math.max(0, span.endMs - span.startMs);
+      const tokTotal = (span.promptTokens || 0) + (span.completionTokens || 0);
+      const tokShort = tokTotal >= 1000 ? `${(tokTotal / 1000).toFixed(1)}k` : tokTotal > 0 ? String(tokTotal) : '';
+      const inlineLabel = widthPct >= 14 && tokShort
+        ? `${fmtMs(durMs)} · ${tokShort}`
+        : widthPct >= 7
+          ? fmtMs(durMs)
+          : '';
+      const spanTitle = `${name}: ${fmtMs(span.startMs)} → ${fmtMs(span.endMs)} (${fmtMs(durMs)}) · ${fmtTokens(span.promptTokens)}/${fmtTokens(span.completionTokens)} tok${span.usd ? ` · ${fmtUsd(span.usd)}` : ''}`;
+      return `<div class="rua-span ${cls}" style="left:${leftPct}%;width:${widthPct}%" title="${esc(spanTitle)}">${esc(inlineLabel)}</div>`;
+    }).join('');
+
+    const reflexHtml = tracks.reflex.map((ev) => {
+      const leftPct = pct(ev.t);
+      const color = ev.severity.toUpperCase() === 'CRITICAL' || ev.locked ? 'var(--danger)' : 'var(--warning)';
+      const title = `${ev.code} · ${ev.severity}${ev.locked ? ' · locked' : ''} @ ${fmtMs(ev.t)}`;
+      return `<span class="rua-reflex-dot" data-reflex-t="${ev.t}" style="left:${leftPct}%;background:${color}" title="${esc(title)}"></span>`;
+    }).join('');
+
+    const axisHtml = gridTicks.map((p, i) => {
+      const cls = i === 0 ? 'start' : i === gridTicks.length - 1 ? 'end' : '';
+      return `<span class="rua-axis-tick ${cls}" style="left:${p}%">${esc(fmtMs((maxMs * p) / 100))}</span>`;
+    }).join('');
+
+    const container = $('rua-track');
+    container.innerHTML = `
+      <div class="rua-track-grid">
+        <div class="rua-lane-label" style="color:var(--infer)">Brain</div>
+        <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(tracks.brain, 'rua-span-brain', 'Brain')}${playheadHtml}</div>
+        <div class="rua-lane-label" style="color:var(--exec)">Cerebellum</div>
+        <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(tracks.cerebellum, 'rua-span-cerebellum', 'Cerebellum')}${playheadHtml}</div>
+        <div class="rua-lane-label">Reflex</div>
+        <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${reflexHtml}${playheadHtml}</div>
+        <div class="rua-axis-row">${axisHtml}</div>
+      </div>
+    `;
+
+    container.querySelectorAll('[data-scrub="1"]').forEach((lane) => {
+      lane.addEventListener('click', (e) => {
+        if (!state.detail || !state.detail.frames.length) return;
+        const reflexTarget = e.target.closest('[data-reflex-t]');
+        const targetT = reflexTarget
+          ? Number(reflexTarget.getAttribute('data-reflex-t'))
+          : Math.max(0, Math.min(1, (e.clientX - lane.getBoundingClientRect().left) / Math.max(1, lane.getBoundingClientRect().width))) * maxMs;
+        const idx = findNearestFrameIdx(state.detail.frames, targetT);
+        if (idx >= 0) {
+          stopPlay();
+          state.frameIdx = idx;
+          syncLiveFrame(true);
+        }
+      });
+    });
   }
 
   function renderSingleGantt() {
@@ -1718,13 +1793,24 @@
     const clamped = Math.max(0, Math.min(idx, frames.length - 1));
     const f = frames[clamped];
     const { cursor, diff } = parseFrameMeta(f.text);
+    const firstLine = (f.text || '').split('\n')[0].trim();
+    const obsMatch = firstLine.match(/^\[ROBOT OBSERVATION #(\d+)\]\s*(.*)$/i);
     stage.innerHTML = `<img src="${esc(f.url)}" alt="Frame #${f.id}" />`;
-    metaEl.innerHTML = `
-      <span>Frame <strong>#${f.id}</strong></span>
-      <span>Time <strong>${fmtMs(f.t)}</strong></span>
-      <span>Cursor <strong>${esc(cursor)}</strong></span>
-      <span>Diff <strong>${esc(diff)}</strong></span>
-    `;
+    if (obsMatch) {
+      metaEl.innerHTML = `
+        <span>Frame <strong>#${f.id}</strong></span>
+        <span>Time <strong>${fmtMs(f.t)}</strong></span>
+        <span>Obs <strong>#${esc(obsMatch[1])}</strong></span>
+        ${obsMatch[2] ? `<span>State <strong>${esc(obsMatch[2])}</strong></span>` : ''}
+      `;
+    } else {
+      metaEl.innerHTML = `
+        <span>Frame <strong>#${f.id}</strong></span>
+        <span>Time <strong>${fmtMs(f.t)}</strong></span>
+        <span>Cursor <strong>${esc(cursor)}</strong></span>
+        <span>Diff <strong>${esc(diff)}</strong></span>
+      `;
+    }
     counter.textContent = `${clamped + 1} / ${frames.length}`;
     slider.max = String(frames.length - 1);
     slider.value = String(clamped);
@@ -1732,10 +1818,36 @@
     nextBtn.disabled = clamped >= frames.length - 1;
   }
 
+  function isRobotActionEvent(ev) {
+    return ev.event === 'robot_action' || ev.event.startsWith('robot_action_');
+  }
+
+  function isActionEvent(ev) {
+    return ev.event.startsWith('action_') || isRobotActionEvent(ev);
+  }
+
   function formatEventDetail(ev) {
+    if (ev.event === 'brain_plan') {
+      if (typeof ev.output === 'string' && ev.output.trim()) return ev.output.trim();
+      const goals = Array.isArray(ev.goals) ? ev.goals.map((goal) => [goal?.goalId, goal?.kind].filter(Boolean).join(' · ')) : [];
+      return [ev.queueOp, ev.diagnosis, ...goals].filter(Boolean).join('\n');
+    }
+    if (ev.event === 'cerebellum_output') {
+      const context = [
+        ev.goalId,
+        ev.observationId == null ? '' : `Observation #${ev.observationId}`,
+      ].filter(Boolean).join(' · ');
+      const errors = Array.isArray(ev.errors) ? ev.errors : [];
+      const issues = [ev.ambiguityError, ...errors].filter(Boolean).join('\n');
+      const output = typeof ev.output === 'string' ? ev.output.trim() : '';
+      return [context, output || 'Empty response', issues].filter(Boolean).join('\n');
+    }
     if (ev.event === 'frame') return (ev.text || '').split('\n')[0];
     if (ev.event === 'action_start' || ev.event === 'action_end') return JSON.stringify(ev.action ?? {});
     if (ev.event === 'action_error') return String(ev.error ?? '');
+    if (isRobotActionEvent(ev)) {
+      return [ev.id == null ? '' : `#${ev.id}`, ev.op, ev.status, ev.error].filter(Boolean).join(' · ');
+    }
     if (ev.event === 'validation') {
       const prefix = ev.ok ? 'OK ' : 'REJECTED ';
       const d = ev.detail;
@@ -1755,7 +1867,7 @@
     if (ev.event === 'usage') {
       const u = ev.usage;
       if (!u) return ev.ttftMs ? `ttft=${Math.round(ev.ttftMs)}ms` : 'no usage reported';
-      return `in=${u.prompt_tokens ?? 0} out=${u.completion_tokens ?? 0} cost=${fmtUsd(u.cost ?? 0)}`;
+      return `in=${fmtTokens(u.prompt_tokens)} out=${fmtTokens(u.completion_tokens)} cost=${fmtUsd(u.cost)}`;
     }
     if (ev.event === 'summary') return `result=${ev.result ?? ''} score=${ev.evaluation?.score ?? 'n/a'} wall=${fmtMs(ev.wallMs)}`;
     if (ev.event === 'error') return String(ev.error ?? '');
@@ -1765,10 +1877,12 @@
 
   function eventClass(ev) {
     if (ev.event === 'frame') return 'ev-frame';
+    if (ev.event === 'brain_plan') return 'ev-infer';
+    if (ev.event === 'cerebellum_output') return ev.ambiguityError || ev.errors?.length ? 'ev-err' : 'ev-action';
     if (ev.event === 'inference_start' || ev.event === 'inference_end' || ev.event === 'usage') return 'ev-infer';
-    if (ev.event === 'action_start' || ev.event === 'action_end') return 'ev-action';
+    if (isActionEvent(ev)) return ev.event.endsWith('_error') ? 'ev-err' : 'ev-action';
     if (ev.event === 'validation') return ev.ok ? 'ev-ok' : 'ev-err';
-    if (ev.event === 'action_error' || ev.event === 'error') return 'ev-err';
+    if (ev.event === 'error') return 'ev-err';
     if (ev.event === 'preempt') return 'ev-preempt';
     if (ev.event === 'memory') return 'ev-infer';
     if (ev.event === 'guard') return ev.kind === 'zoom' || ev.kind === 'inspect' ? 'ev-frame' : 'ev-preempt';
@@ -1777,21 +1891,32 @@
   }
 
   function renderEventFeed(events, frames = []) {
-    $('event-count').textContent = `${events.length} events`;
     const feed = $('event-feed');
+    const rows = [];
+    const filter = state.eventFilter;
     let frameCursor = -1;
-    feed.innerHTML = events.map((ev) => {
+    for (const ev of events) {
       const isFrame = ev.event === 'frame';
       if (isFrame) frameCursor++;
+      const outputLabel = modelOutputLabels.get(ev.event);
+      if (filter === 'actions' && !isActionEvent(ev)) continue;
+      if (filter === 'outputs' && !outputLabel) continue;
       const fIdx = frames.length ? Math.max(0, Math.min(frameCursor < 0 ? 0 : frameCursor, frames.length - 1)) : -1;
-      return `
+      rows.push(`
         <div class="ev-row ${eventClass(ev)}" data-frame-idx="${fIdx}"${isFrame ? ' data-is-frame="1"' : ''}>
           <span class="ev-t">${fmtMs(ev.t)}</span>
-          <span class="ev-type">${esc(ev.event)}</span>
+          <span class="ev-type${outputLabel ? ' ev-output-type' : ''}">${esc(outputLabel ?? ev.event)}</span>
           <span class="ev-detail">${esc(formatEventDetail(ev))}</span>
         </div>
-      `;
-    }).join('');
+      `);
+    }
+    $('event-count').textContent = filter ? `${rows.length} / ${events.length} events` : `${events.length} events`;
+    const emptyMessage = { actions: 'No action events', outputs: 'No model outputs recorded' }[filter] ?? 'No events';
+    const missingCerebellumOutput = filter === 'outputs' &&
+      events.some((ev) => ev.event === 'inference_end' && ev.layer === 'cerebellum') &&
+      !events.some((ev) => ev.event === 'cerebellum_output');
+    const notice = missingCerebellumOutput ? 'No Cerebellum responses were saved for this run.' : !rows.length ? emptyMessage : '';
+    feed.innerHTML = (notice ? `<div class="event-empty">${notice}</div>` : '') + rows.join('');
     feed.querySelectorAll('.ev-row').forEach((row) => {
       row.addEventListener('click', () => {
         if (!state.detail || !state.detail.frames.length) return;
@@ -1985,196 +2110,21 @@
     }, 650);
   });
 
-  // Compare tab logic
-  function findDefaultPair() {
-    const m1 = state.runs.filter((r) => r.mode === 'mode1');
-    const m2 = state.runs.filter((r) => r.mode === 'mode2');
-    for (const a of m1) {
-      const match = m2.find((b) => b.task === a.task);
-      if (match) return [a.id, match.id];
-    }
-    return [m1[0]?.id ?? state.runs[0]?.id ?? null, m2[0]?.id ?? state.runs[1]?.id ?? state.runs[0]?.id ?? null];
-  }
-
-  async function syncCompareSelectors() {
-    const selA = $('select-run-a');
-    const selB = $('select-run-b');
-    const options = state.runs.map((r) =>
-      `<option value="${esc(r.id)}">[${esc(r.mode)}] ${esc(r.task)} (${fmtMs(r.wallMs)}, ${r.status})</option>`
-    ).join('');
-    selA.innerHTML = options || '<option value="">No runs available</option>';
-    selB.innerHTML = options || '<option value="">No runs available</option>';
-
-    if (!state.cmpAId || !state.runs.some((r) => r.id === state.cmpAId) ||
-        !state.cmpBId || !state.runs.some((r) => r.id === state.cmpBId)) {
-      const [defA, defB] = findDefaultPair();
-      state.cmpAId = defA;
-      state.cmpBId = defB;
-    }
-    if (state.cmpAId) selA.value = state.cmpAId;
-    if (state.cmpBId) selB.value = state.cmpBId;
-    await loadCompareDetails();
-  }
-
-  async function loadCompareDetails() {
-    const [resA, resB] = await Promise.all([
-      state.cmpAId ? fetch(`/api/runs/${encodeURIComponent(state.cmpAId)}`) : null,
-      state.cmpBId ? fetch(`/api/runs/${encodeURIComponent(state.cmpBId)}`) : null,
-    ]);
-    state.cmpADetail = resA?.ok ? await resA.json() : null;
-    state.cmpBDetail = resB?.ok ? await resB.json() : null;
-    state.cmpAIdx = Math.max(0, (state.cmpADetail?.frames.length ?? 1) - 1);
-    state.cmpBIdx = Math.max(0, (state.cmpBDetail?.frames.length ?? 1) - 1);
-    renderCompare();
-  }
-
-  function deltaBadge(a, b, { lowerIsBetter = false, isRatio = false, isSpeedup = false } = {}) {
-    if (a === null || a === undefined || b === null || b === undefined) {
-      return '<span class="delta-badge delta-neutral">—</span>';
-    }
-    if (isSpeedup && a > 0 && b > 0) {
-      const speedup = a / b;
-      const pct = ((b - a) / a) * 100;
-      const cls = b < a ? 'delta-good' : b > a ? 'delta-bad' : 'delta-neutral';
-      return `<span class="delta-badge ${cls}">${speedup.toFixed(2)}x (${pct > 0 ? '+' : ''}${pct.toFixed(0)}%)</span>`;
-    }
-    const diff = b - a;
-    if (Math.abs(diff) < 1e-9) return '<span class="delta-badge delta-neutral">0</span>';
-    const better = lowerIsBetter ? diff < 0 : diff > 0;
-    const cls = better ? 'delta-good' : 'delta-bad';
-    if (isRatio) {
-      return `<span class="delta-badge ${cls}">${diff > 0 ? '+' : ''}${(diff * 100).toFixed(1)} pp</span>`;
-    }
-    const sign = diff > 0 ? '+' : '';
-    const txt = Number.isInteger(diff) ? `${sign}${diff}` : `${sign}${diff.toFixed(4)}`;
-    return `<span class="delta-badge ${cls}">${txt}</span>`;
-  }
-
-  function renderCompare() {
-    const a = state.cmpADetail;
-    const b = state.cmpBDetail;
-    const tbody = $('cmp-tbody');
-    if (!a || !b) {
-      tbody.innerHTML = '<tr><td colspan="4" style="color:var(--subtle);text-align:center;padding:28px">Select two runs to compare</td></tr>';
-      $('dual-gantt').innerHTML = '<div style="color:var(--subtle);text-align:center;padding:28px;font-family:var(--font-ui);font-size:12px;">No runs selected</div>';
-      return;
-    }
-
-    const cmpLabel = a.meta.task === b.meta.task ? a.meta.task : `${a.meta.task} vs ${b.meta.task}`;
-    $('cmp-task-label').textContent = cmpLabel;
-    $('cmp-task-label').title = cmpLabel;
-
-    const rows = [
-      ['Wall Time', fmtMs(a.meta.wallMs), fmtMs(b.meta.wallMs), deltaBadge(a.meta.wallMs, b.meta.wallMs, { isSpeedup: true })],
-      ['TTFA', fmtMs(a.meta.ttfaMs), fmtMs(b.meta.ttfaMs), deltaBadge(a.meta.ttfaMs, b.meta.ttfaMs, { isSpeedup: true })],
-      ['Overlap Ratio', fmtPct(a.meta.overlapRatio), fmtPct(b.meta.overlapRatio), deltaBadge(a.meta.overlapRatio, b.meta.overlapRatio, { isRatio: true })],
-      ['Valid Action Rate', fmtPct(a.meta.validActionRate), fmtPct(b.meta.validActionRate), deltaBadge(a.meta.validActionRate, b.meta.validActionRate, { isRatio: true })],
-      ['Frames', String(a.meta.frames), String(b.meta.frames), deltaBadge(a.meta.frames, b.meta.frames, { lowerIsBetter: true })],
-      ['Prompt Tokens', a.meta.promptTokens.toLocaleString(), b.meta.promptTokens.toLocaleString(), deltaBadge(a.meta.promptTokens, b.meta.promptTokens, { lowerIsBetter: true })],
-      ['Completion Tokens', a.meta.completionTokens.toLocaleString(), b.meta.completionTokens.toLocaleString(), deltaBadge(a.meta.completionTokens, b.meta.completionTokens, { lowerIsBetter: true })],
-      ['Cost (USD)', fmtUsd(a.meta.usd), fmtUsd(b.meta.usd), deltaBadge(a.meta.usd, b.meta.usd, { lowerIsBetter: true })],
-      ['Score', a.meta.score === null ? 'n/a' : String(a.meta.score), b.meta.score === null ? 'n/a' : String(b.meta.score), deltaBadge(a.meta.score, b.meta.score)],
-    ];
-
-    tbody.innerHTML = rows.map(([name, va, vb, badge]) => `
-      <tr>
-        <td class="cmp-metric">${name}</td>
-        <td>${esc(va)}</td>
-        <td>${esc(vb)}</td>
-        <td>${badge}</td>
-      </tr>
-    `).join('');
-
-    renderDualGantt();
-    renderFrameViewer(a.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
-    renderFrameViewer(b.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
-  }
-
-  function renderDualGantt() {
-    const a = state.cmpADetail;
-    const b = state.cmpBDetail;
-    if (!a || !b) return;
-    const sharedMax = Math.max(a.meta.wallMs, b.meta.wallMs, 10);
-    const activeA = a.frames.length ? a.frames[Math.max(0, Math.min(state.cmpAIdx, a.frames.length - 1))] : null;
-    const activeB = b.frames.length ? b.frames[Math.max(0, Math.min(state.cmpBIdx, b.frames.length - 1))] : null;
-    const container = $('dual-gantt');
-    container.innerHTML = renderGanttSvg([
-      { label: `RUN A · ${a.meta.mode.toUpperCase()}`, spans: a.spans, wallMs: a.meta.wallMs, color: '#2557a7', activeFrame: activeA },
-      { label: `RUN B · ${b.meta.mode.toUpperCase()}`, spans: b.spans, wallMs: b.meta.wallMs, color: '#0e7490', activeFrame: activeB },
-    ], sharedMax);
-    container.querySelectorAll('[data-frame-id]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const gi = Number(el.getAttribute('data-group'));
-        const fid = Number(el.getAttribute('data-frame-id'));
-        if (gi === 0 && state.cmpADetail) {
-          const idx = state.cmpADetail.frames.findIndex((f) => f.id === fid);
-          if (idx >= 0) {
-            state.cmpAIdx = idx;
-            renderFrameViewer(state.cmpADetail.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
-            renderDualGantt();
-          }
-        } else if (gi === 1 && state.cmpBDetail) {
-          const idx = state.cmpBDetail.frames.findIndex((f) => f.id === fid);
-          if (idx >= 0) {
-            state.cmpBIdx = idx;
-            renderFrameViewer(state.cmpBDetail.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
-            renderDualGantt();
-          }
-        }
-      });
-    });
-  }
-
-  $('select-run-a').addEventListener('change', (e) => { state.cmpAId = e.target.value; loadCompareDetails(); });
-  $('select-run-b').addEventListener('change', (e) => { state.cmpBId = e.target.value; loadCompareDetails(); });
-  $('btn-cmp-swap').addEventListener('click', () => {
-    const tmp = state.cmpAId;
-    state.cmpAId = state.cmpBId;
-    state.cmpBId = tmp;
-    if (state.cmpAId) $('select-run-a').value = state.cmpAId;
-    if (state.cmpBId) $('select-run-b').value = state.cmpBId;
-    loadCompareDetails();
-  });
-  $('btn-cmp-refresh').addEventListener('click', () => loadRuns(false));
   $('btn-refresh').addEventListener('click', () => loadRuns(false));
   $('btn-top-refresh').addEventListener('click', () => loadRuns(false));
-
-  $('cmp-a-prev').addEventListener('click', () => {
-    if (!state.cmpADetail) return;
-    state.cmpAIdx = Math.max(0, state.cmpAIdx - 1);
-    renderFrameViewer(state.cmpADetail.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
-    renderDualGantt();
-  });
-  $('cmp-a-next').addEventListener('click', () => {
-    if (!state.cmpADetail) return;
-    state.cmpAIdx = Math.min(state.cmpADetail.frames.length - 1, state.cmpAIdx + 1);
-    renderFrameViewer(state.cmpADetail.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
-    renderDualGantt();
-  });
-  $('cmp-a-slider').addEventListener('input', (e) => {
-    if (!state.cmpADetail) return;
-    state.cmpAIdx = Number(e.target.value);
-    renderFrameViewer(state.cmpADetail.frames, state.cmpAIdx, 'cmp-a-stage', 'cmp-a-meta', 'cmp-a-counter', 'cmp-a-slider', 'cmp-a-prev', 'cmp-a-next');
-    renderDualGantt();
-  });
-
-  $('cmp-b-prev').addEventListener('click', () => {
-    if (!state.cmpBDetail) return;
-    state.cmpBIdx = Math.max(0, state.cmpBIdx - 1);
-    renderFrameViewer(state.cmpBDetail.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
-    renderDualGantt();
-  });
-  $('cmp-b-next').addEventListener('click', () => {
-    if (!state.cmpBDetail) return;
-    state.cmpBIdx = Math.min(state.cmpBDetail.frames.length - 1, state.cmpBIdx + 1);
-    renderFrameViewer(state.cmpBDetail.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
-    renderDualGantt();
-  });
-  $('cmp-b-slider').addEventListener('input', (e) => {
-    if (!state.cmpBDetail) return;
-    state.cmpBIdx = Number(e.target.value);
-    renderFrameViewer(state.cmpBDetail.frames, state.cmpBIdx, 'cmp-b-stage', 'cmp-b-meta', 'cmp-b-counter', 'cmp-b-slider', 'cmp-b-prev', 'cmp-b-next');
-    renderDualGantt();
+  const eventFilters = document.querySelectorAll('[data-event-filter]');
+  eventFilters.forEach((button) => {
+    button.addEventListener('click', () => {
+      if (!state.detail) return;
+      const filter = button.dataset.eventFilter;
+      state.eventFilter = state.eventFilter === filter ? '' : filter;
+      eventFilters.forEach((item) => {
+        item.setAttribute('aria-pressed', String(item.dataset.eventFilter === state.eventFilter));
+      });
+      renderEventFeed(state.detail.events, state.detail.frames);
+      $('event-feed').scrollTop = 0;
+      syncEventFeedHighlight(false);
+    });
   });
 
   // Live SSE updates

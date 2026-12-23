@@ -4,3 +4,5 @@ bench.config.json
 runs/
 runs_archive/
 .npm/
+__pycache__/
+*.pyc

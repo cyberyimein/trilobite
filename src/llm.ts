@@ -22,6 +22,16 @@ export type Stats = {
   ttftMs?: number
   totalMs?: number
 }
+export type LlmProfile = {
+  base?: string
+  key?: string
+  model?: string
+  providerOnly?: string[]
+  providerAllowFallbacks?: boolean
+  reasoningEffort?: string
+  maxTokens?: number
+  cache?: string
+}
 type Stream = { signal: AbortSignal; onDelta: (text: string) => void }
 export interface Model {
   chat(
@@ -143,12 +153,27 @@ function isRetryableStatus(status: number) {
   return status === 408 || status === 429 || (status >= 500 && status <= 504)
 }
 export class OpenRouter implements Model {
+  constructor(private profile?: LlmProfile) {}
+  private settings(): Required<Pick<LlmProfile, 'base' | 'model' | 'providerOnly' | 'cache' | 'maxTokens'>> &
+    Pick<LlmProfile, 'key' | 'providerAllowFallbacks' | 'reasoningEffort'> {
+    return {
+      base: this.profile?.base ?? config.base,
+      key: this.profile?.key ?? config.key,
+      model: this.profile?.model ?? config.model,
+      providerOnly: this.profile?.providerOnly ?? config.providerOnly,
+      providerAllowFallbacks: this.profile?.providerAllowFallbacks ?? config.providerAllowFallbacks,
+      reasoningEffort: this.profile?.reasoningEffort ?? config.reasoningEffort,
+      maxTokens: this.profile?.maxTokens ?? config.maxTokens,
+      cache: this.profile?.cache ?? config.cache,
+    }
+  }
   private async request(messages: Message[], signal: AbortSignal, params: object) {
+    const settings = this.settings()
     const cache =
-      config.cache === 'true' ||
-      (config.cache === 'auto' &&
-        (/claude|gemini/i.test(config.model) ||
-          config.providerOnly.some((p) => /vertex|anthropic/i.test(p))))
+      settings.cache === 'true' ||
+      (settings.cache === 'auto' &&
+        (/claude|gemini/i.test(settings.model) ||
+          settings.providerOnly.some((p) => /vertex|anthropic/i.test(p))))
     let prevUserIdx = -1
     if (cache) {
       let seen = 0
@@ -180,26 +205,26 @@ export class OpenRouter implements Model {
       return m
     })
     const provider =
-      config.providerOnly.length || config.providerAllowFallbacks !== undefined
+      settings.providerOnly.length || settings.providerAllowFallbacks !== undefined
         ? {
-            ...(config.providerOnly.length && { only: config.providerOnly }),
-            ...(config.providerAllowFallbacks !== undefined && {
-              allow_fallbacks: config.providerAllowFallbacks,
+            ...(settings.providerOnly.length && { only: settings.providerOnly }),
+            ...(settings.providerAllowFallbacks !== undefined && {
+              allow_fallbacks: settings.providerAllowFallbacks,
             }),
           }
         : undefined
     let lastError: unknown
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const res = await fetch(config.base + '/chat/completions', {
+        const res = await fetch(settings.base + '/chat/completions', {
           method: 'POST',
           signal,
-          headers: { Authorization: 'Bearer ' + config.key, 'Content-Type': 'application/json' },
+          headers: { Authorization: 'Bearer ' + settings.key, 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            model: config.model,
+            model: settings.model,
             messages: input,
             ...(provider && { provider }),
-            ...(config.reasoningEffort && { reasoning: { effort: config.reasoningEffort } }),
+            ...(settings.reasoningEffort && { reasoning: { effort: settings.reasoningEffort } }),
             ...params,
           }),
         })
@@ -245,7 +270,7 @@ export class OpenRouter implements Model {
       try {
         const res = await this.request(messages, signal, {
           stream: true,
-          max_tokens: config.maxTokens,
+          max_tokens: this.settings().maxTokens,
           stream_options: { include_usage: true },
         })
         if (!res.body) throw new LlmError('Missing SSE body')

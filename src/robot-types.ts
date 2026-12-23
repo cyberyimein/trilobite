@@ -1,0 +1,214 @@
+export type ObservationMode = 'vision' | 'sensors' | 'oracle'
+export type HoldProfile = 'off' | 'fragile' | 'normal' | 'firm'
+export type HoldState =
+  | 'OPEN'
+  | 'CLOSING'
+  | 'COMPLIANT_SEAT'
+  | 'RELEASING'
+  | 'HOLDING'
+  | 'SLIP_COMPENSATING'
+  | 'EMPTY'
+  | 'LOST'
+  | 'unknown'
+export type ContactState = 'FREE' | 'SOFT_TOUCH' | 'SIDE_BRUSH' | 'BLOCKED' | 'COLLISION' | 'unknown'
+export type GoalKind =
+  | 'APPROACH'
+  | 'ALIGN'
+  | 'GRASP'
+  | 'TRANSPORT'
+  | 'PLACE'
+  | 'PUSH'
+  | 'INSPECT'
+  | 'RECOVER'
+export type SuccessCheck =
+  | { field: 'holdState'; op: 'eq'; value: string }
+  | { field: 'zCm'; op: 'gte'; value: number }
+
+export type Goal = {
+  goalId: string
+  epoch: number
+  kind: GoalKind
+  objective: string
+  visualAnchor: string
+  relevantFacts?: string[]
+  approxTargetCm?: [number, number, number]
+  approachHint?: 'top_down' | 'front' | 'side' | 'any'
+  constraints: {
+    maxStepCm?: number
+    speedScale?: number
+    holdProfile?: HoldProfile
+    keepLevel?: boolean
+    forceStopN?: number
+    touchStopN?: number
+  }
+  successCriteria: string
+  successChecks?: SuccessCheck[]
+  abortConditions: string[]
+  timeoutMs: number
+}
+
+export type RobotAction = {
+  type: 'opcode'
+  episodeId: string
+  epoch: number
+  goalId: string
+  batchId: string
+  id: number
+  observationId: number
+  validForMs: number
+  dependsOn: number[]
+  requires?: { holdState?: 'HOLDING' | 'OPEN' }
+  op: string
+  args: (number | string)[]
+}
+
+export type Vec3 = [number, number, number]
+export type SensorPacket = {
+  eePosCm?: Vec3 | 'unknown'
+  eeRpyDeg?: Vec3 | 'unknown'
+  eeVelCmS?: Vec3 | 'unknown'
+  depthGridCm?: (number | 'unknown')[] | 'unknown'
+  centerDepthCm?: number | 'unknown'
+  objReliefCm?: number | 'unknown'
+  holdState?: HoldState
+  holdProfile?: HoldProfile | 'unknown'
+  gripWidthCm?: number | 'unknown'
+  contactState?: ContactState
+  contactDir?: 'none' | 'bottom' | 'left' | 'right' | 'front' | 'back' | 'unknown'
+  contactSurface?: 'none' | 'table' | 'object' | 'obstacle' | 'unknown'
+  activeReflexes?: string[] | 'unknown'
+  wsWarn?: string | 'none' | 'unknown'
+  minJointMargin?: number | string | 'unknown'
+  motionState?: string | 'unknown'
+  reflexLocked?: boolean | 'unknown'
+  signals?: string[] | 'unknown'
+  [key: string]: unknown
+}
+
+export type RawSummary = {
+  fingerForceN?: [number, number]
+  forceVectorN?: Vec3
+  slipRate?: number
+  jointTorqueNm?: number[]
+  peaks?: Record<string, number>
+  [key: string]: unknown
+}
+
+export type TelemetryFrame = {
+  episodeId: string
+  epoch: number
+  goalId: string
+  observationId: number
+  captureMonoMs: number
+  physicsStep?: number
+  sensor: SensorPacket
+  mosaicJpeg?: Uint8Array
+  mosaicJpegB64?: string
+  rawSummary?: RawSummary
+  oracle?: Record<string, unknown>
+  capturedAt?: string
+  [key: string]: unknown
+}
+
+export type ActionReceipt = {
+  episodeId: string
+  epoch: number
+  goalId: string
+  id: number
+  status: 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'STALE'
+  note?: string
+  elapsedMs?: number
+  actionObservationId?: number
+  completionObservationId?: number
+  actionCaptureMonoMs?: number
+  startedMonoMs?: number
+  completedMonoMs?: number
+  observationId?: number
+  validForMs?: number
+  detail?: string
+}
+
+export type PreemptRequest = {
+  episodeId: string
+  epoch: number
+  goalId: string
+  batchId?: string
+  reason?: string
+}
+
+export type PreemptAck = PreemptRequest & { type?: 'preempt_ack'; cancelled: boolean }
+
+export type ReflexEvent = {
+  episodeId: string
+  epoch: number
+  goalId: string
+  lockId?: string
+  code: string
+  severity: 'MINOR' | 'CRITICAL'
+  locked: boolean
+  observationId?: number
+  detail?: string
+}
+
+export type GoalAck = {
+  episodeId: string
+  requestId?: string
+  epoch: number
+  goalSeq: number
+  goalId: string
+  locked: boolean
+}
+
+export type RecoveryAck = {
+  episodeId: string
+  requestId: string
+  lockId: string
+  approved: boolean
+  locked: boolean
+  reason?: string
+}
+
+export type ResetResponse = {
+  episodeId: string
+  task?: string
+  clock?: Record<string, unknown>
+  observation?: TelemetryFrame
+  physicsHz?: number
+  controlHz?: number
+  maxSteps?: number
+  clockMode?: 'paused' | 'real_time' | 'scaled_time'
+  timeScale?: number
+  workspace?: Record<string, unknown>
+  calibration?: Record<string, unknown>
+  initialSnapshot?: HighResSnapshot
+  [key: string]: unknown
+}
+
+export type RgbImageData = Uint8Array | string | number[][][] | number[][][][]
+
+export type HighResSnapshot = {
+  episodeId?: string
+  type?: 'snapshot'
+  baseRgb?: RgbImageData
+  wristRgb?: RgbImageData
+  sideRgb?: RgbImageData
+  sensor?: SensorPacket
+  rawSummary?: RawSummary
+  observationId?: number
+  captureMonoMs?: number
+  physicsStep?: number
+  mosaicJpegB64?: string
+  observation?: TelemetryFrame
+  [key: string]: unknown
+}
+
+export type EvaluateResult = {
+  success?: boolean
+  score?: number | null
+  terminated?: boolean
+  truncated?: boolean
+  detail?: string
+  terminationReason?: string | null
+  raw?: unknown
+  [key: string]: unknown
+}

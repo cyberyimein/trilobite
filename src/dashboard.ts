@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { config } from './config.ts'
+import type { RobotSummary } from './trace.ts'
 
 export type TraceEvent = {
   t: number
@@ -40,11 +41,59 @@ export type RunFrame = {
   url: string
 }
 
+export type RuaLayerSpan = {
+  id: string
+  layer: 'brain' | 'cerebellum'
+  startMs: number
+  endMs: number
+  ttftMs: number | null
+  totalMs: number | null
+  promptTokens: number
+  completionTokens: number
+  reasoningTokens: number
+  cachedTokens: number
+  usd: number
+  images: number
+  usagePresent: boolean
+}
+
+export type RuaReflexEvent = {
+  t: number
+  code: string
+  severity: string
+  locked?: boolean
+  lockId?: string
+  selfRecovered?: boolean
+  latencyMs?: number
+}
+
+export type SensorSample = {
+  t: number
+  observationId: number
+  captureMonoMs?: number
+  physicsStep?: number
+  holdState?: string
+  contactState?: string
+  zCm?: number
+  centerDepthCm?: number
+  activeReflexes?: string[]
+  locked?: boolean
+}
+
+export type RuaTracks = {
+  brain: RuaLayerSpan[]
+  cerebellum: RuaLayerSpan[]
+  reflex: RuaReflexEvent[]
+}
+
 export type RunDetail = {
   meta: RunSummary
   events: TraceEvent[]
   spans: RunSpans
   frames: RunFrame[]
+  tracks: RuaTracks
+  sensorSeries: SensorSample[]
+  robotSummary?: RobotSummary
 }
 
 export type DashboardOptions = {
@@ -54,6 +103,7 @@ export type DashboardOptions = {
 }
 
 const htmlPath = fileURLToPath(new URL('./dashboard.html', import.meta.url))
+const iconPath = fileURLToPath(new URL('./blobfish-icon.png', import.meta.url))
 
 export function isValidRunId(id: string): boolean {
   if (!id || id === '.' || id === '..') return false
@@ -213,13 +263,17 @@ function summarizeRun(id: string, events: TraceEvent[]): { meta: RunSummary; spa
     typeof terminal?.completionTokens === 'number' ? terminal.completionTokens : completionTokens
   const finalUsd = typeof terminal?.usd === 'number' ? terminal.usd : usd
 
-  const evaluation = summaryEv?.evaluation as { score?: unknown } | undefined
+  const evaluation = (summaryEv?.evaluation ?? (summaryEv?.result as { evaluation?: unknown } | undefined)?.evaluation) as
+    | { score?: unknown; success?: unknown }
+    | undefined
   const score =
     typeof evalEv?.score === 'number'
       ? evalEv.score
       : typeof evaluation?.score === 'number'
         ? evaluation.score
-        : null
+        : typeof evaluation?.success === 'boolean'
+          ? (evaluation.success ? 1 : 0)
+          : null
 
   return {
     meta: {
@@ -272,7 +326,91 @@ export function getRunDetail(runsDir = 'runs', id: string): RunDetail | null {
       url: `/api/runs/${encodeURIComponent(id)}/frames/${frameId}`,
     })
   }
-  return { meta, events, spans, frames }
+  const tracks: RuaTracks = { brain: [], cerebellum: [], reflex: [] }
+  const spansById = new Map<string, RuaLayerSpan>()
+  const sensorSeries: SensorSample[] = []
+  let robotSummary: RobotSummary | undefined
+  for (const ev of events) {
+    if ((ev.event === 'inference_start' || ev.event === 'inference_end' || ev.event === 'usage') &&
+      (ev.layer === 'brain' || ev.layer === 'cerebellum')) {
+      const layer = ev.layer
+      const id = typeof ev.spanId === 'string' ? ev.spanId : layer + '-' + spansById.size
+      let span = spansById.get(id)
+      if (!span) {
+        span = {
+          id,
+          layer,
+          startMs: ev.t,
+          endMs: ev.t,
+          ttftMs: null,
+          totalMs: null,
+          promptTokens: 0,
+          completionTokens: 0,
+          reasoningTokens: 0,
+          cachedTokens: 0,
+          usd: 0,
+          images: 0,
+          usagePresent: false,
+        }
+        spansById.set(id, span)
+        tracks[layer].push(span)
+      }
+      if (ev.event === 'inference_start') span.startMs = ev.t
+      else if (ev.event === 'inference_end') span.endMs = ev.t
+      else {
+        span.ttftMs = typeof ev.ttftMs === 'number' ? ev.ttftMs : null
+        span.totalMs = typeof ev.totalMs === 'number' ? ev.totalMs : null
+        span.promptTokens = numeric(ev.promptTokens)
+        span.completionTokens = numeric(ev.completionTokens)
+        span.reasoningTokens = numeric(ev.reasoningTokens)
+        span.cachedTokens = numeric(ev.cachedTokens)
+        span.usd = numeric(ev.usd)
+        span.images = numeric(ev.images)
+        span.usagePresent = ev.usagePresent === true
+      }
+    } else if (ev.event === 'robot_reflex') {
+      tracks.reflex.push({
+        t: ev.t,
+        code: String(ev.code ?? 'UNKNOWN'),
+        severity: String(ev.severity ?? 'UNKNOWN'),
+        ...(typeof ev.locked === 'boolean' && { locked: ev.locked }),
+        ...(typeof ev.lockId === 'string' && { lockId: ev.lockId }),
+        ...(typeof ev.selfRecovered === 'boolean' && { selfRecovered: ev.selfRecovered }),
+        ...(typeof ev.latencyMs === 'number' && { latencyMs: ev.latencyMs }),
+      })
+    } else if (ev.event === 'robot_sensor') {
+      sensorSeries.push({
+        t: ev.t,
+        observationId: numeric(ev.observationId),
+        ...(typeof ev.captureMonoMs === 'number' && { captureMonoMs: ev.captureMonoMs }),
+        ...(typeof ev.physicsStep === 'number' && { physicsStep: ev.physicsStep }),
+        ...(typeof ev.holdState === 'string' && { holdState: ev.holdState }),
+        ...(typeof ev.contactState === 'string' && { contactState: ev.contactState }),
+        ...(typeof ev.zCm === 'number' && { zCm: ev.zCm }),
+        ...(typeof ev.centerDepthCm === 'number' && { centerDepthCm: ev.centerDepthCm }),
+        ...(Array.isArray(ev.activeReflexes) && { activeReflexes: ev.activeReflexes.filter((item): item is string => typeof item === 'string') }),
+        ...(typeof ev.locked === 'boolean' && { locked: ev.locked }),
+      })
+    } else if (ev.event === 'robot_summary' && isRecord(ev.summary)) {
+      robotSummary = ev.summary as unknown as RobotSummary
+    } else if (ev.event === 'summary' && isRecord(ev.robotSummary)) {
+      robotSummary = ev.robotSummary as unknown as RobotSummary
+    }
+  }
+  if (meta.wallMs > 0) {
+    for (const span of spansById.values()) {
+      if (span.endMs === span.startMs) span.endMs = meta.wallMs
+    }
+  }
+  return { meta, events, spans, frames, tracks, sensorSeries, ...(robotSummary && { robotSummary }) }
+}
+
+function numeric(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown) {
@@ -371,6 +509,16 @@ export class DashboardServer {
         'Cache-Control': 'no-cache',
       })
       res.end(html)
+      return
+    }
+
+    if (rawPath === '/blobfish-icon.png') {
+      const icon = readFileSync(iconPath)
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'no-cache',
+      })
+      res.end(icon)
       return
     }
 

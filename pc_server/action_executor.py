@@ -1,0 +1,953 @@
+"""Serialized episode, goal, freshness, idempotency, and action gates."""
+
+from __future__ import annotations
+
+import json
+import math
+import uuid
+import threading
+from typing import Any
+
+from .maniskill_env import MockSimBackend, SimBackend
+from .motion_controller import MotionController, MotionError
+from .reflex_engine import HoldState, ReflexEngine
+
+
+TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED", "STALE"}
+MOTION_OPERATIONS = {"move_delta", "move_ee", "move_to", "align_pixel", "rotate", "orient", "descend", "home"}
+MAX_VALID_FOR_MS_BY_OP = {
+    "move_delta": 2000.0,
+    "move_ee": 2000.0,
+    "move_to": 2000.0,
+    "align_pixel": 2000.0,
+    "rotate": 2000.0,
+    "orient": 2000.0,
+    "descend": 2000.0,
+    "home": 2000.0,
+    "grip": 2000.0,
+}
+
+
+class ActionExecutor:
+    def __init__(
+        self,
+        backend: SimBackend | None = None,
+        reflex: ReflexEngine | None = None,
+        motion: MotionController | None = None,
+    ) -> None:
+        self.backend = backend or MockSimBackend()
+        self._force_calibration_explicit = reflex is not None
+        self.reflex = reflex if reflex is not None else ReflexEngine(
+            force_calibration_verified=bool(getattr(self.backend, "force_calibration_verified", False))
+        )
+        self.reflex.set_clock(self.backend.clock.capture_mono_ms)
+        self.motion = motion or MotionController(clock_ms=self.backend.clock.capture_mono_ms)
+        self._lock = threading.RLock()
+        self._session_lock = threading.Lock()
+        self._active_session_ids: set[str] = set()
+        self._pending_motion_lock = threading.Lock()
+        self._pending_motion_count = 0
+        self._used_episode_ids: set[str] = set()
+        self._episode_id: str | None = None
+        self.active_epoch = -1
+        self.active_goal_seq = -1
+        self.active_goal_id: str | None = None
+        self.active_constraints: dict[str, Any] = {}
+        self.actions: dict[tuple[str, int], dict[str, Any]] = {}
+        self._action_payloads: dict[tuple[str, int], str] = {}
+        self._sync_requests: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._recovery_requests: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._queued_actions: list[dict[str, Any]] = []
+        self._queued_payloads: dict[tuple[str, int], str] = {}
+        self._active_action_context: tuple[str, int, str, str, bool, threading.Event] | None = None
+        self._post_lock_id: str | None = None
+        self._post_lock_observation_id: int | None = None
+        self.max_valid_for_ms_by_op = dict(MAX_VALID_FOR_MS_BY_OP)
+        self.max_physics_step_age = 200
+        self.last_observation: dict[str, Any] | None = None
+        self.idle_ready = False
+        self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
+        self._last_client_heartbeat_ms: float | None = None
+        self._heartbeat_after_lock_id: str | None = None
+        self.reflex.heartbeat(self._last_heartbeat_ms)
+
+    @property
+    def episode_id(self) -> str | None:
+        return self._episode_id
+
+    @property
+    def session_active(self) -> bool:
+        with self._session_lock:
+            return bool(self._active_session_ids)
+
+    def register_session(self, connection_id: str) -> None:
+        if not connection_id:
+            raise ValueError("connection_id must not be empty")
+        with self._session_lock:
+            was_empty = not self._active_session_ids
+            self._active_session_ids.add(str(connection_id))
+        if was_empty:
+            now_ms = self.backend.clock.capture_mono_ms()
+            self._last_heartbeat_ms = now_ms
+            self.reflex.heartbeat(now_ms)
+
+    def unregister_session(self, connection_id: str) -> None:
+        with self._session_lock:
+            self._active_session_ids.discard(str(connection_id))
+
+    @staticmethod
+    def _canonical(value: Any) -> str:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def reset(self, episode_id: str | None = None, seed: int | None = None, **options: Any) -> dict[str, Any]:
+        with self._lock:
+            next_episode_id = f"episode-{uuid.uuid4().hex}"
+            while next_episode_id in self._used_episode_ids:
+                next_episode_id = f"episode-{uuid.uuid4().hex}"
+            clock_mode = options.get("mode")
+            clock_scale = options.get("scale")
+            task = options.get("task")
+            observation_mode = options.get("observationMode")
+            if task is not None and hasattr(self.backend, "set_task"):
+                self.backend.set_task(str(task))  # type: ignore[attr-defined]
+            elif task is not None and hasattr(self.backend, "task"):
+                self.backend.task = str(task)  # type: ignore[attr-defined]
+            if observation_mode is not None and hasattr(self.backend, "set_observation_mode"):
+                self.backend.set_observation_mode(str(observation_mode))  # type: ignore[attr-defined]
+            if clock_mode is not None or clock_scale is not None:
+                self.backend.clock.reset(mode=clock_mode, scale=clock_scale)
+            result = self.backend.reset(next_episode_id, seed=seed)
+            self._used_episode_ids.add(next_episode_id)
+            self._episode_id = next_episode_id
+            self.active_epoch = -1
+            self.active_goal_seq = -1
+            self.active_goal_id = None
+            self.active_constraints = {}
+            self.actions.clear()
+            self._action_payloads.clear()
+            self._sync_requests.clear()
+            self._recovery_requests.clear()
+            self._queued_actions.clear()
+            self._queued_payloads.clear()
+            self._active_action_context = None
+            self._post_lock_id = None
+            self._post_lock_observation_id = None
+            self.idle_ready = False
+            self._published_event_cursor = 0
+            self.reflex.reset_episode()
+            calibration_verified = getattr(self.backend, "force_calibration_verified", None)
+            if calibration_verified is not None and not self._force_calibration_explicit:
+                self.reflex.set_force_calibration_verified(bool(calibration_verified))
+            self.reflex.heartbeat(self.backend.clock.capture_mono_ms())
+            self.motion.max_step_cm = self.reflex.max_step_cm
+            self.last_observation = result.get("observation")
+            self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
+            self._last_client_heartbeat_ms = None
+            self._heartbeat_after_lock_id = None
+            return {
+                "episodeId": self._episode_id,
+                "task": getattr(self.backend, "task", task or "PickCube-v1"),
+                "clock": self.backend.clock.snapshot(),
+                "observation": self.last_observation,
+                "backend": self.backend_mode,
+                "reflexMode": "control_step_baseline",
+                "degradedMode": self.reflex.degraded_mode,
+                "reflexState": self.reflex.get_state(),
+                "reflexMetrics": self.reflex.get_metrics(),
+                **({"taskGoalCm": result["taskGoalCm"]} if "taskGoalCm" in result else {}),
+                **{key: value for key, value in options.items() if key in {"mode", "scale"}},
+            }
+
+    @property
+    def backend_mode(self) -> str:
+        return "mock" if isinstance(self.backend, MockSimBackend) else "maniskill"
+
+    @staticmethod
+    def _is_strict_integer(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def sync_goal(
+        self,
+        request_id: str,
+        episode_id: str,
+        epoch: int,
+        goal_seq: int,
+        goal_id: str,
+        constraints: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            request_id = str(request_id)
+            if not self._is_strict_integer(epoch) or not self._is_strict_integer(goal_seq):
+                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "invalid_goal_version"}
+            parsed_epoch = epoch
+            parsed_goal_seq = goal_seq
+            if constraints is not None and not isinstance(constraints, dict):
+                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "invalid_constraints"}
+            payload = {
+                "episodeId": str(episode_id),
+                "epoch": parsed_epoch,
+                "goalSeq": parsed_goal_seq,
+                "goalId": str(goal_id),
+                "constraints": constraints or {},
+            }
+            signature = self._canonical(payload)
+            if request_id in self._sync_requests:
+                old_signature, ack = self._sync_requests[request_id]
+                if old_signature == signature:
+                    return dict(ack)
+                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "request_conflict"}
+            if str(episode_id) != self._episode_id:
+                return {"type": "goal_ack", "requestId": request_id, "status": "STALE", "note": "episode_mismatch"}
+            if parsed_epoch < self.active_epoch or (parsed_epoch == self.active_epoch and parsed_goal_seq < self.active_goal_seq):
+                return {"type": "goal_ack", "requestId": request_id, "status": "STALE", "note": "stale_goal_version"}
+            if parsed_epoch == self.active_epoch and parsed_goal_seq == self.active_goal_seq and str(goal_id) != self.active_goal_id:
+                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "goal_version_conflict"}
+            try:
+                applied = self.reflex.apply_goal_constraints(constraints or {})
+            except (TypeError, ValueError) as error:
+                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": str(error)}
+            self._cancel_queued_for_replaced_goal(parsed_epoch, str(goal_id))
+            self.active_epoch = parsed_epoch
+            self.active_goal_seq = parsed_goal_seq
+            self.active_goal_id = str(goal_id)
+            self.active_constraints = dict(constraints or {})
+            self.motion.max_step_cm = float(applied["maxStepCm"])
+            if self.reflex.keep_level:
+                self.reflex.set_level_reference(tuple(float(value) for value in self.backend.ee_rpy_deg))
+            self.idle_ready = False
+            ack = {
+                "type": "goal_ack",
+                "requestId": request_id,
+                "episodeId": self._episode_id,
+                "epoch": self.active_epoch,
+                "goalSeq": self.active_goal_seq,
+                "goalId": self.active_goal_id,
+                "constraints": applied,
+                "workspace": {
+                    "xCm": list(self.reflex.workspace[0]),
+                    "yCm": list(self.reflex.workspace[1]),
+                    "zCm": [max(self.reflex.workspace[2][0], self.reflex.z_table_cm + 0.5), self.reflex.workspace[2][1]],
+                },
+                "locked": self.reflex.locked,
+            }
+            self._sync_requests[request_id] = (signature, ack)
+            return dict(ack)
+
+    def inject_perturbation(self, kind: str, **parameters: Any) -> None:
+        """Install a deterministic mock perturbation used by Phase 4 benchmarks."""
+        injector_names = {
+            "eccentric_alignment": "inject_eccentric_alignment",
+            "transient_slip": "inject_transient_slip",
+            "severe_slip": "inject_severe_slip",
+            "roll_pitch_drift": "inject_roll_pitch_drift",
+            "force_calibration_failure": "set_force_calibration_verified",
+        }
+        method_name = injector_names.get(str(kind))
+        injector = getattr(self.backend, method_name, None) if method_name else None
+        if not callable(injector):
+            raise ValueError("unsupported_perturbation")
+        if kind == "force_calibration_failure":
+            self.set_force_calibration_verified(False)
+            return
+        injector(**parameters)
+
+    def set_force_calibration_verified(self, verified: bool) -> None:
+        self._force_calibration_explicit = True
+        backend_setter = getattr(self.backend, "set_force_calibration_verified", None)
+        if callable(backend_setter):
+            backend_setter(bool(verified))
+        self.reflex.set_force_calibration_verified(bool(verified))
+
+    def _max_validity_for_op(self, op: str) -> float:
+        base = self.max_valid_for_ms_by_op.get(str(op), 2000.0)
+        if self.backend.clock.mode == "paused":
+            return max(base, 15000.0)
+        return base
+
+    def _receipt(self, command: dict[str, Any], status: str, note: str | None = None, **fields: Any) -> dict[str, Any]:
+        try:
+            requested_validity = float(command.get("validForMs", 0))
+        except (TypeError, ValueError):
+            requested_validity = 0.0
+        maximum_validity = self._max_validity_for_op(str(command.get("op", "")))
+        effective_validity = min(requested_validity, maximum_validity) if math.isfinite(requested_validity) else 0.0
+        receipt = {
+            "type": "receipt",
+            "episodeId": command.get("episodeId"),
+            "epoch": command.get("epoch"),
+            "goalId": command.get("goalId"),
+            "id": command.get("id"),
+            "status": status,
+            "actionObservationId": command.get("observationId"),
+            "validForMs": effective_validity,
+            "completedMonoMs": self.backend.clock.capture_mono_ms(),
+        }
+        if note:
+            receipt["note"] = note
+        receipt.update(fields)
+        return receipt
+
+    def _validate_freshness(self, command: dict[str, Any]) -> tuple[bool, str | None, dict[str, Any] | None]:
+        try:
+            observation_id = command["observationId"]
+            if not self._is_strict_integer(observation_id):
+                return False, "observation_unknown", None
+            valid_for_ms = float(command["validForMs"])
+        except (KeyError, TypeError, ValueError):
+            return False, "observation_unknown", None
+        maximum_validity = self._max_validity_for_op(str(command.get("op", "")))
+        if not math.isfinite(valid_for_ms) or valid_for_ms < 0 or valid_for_ms > maximum_validity:
+            return False, "validity_window_exceeded", None
+        observation = self.backend.get_observation(observation_id)
+        if observation is None or observation.get("episodeId") != self._episode_id:
+            return False, "observation_unknown", None
+        start_mono_ms = self.backend.clock.capture_mono_ms()
+        age_ms = start_mono_ms - float(observation["captureMonoMs"])
+        physics_step_diff = self.backend.clock.physics_steps - int(observation["physicsStep"])
+        if age_ms < 0 or age_ms > valid_for_ms or physics_step_diff < 0 or physics_step_diff > self.max_physics_step_age:
+            return False, "observation_stale", observation
+        return True, None, observation
+
+    def submit_opcode(self, command: dict[str, Any]) -> dict[str, Any]:
+        tracks_motion = str(command.get("op", "")) in MOTION_OPERATIONS
+        if tracks_motion:
+            with self._pending_motion_lock:
+                self._pending_motion_count += 1
+        try:
+            return self._submit_opcode_serial(command)
+        finally:
+            if tracks_motion:
+                with self._pending_motion_lock:
+                    self._pending_motion_count -= 1
+
+    def _submit_opcode_serial(self, command: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if str(command.get("episodeId")) != self._episode_id:
+                return self._receipt(command, "STALE", "episode_mismatch")
+            try:
+                action_id = command["id"]
+                epoch = command["epoch"]
+                observation_id = command["observationId"]
+                if not all(self._is_strict_integer(value) for value in (action_id, epoch, observation_id)):
+                    raise ValueError("opcode versions and IDs must be strict integers")
+                valid_for_ms = float(command["validForMs"])
+                if not command.get("goalId") or not command.get("batchId") or not command.get("op"):
+                    raise ValueError("required opcode fields are missing")
+                if not isinstance(command.get("args"), list) or not isinstance(command.get("dependsOn"), list):
+                    raise ValueError("opcode args and dependsOn must be lists")
+                if any(not self._is_strict_integer(dependency) for dependency in command["dependsOn"]):
+                    raise ValueError("dependsOn values must be integer action IDs")
+                if valid_for_ms < 0 or not math.isfinite(valid_for_ms):
+                    raise ValueError("validForMs must be finite and non-negative")
+                if not isinstance(command.get("requires", {}), dict):
+                    raise ValueError("requires must be an object")
+                signature = self._canonical(command)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return self._receipt(command, "FAILED", "malformed_opcode")
+            key = (str(command["episodeId"]), action_id)
+            if key in self._action_payloads:
+                if self._action_payloads[key] != signature:
+                    return self._receipt(command, "FAILED", "payload_conflict")
+                return dict(self.actions[key])
+            if self.backend.clock.sealed:
+                self._fail_queued_for_seal()
+                if key in self._action_payloads:
+                    if self._action_payloads[key] != signature:
+                        return self._receipt(command, "FAILED", "payload_conflict")
+                    return dict(self.actions[key])
+                return self._store_receipt(key, signature, command, "FAILED", "episode_sealed")
+            if key in self._queued_payloads:
+                if self._queued_payloads[key] != signature:
+                    return self._receipt(command, "FAILED", "payload_conflict")
+                return self._receipt(command, "QUEUED")
+
+            if epoch != self.active_epoch or str(command.get("goalId")) != self.active_goal_id:
+                return self._store_receipt(key, signature, command, "STALE", "goal_version_mismatch")
+            if self.idle_ready:
+                return self._store_receipt(key, signature, command, "STALE", "goal_ack_required")
+
+            fresh, freshness_reason, observation = self._validate_freshness(command)
+            if not fresh:
+                return self._store_receipt(key, signature, command, "STALE", freshness_reason or "observation_stale")
+
+            for dependency_id in command.get("dependsOn", []):
+                dependency = self.actions.get((self._episode_id or "", int(dependency_id)))
+                if dependency is None or dependency.get("status") != "COMPLETED":
+                    return self._store_receipt(key, signature, command, "CANCELLED", "dependency_not_completed")
+                is_release = str(command.get("op", "")) == "grip" and bool(command.get("args")) and str(command["args"][0]) == "release"
+                if is_release and dependency.get("note") in {"STEP_CLAMPED", "WORKSPACE_CLAMPED", "CONTACT_STOP"}:
+                    return self._store_receipt(key, signature, command, "CANCELLED", "dependency_clipped")
+
+            if self.reflex.locked:
+                return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self.reflex.lock_id)
+
+            required_hold = (command.get("requires") or {}).get("holdState")
+            if required_hold is not None and required_hold not in {"HOLDING", "OPEN"}:
+                return self._store_receipt(key, signature, command, "FAILED", "invalid_precondition")
+            if required_hold is not None and str(required_hold) != self.reflex.hold_state.value:
+                return self._store_receipt(key, signature, command, "FAILED", "precondition_failed", holdState=self.reflex.hold_state.value)
+
+            cancel_event = threading.Event()
+            self._active_action_context = (
+                key[0], epoch, str(command["goalId"]), str(command["batchId"]),
+                bool(command.get("interruptible", True)), cancel_event,
+            )
+            started_mono_ms = self.backend.clock.capture_mono_ms()
+            try:
+                result = self._execute(command, observation, cancel_event)
+            except (MotionError, ValueError, RuntimeError, TypeError) as error:
+                reason = error.reason if isinstance(error, MotionError) else str(error)
+                status = "CANCELLED" if reason == "preempted" else "FAILED"
+                if self.reflex.locked:
+                    self._record_post_lock_observation()
+                else:
+                    self.last_observation = self.backend.capture_observation()
+                receipt = self._store_receipt(
+                    key, signature, command, status, reason,
+                    actionObservationId=command["observationId"],
+                    actionCaptureMonoMs=float(observation["captureMonoMs"]),
+                    startedMonoMs=started_mono_ms,
+                    completedMonoMs=self.backend.clock.capture_mono_ms(),
+                    validForMs=min(valid_for_ms, self._max_validity_for_op(str(command.get("op", "")))),
+                    completionObservationId=(self.last_observation or {}).get("observationId"),
+                    **({"lockId": self.reflex.lock_id} if self.reflex.locked else {}),
+                )
+                self._cancel_queued_dependents(action_id)
+                return receipt
+            finally:
+                self._active_action_context = None
+            if self.backend.clock.sealed:
+                self._fail_queued_for_seal()
+                if not result.get("_completedAtSeal", False):
+                    receipt = self._store_receipt(key, signature, command, "FAILED", "episode_sealed")
+                    self._cancel_queued_dependents(action_id)
+                    return receipt
+            if self.reflex.locked:
+                self._record_post_lock_observation()
+                receipt = self._store_receipt(
+                    key, signature, command, "FAILED", self.reflex.lock_reason or "reflex_locked",
+                    actionObservationId=command["observationId"],
+                    actionCaptureMonoMs=float(observation["captureMonoMs"]),
+                    startedMonoMs=started_mono_ms,
+                    completedMonoMs=self.backend.clock.capture_mono_ms(),
+                    validForMs=min(valid_for_ms, self._max_validity_for_op(str(command.get("op", "")))),
+                    completionObservationId=(self.last_observation or {}).get("observationId"),
+                    lockId=self.reflex.lock_id,
+                )
+                self._cancel_queued_dependents(action_id)
+                return receipt
+            self.last_observation = self.backend.capture_observation()
+            return self._store_receipt(
+                key,
+                signature,
+                command,
+                "COMPLETED",
+                result.get("note"),
+                actionObservationId=command["observationId"],
+                actionCaptureMonoMs=float(observation["captureMonoMs"]),
+                startedMonoMs=started_mono_ms,
+                completedMonoMs=float(self.last_observation["captureMonoMs"]),
+                validForMs=min(valid_for_ms, self._max_validity_for_op(str(command.get("op", "")))),
+                completionObservationId=self.last_observation["observationId"],
+                observationId=self.last_observation["observationId"],
+                **{key: value for key, value in result.items() if key not in {"note", "_completedAtSeal"}},
+            )
+
+    def _cancel_queued_dependents(self, failed_action_id: int) -> None:
+        failed_ids = {failed_action_id}
+        changed = True
+        while changed:
+            changed = False
+            for queued in self._queued_actions:
+                dependencies = queued.get("dependsOn", [])
+                action_id = queued.get("id")
+                if not self._is_strict_integer(action_id) or action_id in failed_ids:
+                    continue
+                if any(dependency_id in failed_ids for dependency_id in dependencies):
+                    failed_ids.add(action_id)
+                    key = (str(queued.get("episodeId", "")), action_id)
+                    if key not in self._action_payloads:
+                        signature = self._queued_payloads.pop(key, self._canonical(queued))
+                        self._store_receipt(key, signature, queued, "CANCELLED", "dependency_not_completed")
+                    changed = True
+
+    def _fail_queued_for_seal(self) -> list[dict[str, Any]]:
+        receipts = []
+        for queued in self._queued_actions:
+            action_id = queued.get("id")
+            if not self._is_strict_integer(action_id):
+                continue
+            key = (str(queued.get("episodeId", "")), action_id)
+            if key in self._action_payloads:
+                receipts.append(dict(self.actions[key]))
+                continue
+            signature = self._queued_payloads.get(key, self._canonical(queued))
+            receipts.append(self._store_receipt(key, signature, queued, "FAILED", "episode_sealed"))
+        self._queued_actions.clear()
+        self._queued_payloads.clear()
+        return receipts
+
+    def capture_observation(self) -> dict[str, Any]:
+        with self._lock:
+            observation = self.backend.capture_observation()
+            self.last_observation = observation
+            if self.reflex.locked and self.reflex.lock_id is not None:
+                self._post_lock_id = self.reflex.lock_id
+                self._post_lock_observation_id = observation["observationId"]
+            return observation
+
+    def queue_opcode(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Queue an opcode for a later interruptible execution boundary."""
+        with self._lock:
+            if str(command.get("episodeId")) != self._episode_id:
+                return self._receipt(command, "STALE", "episode_mismatch")
+            if self.backend.clock.sealed:
+                self._fail_queued_for_seal()
+                return self._receipt(command, "FAILED", "episode_sealed")
+            try:
+                action_id = command["id"]
+                epoch = command["epoch"]
+                observation_id = command["observationId"]
+                if not all(self._is_strict_integer(value) for value in (action_id, epoch, observation_id)):
+                    raise ValueError("opcode versions and IDs must be strict integers")
+                if not command.get("goalId") or not command.get("batchId") or not command.get("op"):
+                    raise ValueError("required opcode fields are missing")
+                if not isinstance(command.get("args"), list) or not isinstance(command.get("dependsOn"), list):
+                    raise ValueError("opcode args and dependsOn must be lists")
+                if any(not self._is_strict_integer(dependency) for dependency in command["dependsOn"]):
+                    raise ValueError("dependsOn values must be integer action IDs")
+                if not isinstance(command.get("requires", {}), dict):
+                    raise ValueError("requires must be an object")
+                signature = self._canonical(command)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return self._receipt(command, "FAILED", "malformed_opcode")
+            key = (self._episode_id or "", action_id)
+            if key in self._action_payloads:
+                if self._action_payloads[key] != signature:
+                    return self._receipt(command, "FAILED", "payload_conflict")
+                return dict(self.actions[key])
+            if key in self._queued_payloads:
+                if self._queued_payloads[key] != signature:
+                    return self._receipt(command, "FAILED", "payload_conflict")
+                return self._receipt(command, "QUEUED")
+            if epoch != self.active_epoch or str(command.get("goalId")) != self.active_goal_id:
+                return self._store_receipt(key, signature, command, "STALE", "goal_version_mismatch")
+            if self.reflex.locked:
+                return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self.reflex.lock_id)
+            fresh, reason, _observation = self._validate_freshness(command)
+            if not fresh:
+                return self._store_receipt(key, signature, command, "STALE", reason or "observation_stale")
+            queued_ids = {item.get("id") for item in self._queued_actions}
+            for dependency_id in command.get("dependsOn", []):
+                dependency = self.actions.get((self._episode_id or "", dependency_id))
+                if (dependency is None and dependency_id not in queued_ids) or (dependency is not None and dependency.get("status") != "COMPLETED"):
+                    return self._store_receipt(key, signature, command, "CANCELLED", "dependency_not_completed")
+            required_hold = (command.get("requires") or {}).get("holdState")
+            queued_dependencies = any(dependency_id in queued_ids for dependency_id in command.get("dependsOn", []))
+            if required_hold is not None and required_hold not in {"HOLDING", "OPEN"}:
+                return self._store_receipt(key, signature, command, "FAILED", "invalid_precondition")
+            if required_hold is not None and not queued_dependencies and str(required_hold) != self.reflex.hold_state.value:
+                return self._store_receipt(key, signature, command, "FAILED", "precondition_failed", holdState=self.reflex.hold_state.value)
+            self._queued_actions.append(dict(command))
+            self._queued_payloads[key] = signature
+            return self._receipt(command, "QUEUED")
+
+    def drain_queued_actions(self) -> list[dict[str, Any]]:
+        receipts = []
+        while True:
+            with self._lock:
+                if self.backend.clock.sealed:
+                    return self._fail_queued_for_seal()
+                if not self._queued_actions:
+                    return receipts
+                command = self._queued_actions.pop(0)
+                key = (str(command.get("episodeId", "")), command.get("id"))
+                self._queued_payloads.pop(key, None)
+                receipts.append(self.submit_opcode(command))
+
+    def _cancel_queued_for_replaced_goal(self, next_epoch: int, next_goal_id: str) -> None:
+        remaining = []
+        for command in self._queued_actions:
+            same_goal = command.get("epoch") == next_epoch and str(command.get("goalId")) == next_goal_id
+            if same_goal:
+                remaining.append(command)
+                continue
+            key = (str(command.get("episodeId", "")), command.get("id"))
+            signature = self._queued_payloads.pop(key, self._canonical(command))
+            self._store_receipt(key, signature, command, "CANCELLED", "goal_replaced")
+        self._queued_actions = remaining
+
+    def _store_receipt(
+        self,
+        key: tuple[str, int],
+        signature: str,
+        command: dict[str, Any],
+        status: str,
+        note: str | None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        if status not in TERMINAL_STATUSES:
+            raise ValueError("actions may only be stored in a terminal state")
+        receipt = self._receipt(command, status, note, **fields)
+        self._action_payloads[key] = signature
+        self.actions[key] = receipt
+        return dict(receipt)
+
+    def _execute(
+        self,
+        command: dict[str, Any],
+        observation: dict[str, Any] | None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        operation = str(command.get("op", ""))
+        args = command.get("args", [])
+        if not isinstance(args, list):
+            raise MotionError("invalid_arguments")
+        if operation == "grip":
+            if len(args) < 1:
+                raise MotionError("invalid_arguments")
+            verb = str(args[0])
+            if verb == "hold":
+                profile = str(args[1]) if len(args) > 1 else "normal"
+                if len(args) < 2:
+                    requested = str(self.active_constraints.get("holdProfile", profile))
+                    profile = requested if requested in {"fragile", "normal", "firm"} else "normal"
+                if profile not in {"fragile", "normal", "firm"}:
+                    raise MotionError("invalid_arguments")
+                cap_setter = getattr(self.backend, "set_hold_force_cap_n", None)
+                if callable(cap_setter):
+                    profile_max = self.reflex.hold_bounds.get("F_max", 14.0)
+                    cap_setter(min(profile_max, self.reflex.local_grip_force_cap_n, self.reflex.force_stop_n))
+                width, contact = self.backend.hold_object(profile)  # type: ignore[attr-defined]
+                if self.backend.clock.sealed:
+                    raise MotionError("episode_sealed")
+                calibration_verified = getattr(self.backend, "force_calibration_verified", None)
+                if calibration_verified is not None and not self._force_calibration_explicit:
+                    self.reflex.set_force_calibration_verified(bool(calibration_verified))
+                left_force, right_force = self._finger_forces()
+                state = self.reflex.activate_hold(
+                    profile,
+                    width,
+                    contact,
+                    left_force_n=left_force,
+                    right_force_n=right_force,
+                    simulation_time_ms=self.backend.clock.simulation_time_ms,
+                )
+                squeeze_setter = getattr(self.backend, "set_squeeze_target_n", None)
+                if self.reflex.force_calibration_verified and callable(squeeze_setter):
+                    squeeze_setter(self.reflex.commanded_squeeze_target_n)
+                while state == HoldState.COMPLIANT_SEAT:
+                    feedback = self.reflex.update_seating_feedback(
+                        left_force,
+                        right_force,
+                        width,
+                        self.backend.clock.simulation_time_ms,
+                    )
+                    shift = float(feedback.get("shiftCm", 0.0))
+                    if shift == 0.0:
+                        state = self.reflex.hold_state
+                        break
+                    try:
+                        self.motion.execute_compliant_seating_step(shift, self.backend, self.reflex)
+                    except MotionError as error:
+                        if error.reason == "WORKSPACE_REJECTED":
+                            self.reflex.hold_state = HoldState.EMPTY
+                        cancel_seating = getattr(self.backend, "cancel_seating_micro_shift", None)
+                        if callable(cancel_seating):
+                            cancel_seating()
+                        raise
+                    finish_seating = getattr(self.backend, "finish_seating_micro_shift", None)
+                    if callable(finish_seating):
+                        finish_seating(shift)
+                    if self.backend.clock.sealed:
+                        self.reflex.hold_state = HoldState.EMPTY
+                        state = HoldState.EMPTY
+                        break
+                    width = float(getattr(self.backend, "grip_width_cm", width))
+                    left_force, right_force = self._finger_forces()
+                    state = self.reflex.hold_state
+                return {"note": state.value}
+            if verb == "release":
+                if len(args) != 1:
+                    raise MotionError("invalid_arguments")
+                self.backend.release_object()  # type: ignore[attr-defined]
+                if self.backend.clock.sealed:
+                    raise MotionError("episode_sealed")
+                self.reflex.release_hold()
+                return {"note": "OPEN"}
+            if verb == "set":
+                if len(args) != 2 or not 0.0 <= float(args[1]) <= 1.0:
+                    raise MotionError("invalid_arguments")
+                if self.reflex.hold_state in {HoldState.HOLDING, HoldState.SLIP_COMPENSATING, HoldState.CLOSING, HoldState.COMPLIANT_SEAT, HoldState.LOST}:
+                    raise MotionError("precondition_failed")
+                self.backend.set_gripper(float(args[1]))  # type: ignore[attr-defined]
+                return {"note": "COMPLETED"}
+            raise MotionError("invalid_arguments")
+        return self.motion.execute(operation, args, self.backend, self.reflex, observation, cancel_event)  # type: ignore[arg-type]
+
+    def _finger_forces(self) -> tuple[float | None, float | None]:
+        getter = getattr(self.backend, "get_finger_contact_forces", None)
+        if callable(getter):
+            values = getter()
+            if isinstance(values, (tuple, list)) and len(values) >= 2:
+                return (
+                    None if values[0] is None else float(values[0]),
+                    None if values[1] is None else float(values[1]),
+                )
+        left = getattr(self.backend, "left_finger_contact_force_n", None)
+        right = getattr(self.backend, "right_finger_contact_force_n", None)
+        return (
+            None if left is None else float(left),
+            None if right is None else float(right),
+        )
+
+    def update_hold_feedback(self) -> HoldState:
+        left_force, right_force = self._finger_forces()
+        if (
+            (
+                not bool(getattr(self.backend, "grasped", False))
+                or (
+                    left_force is not None
+                    and right_force is not None
+                    and left_force + right_force == 0.0
+                    and getattr(self.backend, "_slip_started_ms", None) is None
+                )
+            )
+            and (left_force is None or right_force is None or left_force + right_force < 0.5)
+        ):
+            left_force = None
+            right_force = None
+        state = self.reflex.update_hold_feedback(
+            bool(getattr(self.backend, "grasped", False)),
+            float(getattr(self.backend, "grip_width_cm", 0.0)),
+            self.backend.clock.simulation_time_ms,
+            left_force_n=left_force,
+            right_force_n=right_force,
+            width_contraction_rate_cm_s=float(getattr(self.backend, "width_contraction_rate_cm_s", 0.0)),
+        )
+        setter = getattr(self.backend, "set_squeeze_target_n", None)
+        if self.reflex.force_calibration_verified and callable(setter):
+            setter(self.reflex.commanded_squeeze_target_n)
+        return state
+
+    def preempt(self, episode_id: str, epoch: int, goal_id: str, batch_id: str | None = None) -> bool:
+        if not self._is_strict_integer(epoch):
+            return False
+        parsed_epoch = epoch
+        active = self._active_action_context
+        cancelled = False
+        if active is not None:
+            active_episode, active_epoch, active_goal, active_batch, interruptible, active_event = active
+            if (
+                interruptible
+                and active_episode == str(episode_id)
+                and active_epoch == parsed_epoch
+                and active_goal == str(goal_id)
+                and (batch_id is None or active_batch == str(batch_id))
+            ):
+                active_event.set()
+                cancelled = True
+        with self._lock:
+            if str(episode_id) != self._episode_id or parsed_epoch != self.active_epoch or str(goal_id) != self.active_goal_id:
+                return False
+            remaining = []
+            for action in self._queued_actions:
+                if (
+                    str(action.get("episodeId")) == str(episode_id)
+                    and action.get("epoch") == parsed_epoch
+                    and str(action.get("goalId")) == str(goal_id)
+                    and (batch_id is None or str(action.get("batchId")) == str(batch_id))
+                    and action.get("interruptible", True)
+                ):
+                    key = (str(action.get("episodeId", "")), action.get("id"))
+                    signature = self._queued_payloads.pop(key, self._canonical(action))
+                    self._store_receipt(key, signature, action, "CANCELLED", "preempted")
+                    cancelled = True
+                else:
+                    remaining.append(action)
+            self._queued_actions = remaining
+            return cancelled
+
+    def cancel_unstarted_opcode(self, command: dict[str, Any], note: str = "preempted") -> dict[str, Any]:
+        """Store a terminal cancellation for an opcode held by an outer worker queue."""
+        with self._lock:
+            if str(command.get("episodeId")) != self._episode_id:
+                return self._receipt(command, "STALE", "episode_mismatch")
+            action_id = command.get("id")
+            epoch = command.get("epoch")
+            observation_id = command.get("observationId")
+            if not all(self._is_strict_integer(value) for value in (action_id, epoch, observation_id)):
+                return self._receipt(command, "FAILED", "malformed_opcode")
+            try:
+                signature = self._canonical(command)
+            except (TypeError, ValueError):
+                return self._receipt(command, "FAILED", "malformed_opcode")
+            key = (self._episode_id or "", action_id)
+            if key in self._action_payloads:
+                if self._action_payloads[key] != signature:
+                    return self._receipt(command, "FAILED", "payload_conflict")
+                return dict(self.actions[key])
+            self._queued_actions = [
+                queued for queued in self._queued_actions
+                if not (str(queued.get("episodeId")) == key[0] and queued.get("id") == action_id)
+            ]
+            self._queued_payloads.pop(key, None)
+            receipt = self._store_receipt(key, signature, command, "CANCELLED", note)
+            self._cancel_queued_dependents(action_id)
+            return receipt
+
+    def request_recovery(
+        self,
+        episode_id: str,
+        request_id: str,
+        lock_id: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            request_id = str(request_id)
+            payload = {"episodeId": str(episode_id), "lockId": str(lock_id)}
+            signature = self._canonical(payload)
+            if request_id in self._recovery_requests:
+                old_signature, ack = self._recovery_requests[request_id]
+                if old_signature == signature:
+                    return dict(ack)
+                return {"type": "recovery_ack", "requestId": request_id, "lockId": lock_id, "approved": False, "locked": self.reflex.locked, "reason": "request_conflict"}
+            if str(episode_id) != self._episode_id:
+                result = {"approved": False, "locked": self.reflex.locked, "reason": "episode_mismatch"}
+            else:
+                now_ms = self.backend.clock.capture_mono_ms()
+                observation = None
+                if self._post_lock_id == lock_id and self._post_lock_observation_id is not None:
+                    observation = self.backend.get_observation(self._post_lock_observation_id)
+                if (
+                    self.last_observation is not None
+                    and self.reflex.lock_mono_ms is not None
+                    and self.last_observation.get("episodeId") == self._episode_id
+                ):
+                    try:
+                        last_cap = float(self.last_observation["captureMonoMs"])
+                        if last_cap >= self.reflex.lock_mono_ms and 0.0 <= now_ms - last_cap <= 1500.0:
+                            observation = self.last_observation
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        pass
+                fresh_obs_ok = False
+                if observation is not None and self.reflex.lock_mono_ms is not None:
+                    try:
+                        capture_mono_ms = float(observation["captureMonoMs"])
+                        physics_step_diff = self.backend.clock.physics_steps - int(observation["physicsStep"])
+                        fresh_obs_ok = bool(
+                            observation.get("episodeId") == self._episode_id
+                            and capture_mono_ms >= self.reflex.lock_mono_ms
+                            and 0.0 <= now_ms - capture_mono_ms <= 1500.0
+                            and 0 <= physics_step_diff <= self.max_physics_step_age
+                        )
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        fresh_obs_ok = False
+                heartbeat_age_ms = (
+                    float("inf")
+                    if self._last_client_heartbeat_ms is None
+                    else now_ms - self._last_client_heartbeat_ms
+                )
+                comms_ok = bool(
+                    0.0 <= heartbeat_age_ms <= self.reflex.watchdog_timeout_ms
+                    and (
+                        self.reflex.lock_reason != "WATCHDOG_STOP"
+                        or self._heartbeat_after_lock_id == lock_id
+                    )
+                )
+                pending_motion = bool(
+                    any(
+                        str(action.get("op")) in MOTION_OPERATIONS
+                        and (str(action.get("episodeId", "")), action.get("id")) not in self._action_payloads
+                        for action in self._queued_actions
+                    )
+                    or self._pending_motion_count > 0
+                    or (self._active_action_context is not None and str(self._active_action_context[0]) == self._episode_id)
+                )
+                contact_force = getattr(self.backend, "contact_force_n", None)
+                result = self.reflex.evaluate_recovery(
+                    lock_id,
+                    fresh_obs_ok,
+                    comms_ok,
+                    pending_motion,
+                    contact_force_n=contact_force,
+                )
+            ack = {"type": "recovery_ack", "episodeId": str(episode_id), "requestId": str(request_id), "lockId": str(lock_id), **result}
+            if result["approved"]:
+                self.active_goal_id = None
+                self.idle_ready = True
+                self.reflex.heartbeat(self.backend.clock.capture_mono_ms())
+                self._post_lock_id = None
+                self._post_lock_observation_id = None
+                ack["idleReady"] = True
+            self._recovery_requests[str(request_id)] = (signature, ack)
+            return dict(ack)
+
+    def heartbeat(self) -> dict[str, Any]:
+        self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
+        self._last_client_heartbeat_ms = self._last_heartbeat_ms
+        if self.reflex.locked:
+            self._heartbeat_after_lock_id = self.reflex.lock_id
+        self.reflex.heartbeat(self._last_heartbeat_ms)
+        return {"type": "heartbeat_ack", "captureMonoMs": self._last_heartbeat_ms}
+
+    def drain_reflex_events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            cursor = getattr(self, "_published_event_cursor", 0)
+            total = len(self.reflex.events)
+            if cursor > total:
+                cursor = total
+            pending = self.reflex.events[cursor:total]
+            self._published_event_cursor = total
+            return [
+                {
+                    **event,
+                    "episodeId": self._episode_id,
+                    "epoch": self.active_epoch,
+                    "goalId": self.active_goal_id,
+                }
+                for event in pending
+            ]
+
+    def check_watchdog(self, session_active: bool | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            if self._active_action_context is not None:
+                return None
+            active = self.session_active if session_active is None else bool(session_active)
+            event = self.reflex.check_watchdog(self.backend.clock.capture_mono_ms(), active)
+            if event is not None:
+                self._record_post_lock_observation()
+            return event
+
+    def _record_post_lock_observation(self) -> None:
+        observation = self.backend.capture_observation()
+        self.last_observation = observation
+        self._post_lock_id = self.reflex.lock_id
+        self._post_lock_observation_id = observation["observationId"]
+
+    def advance_idle_wall_time(self, elapsed_ms: float, update_wall: bool = False) -> int:
+        with self._lock:
+            def step_reflex() -> bool:
+                if self.reflex.hold_state in {HoldState.HOLDING, HoldState.SLIP_COMPENSATING}:
+                    self.update_hold_feedback()
+                control = self.reflex.compose_control(None)
+                return bool(self.backend.idle_control_step(control))  # type: ignore[attr-defined]
+
+            return self.backend.clock.advance_wall_time(elapsed_ms, on_control_step=step_reflex, update_wall=update_wall)
+
+    def get_health(self) -> dict[str, Any]:
+        return {
+            "healthy": True,
+            "episodeId": self._episode_id,
+            "epoch": self.active_epoch,
+            "goalId": self.active_goal_id,
+            "locked": self.reflex.locked,
+            "lockId": self.reflex.lock_id,
+            "holdState": self.reflex.hold_state.value,
+            "degradedMode": self.reflex.degraded_mode,
+            "reflexState": self.reflex.get_state(),
+            "reflexMetrics": self.reflex.get_metrics(),
+            "pendingActions": len(self._queued_actions),
+            "backend": self.backend_mode,
+            "reflexMode": "control_step_baseline",
+            "clock": self.backend.clock.snapshot(),
+        }

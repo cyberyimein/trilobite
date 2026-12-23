@@ -1,0 +1,537 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { Brain } from '../src/brain.ts'
+import { Cerebellum } from '../src/cerebellum.ts'
+import { DecisionScheduler } from '../src/decision-scheduler.ts'
+import { GoalQueue } from '../src/goal-queue.ts'
+import { PerceptionRouter } from '../src/perception.ts'
+import { ManiSkillRobotEnv, MockRobotEnv } from '../src/robot-env.ts'
+import { RuaAgent } from '../src/rua-agent.ts'
+import { Trace } from '../src/trace.ts'
+import type { Goal, GoalKind, ReflexEvent } from '../src/robot-types.ts'
+import type { Model } from '../src/llm.ts'
+import { WakeManager, type WakeBundle, type WakeEvent } from '../src/wake-manager.ts'
+
+function makeGoal(
+  goalId: string,
+  kind: GoalKind,
+  holdProfile: NonNullable<Goal['constraints']['holdProfile']> = 'normal',
+): Omit<Goal, 'epoch'> {
+  return {
+    goalId,
+    kind,
+    objective: 'Complete the ' + kind.toLowerCase() + ' stage safely.',
+    visualAnchor: 'The object and the robot gripper.',
+    relevantFacts: [],
+    approachHint: 'any',
+    constraints: { maxStepCm: 8, speedScale: 0.6, holdProfile, keepLevel: true },
+    successCriteria: 'The stage is visually complete.',
+    abortConditions: ['The object becomes occluded.'],
+    timeoutMs: 5000,
+  }
+}
+
+function response(queue_op: string, goals: object[] = [], extra: Record<string, unknown> = {}) {
+  return JSON.stringify({ diagnosis: 'The current state and next action are understood.', queue_op, request_recovery: false, goals, ...extra })
+}
+
+function scriptedBrain(responses: string[]): Model {
+  let index = 0
+  return {
+    async chat() {
+      const content = responses[Math.min(index, responses.length - 1)]
+      index++
+      return { content }
+    },
+    async chatStream(_messages, { onDelta }) {
+      onDelta('done\n')
+      return {}
+    },
+  }
+}
+
+function deterministicCerebellum(onFirst?: () => void): Pick<Model, 'chatStream'> {
+  let first = true
+  return {
+    async chatStream(_messages, { onDelta }) {
+      if (first) {
+        first = false
+        onFirst?.()
+      }
+      onDelta('done\n')
+      return {}
+    },
+  }
+}
+
+test('MINOR reflex telemetry does not request a Brain wake', () => {
+  const agent = new RuaAgent({
+    env: new MockRobotEnv(),
+    brainModel: scriptedBrain([response('TASK_DONE')]),
+    cerebellumModel: deterministicCerebellum(),
+  })
+  const internal = agent as unknown as {
+    handleReflexEvent(event: ReflexEvent): void
+    requestWake(event: WakeEvent): void
+  }
+  const wakeRequests: WakeEvent[] = []
+  internal.requestWake = (event) => { wakeRequests.push(event) }
+  const baseEvent = {
+    episodeId: 'episode-reflex-test',
+    epoch: 1,
+    goalId: 'goal-reflex-test',
+    code: 'SLIP_COMPENSATING',
+    locked: false,
+  }
+
+  internal.handleReflexEvent({ ...baseEvent, severity: 'MINOR' })
+  assert.equal(wakeRequests.length, 0)
+
+  internal.handleReflexEvent({ ...baseEvent, code: 'GRIP_LOST', severity: 'CRITICAL', locked: true })
+  assert.equal(wakeRequests.length, 1)
+  assert.equal(wakeRequests[0].code, 'GRIP_LOST')
+  assert.equal(wakeRequests[0].priority, 'P0')
+})
+
+class SuccessMockRobotEnv extends MockRobotEnv {
+  async evaluate() {
+    return { success: true, score: 1, terminated: true, truncated: false }
+  }
+}
+
+test('happy path runs ALIGN, GRASP, TRANSPORT, then evaluates TASK_DONE', async () => {
+  const env = new SuccessMockRobotEnv()
+  const events: Record<string, unknown>[] = []
+  const plan = response('REPLACE_ALL', [
+    makeGoal('G1', 'ALIGN'),
+    makeGoal('G2', 'GRASP'),
+    makeGoal('G3', 'TRANSPORT'),
+  ])
+  const agent = new RuaAgent({
+    env,
+    brainModel: scriptedBrain([plan, response('TASK_DONE')]),
+    cerebellumModel: deterministicCerebellum(),
+    trace: new Trace(undefined, '', (event) => events.push(event)),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 3000,
+  })
+  const result = await agent.run('Pick up the cube and place it on the target.', 'PickCube-v1')
+  assert.equal(result.status, 'done')
+  assert.equal(result.evaluation?.success, true)
+  assert.equal(result.epoch, 1)
+  assert.ok(result.wakes >= 2)
+  assert.equal(env.submittedActions.length, 0)
+  const brainOutput = events.find((event) => event.event === 'brain_plan')
+  assert.equal(brainOutput?.output, plan)
+  const cerebellumOutput = events.find((event) => event.event === 'cerebellum_output')
+  assert.equal(cerebellumOutput?.output, 'done\n')
+  assert.equal(cerebellumOutput?.goalId, 'G1')
+  assert.equal(typeof cerebellumOutput?.observationId, 'number')
+})
+
+test('GRIP_LOST freezes execution, approved recovery installs a new epoch and commits facts', async () => {
+  const env = new SuccessMockRobotEnv({ recoveryApproved: true })
+  let brainIndex = 0
+  const brain = scriptedBrain([
+    response('REPLACE_ALL', [makeGoal('G1', 'GRASP')]),
+    response('REPLACE_ALL', [makeGoal('G2', 'GRASP', 'firm')], {
+      request_recovery: true,
+      facts_patch: ['cube_physics: slippery -> use firm'],
+      diagnosis: 'The cube shifted during grasping; firm hold is required.',
+    }),
+    response('TASK_DONE'),
+  ])
+  const wrappedBrain: Model = {
+    async chat(...args) {
+      brainIndex++
+      return brain.chat(...args)
+    },
+    async chatStream(_messages, { onDelta }) {
+      onDelta('done\n')
+      return {}
+    },
+  }
+  const agent = new RuaAgent({
+    env,
+    brainModel: wrappedBrain,
+    cerebellumModel: deterministicCerebellum(() => { env.triggerCollision('GRIP_LOST') }),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 3000,
+  })
+  const result = await agent.run('Pick up the cube and place it on the target.', 'PickCube-v1')
+  assert.equal(result.status, 'done')
+  assert.equal(result.evaluation?.success, true)
+  assert.ok(result.epoch >= 2)
+  assert.equal(result.facts.includes('cube_physics: slippery -> use firm'), true)
+  assert.ok(brainIndex >= 3)
+  assert.ok(agent.brain.brainMessages.some((message) => JSON.stringify(message.content).includes('GRIP_LOST')))
+})
+
+test('an approval for a DISCONNECTED lock cannot clear a WATCHDOG_STOP lock; recovery then succeeds', async () => {
+  class ReentryRobotEnv extends SuccessMockRobotEnv {
+    recoveryCalls: Array<{ requestId: string; lockId: string }> = []
+
+    async requestRecovery(episodeId: string, requestId: string, lockId: string) {
+      this.recoveryCalls.push({ requestId, lockId })
+      if (this.recoveryCalls.length === 1) {
+        const oldApproval = await super.requestRecovery(episodeId, requestId, lockId)
+        this.triggerCollision('WATCHDOG_STOP')
+        return oldApproval
+      }
+      return super.requestRecovery(episodeId, requestId, lockId)
+    }
+  }
+
+  const env = new ReentryRobotEnv({ recoveryApproved: true })
+  const agent = new RuaAgent({
+    env,
+    brainModel: scriptedBrain([
+      response('REPLACE_ALL', [makeGoal('G1', 'RECOVER')]),
+      response('REPLACE_ALL', [makeGoal('G2', 'RECOVER')], {
+        request_recovery: true,
+        facts_patch: ['stale_approval: must not be committed'],
+      }),
+      response('REPLACE_ALL', [makeGoal('G3', 'RECOVER')], {
+        request_recovery: true,
+        facts_patch: ['watchdog_lock: recovered after l2 approval'],
+      }),
+      response('TASK_DONE'),
+    ]),
+    cerebellumModel: deterministicCerebellum(() => { env.triggerCollision('DISCONNECTED') }),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 3000,
+  })
+  const result = await agent.run('Recover the grasp and place the cube safely.', 'PickCube-v1')
+  assert.equal(result.status, 'done')
+  assert.equal(result.evaluation?.success, true)
+  assert.equal(env.recoveryCalls.length, 2)
+  assert.notEqual(env.recoveryCalls[0].lockId, env.recoveryCalls[1].lockId)
+  assert.equal(result.facts.includes('stale_approval: must not be committed'), false)
+  assert.equal(result.facts.includes('watchdog_lock: recovered after l2 approval'), true)
+})
+
+test('P0 during preempt prevents a stale replacement goal from entering GoalQueue', async () => {
+  class PreemptRaceEnv extends MockRobotEnv {
+    onPreempt?: () => void
+
+    async preempt(request: Parameters<MockRobotEnv['preempt']>[0]) {
+      this.onPreempt?.()
+      return super.preempt(request)
+    }
+  }
+
+  const env = new PreemptRaceEnv()
+  const reset = await env.reset('PickCube-v1')
+  const goals = new GoalQueue(reset.episodeId)
+  assert.equal(goals.replaceAll([{ ...makeGoal('current-goal', 'ALIGN'), epoch: 0 }], 1), true)
+  const ack = await env.syncGoal(goals.activeGoal!, goals.goalSeq)
+  goals.markGoalAck(ack)
+  const scheduler = new DecisionScheduler({
+    goals,
+    perception: new PerceptionRouter('sensors'),
+    cerebellum: new Cerebellum({ async chatStream() { return {} } }),
+    env,
+  })
+  let current = true
+  let criticalWake: Promise<unknown> | undefined
+  const wakeManager = new WakeManager({
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    onFreeze: () => { current = false },
+    buildBundle: (events) => ({ episodeId: reset.episodeId, epoch: goals.epoch, events }),
+    onWake: () => undefined,
+  })
+  env.onPreempt = () => {
+    criticalWake = wakeManager.emit({ code: 'COLLISION_ESTOP', lockId: 'lock-preempt' })
+  }
+
+  const accepted = await scheduler.replaceGoals([{ ...makeGoal('stale-goal', 'GRASP'), epoch: 1 }], 2, () => current)
+  await criticalWake
+  assert.equal(accepted, false)
+  assert.equal(goals.activeGoal?.goalId, 'current-goal')
+  assert.equal(goals.pending.some((goal) => goal.goalId === 'stale-goal'), false)
+  assert.equal(goals.epoch, 1)
+  scheduler.stop()
+  wakeManager.abort()
+})
+
+test('P0 during goal_ack discards the stale Goal and its facts patch', async () => {
+  class SyncRaceEnv extends SuccessMockRobotEnv {
+    private injected = false
+
+    async syncGoal(goal: Goal, goalSeq: number) {
+      const ack = await super.syncGoal(goal, goalSeq)
+      if (goal.goalId === 'stale-goal' && !this.injected) {
+        this.injected = true
+        this.triggerCollision('COLLISION_ESTOP')
+      }
+      return ack
+    }
+  }
+
+  const env = new SyncRaceEnv()
+  const agent = new RuaAgent({
+    env,
+    brainModel: scriptedBrain([
+      response('REPLACE_ALL', [makeGoal('stale-goal', 'ALIGN')], {
+        facts_patch: ['stale_plan: must not persist'],
+      }),
+      response('TASK_FAIL', [], { fail_reason: 'The critical lock could not be recovered.' }),
+    ]),
+    cerebellumModel: deterministicCerebellum(),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 1000,
+  })
+  const result = await agent.run('Align with the cube.', 'PickCube-v1')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.facts.includes('stale_plan: must not persist'), false)
+  assert.equal(agent.goals.activeGoal, undefined)
+  assert.equal(agent.goals.pending.length, 0)
+  assert.equal(agent.brain.brainMessages.length, 2)
+})
+
+test('timeout stops scheduler and WakeManager before evaluation starts', async () => {
+  class TerminalProbeEnv extends MockRobotEnv {
+    agent?: RuaAgent
+    stateAtEvaluation?: { schedulerStopped: boolean; wakeManagerStopped: boolean }
+
+    async evaluate() {
+      this.stateAtEvaluation = {
+        schedulerStopped: this.agent?.scheduler?.isStopped ?? false,
+        wakeManagerStopped: this.agent?.wakeManager?.isStopped ?? false,
+      }
+      return { success: false, score: 0 }
+    }
+  }
+
+  const env = new TerminalProbeEnv()
+  const pendingBrain: Model = {
+    async chat(_messages, _tools, signal) {
+      return await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('Brain request aborted.')), { once: true })
+      })
+    },
+    async chatStream() { return {} },
+  }
+  const agent = new RuaAgent({
+    env,
+    brainModel: pendingBrain,
+    cerebellumModel: deterministicCerebellum(),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 15,
+    terminalTimeoutMs: 50,
+  })
+  env.agent = agent
+  const result = await agent.run('Wait until the episode is stopped.', 'PickCube-v1')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.reason, 'run_timeout')
+  assert.deepEqual(env.stateAtEvaluation, { schedulerStopped: true, wakeManagerStopped: true })
+})
+
+test('RobotEnv close clears heartbeat, listeners, pending waiters, and the WebSocket', async () => {
+  const env = new ManiSkillRobotEnv('http://127.0.0.1:8000')
+  type EnvInternals = {
+    heartbeat?: ReturnType<typeof setInterval>
+    listeners: Set<(frame: never) => void>
+    reflexListeners: Set<(event: never) => void>
+    waiters: Set<unknown>
+    socket?: WebSocket
+  }
+  const internal = env as unknown as EnvInternals
+  let heartbeatTicked = false
+  internal.heartbeat = setInterval(() => { heartbeatTicked = true }, 5)
+  env.subscribeTelemetry(() => undefined)
+  env.onReflexEvent(() => undefined)
+  const pendingWaiter = env.waitForWireMessage(() => false, 30_000)
+  const pendingRejection = assert.rejects(pendingWaiter, /closed/i)
+  let closeCalls = 0
+  internal.socket = {
+    readyState: 1,
+    close() { closeCalls++ },
+  } as unknown as WebSocket
+
+  env.close()
+  await env.close()
+  await pendingRejection
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(internal.heartbeat, undefined)
+  assert.equal(internal.listeners.size, 0)
+  assert.equal(internal.reflexListeners.size, 0)
+  assert.equal(internal.waiters.size, 0)
+  assert.equal(internal.socket, undefined)
+  assert.equal(closeCalls, 1)
+  assert.equal(heartbeatTicked, false)
+
+  const mock = new MockRobotEnv()
+  await mock.reset()
+  let telemetryCount = 0
+  mock.subscribeTelemetry(() => telemetryCount++)
+  mock.close()
+  mock.sampleTelemetry()
+  assert.equal(telemetryCount, 0)
+})
+
+test('Brain history stays append-only through six wakes and compacts after the threshold with persisted facts', async () => {
+  let turn = 0
+  const brain = new Brain({
+    async chat() {
+      turn++
+      return {
+        content: response('TASK_DONE', [], {
+          facts_patch: ['milestone: completed stage ' + turn],
+        }),
+      }
+    },
+  })
+  brain.reset('Move each item into the marked tray.', { episodeId: 'E-memory', task: 'StackCube-v1' })
+  const fixedPrefix = JSON.stringify(brain.brainMessages.slice(0, 2))
+  for (let index = 1; index <= 6; index++) {
+    const frame = {
+      episodeId: 'E-memory',
+      epoch: 0,
+      goalId: '',
+      observationId: index,
+      captureMonoMs: index * 500,
+      sensor: { holdState: 'OPEN' as const },
+      mosaicJpegB64: 'aGVsbG8=',
+      rawSummary: { slipRate: 0 },
+    }
+    const turnResult = await brain.plan({ episodeId: 'E-memory', epoch: 0, events: [{ code: 'PLAN_COMPLETED' }], causalKeyframes: [frame] })
+    brain.commitTurn(turnResult.rawText, turnResult.factsPatch)
+  }
+  assert.equal(JSON.stringify(brain.brainMessages.slice(0, 2)), fixedPrefix)
+  assert.equal(brain.epoch, 0)
+  const firstSix = brain.brainMessages.slice()
+  const seventhFrame = {
+    episodeId: 'E-memory',
+    epoch: 0,
+    goalId: '',
+    observationId: 7,
+    captureMonoMs: 3500,
+    sensor: { holdState: 'OPEN' as const },
+    mosaicJpegB64: 'aGVsbG8=',
+    rawSummary: { slipRate: 0 },
+  }
+  const finalTurn = await brain.plan({ episodeId: 'E-memory', epoch: 0, events: [{ code: 'PLAN_COMPLETED' }], causalKeyframes: [seventhFrame] } satisfies WakeBundle)
+  brain.commitTurn(finalTurn.rawText, finalTurn.factsPatch)
+  assert.equal(JSON.stringify(brain.brainMessages.slice(0, 2)), fixedPrefix)
+  assert.ok(brain.brainMessages.length < firstSix.length + 2)
+  assert.equal(brain.epoch, 1)
+  const memoryEntry = brain.brainMessages.find((message) =>
+    message.role === 'user' && typeof message.content === 'string' && message.content.startsWith('[EPISODE_MEMORY]'),
+  )
+  assert.ok(memoryEntry)
+  assert.equal(typeof memoryEntry?.content === 'string' && memoryEntry.content.includes('milestone: completed stage 6'), true)
+})
+
+test('LOOKAHEAD_REQUEST triggers P2 Brain APPEND on the last remaining goal without pausing Cerebellum', async () => {
+  const env = new SuccessMockRobotEnv()
+  const wakeEventsSeen: string[][] = []
+  let brainCall = 0
+  const responses = [
+    response('REPLACE_ALL', [makeGoal('G1', 'ALIGN'), makeGoal('G2', 'GRASP')]),
+    response('APPEND', [makeGoal('G3', 'TRANSPORT')]),
+    response('TASK_DONE'),
+  ]
+  const brainModel: Model = {
+    async chat(messages) {
+      const last = messages.at(-1)
+      const text = typeof last?.content === 'string'
+        ? last.content
+        : Array.isArray(last?.content)
+          ? last.content.filter((p) => p.type === 'text').map((p) => p.text).join('\n')
+          : ''
+      const matches = [...text.matchAll(/"code":"([A-Z_]+)"/g)].map((m) => m[1])
+      wakeEventsSeen.push(matches)
+      const content = responses[Math.min(brainCall, responses.length - 1)]
+      brainCall++
+      return { content }
+    },
+    async chatStream(_messages, { onDelta }) {
+      onDelta('done\n')
+      return {}
+    },
+  }
+  const agent = new RuaAgent({
+    env,
+    brainModel,
+    cerebellumModel: deterministicCerebellum(),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 3000,
+  })
+  const result = await agent.run('Align, grasp, and transport the cube.', 'PickCube-v1')
+  assert.equal(result.status, 'done')
+  assert.equal(result.evaluation?.success, true)
+  assert.equal(result.epoch, 1, 'P2 lookahead APPEND must not bump epoch or preempt Cerebellum')
+  assert.ok(wakeEventsSeen.some((codes) => codes.includes('LOOKAHEAD_REQUEST')), JSON.stringify(wakeEventsSeen))
+})
+
+test('recovery denial retries bounded times instead of immediately failing the episode', async () => {
+  class DenyOnceEnv extends SuccessMockRobotEnv {
+    recoveryAttempts = 0
+
+    override async requestRecovery(episodeId: string, requestId: string, lockId: string) {
+      this.recoveryAttempts++
+      if (this.recoveryAttempts === 1) {
+        return { type: 'recovery_ack' as const, episodeId, requestId, lockId, approved: false, locked: true, reason: 'residual_motion' }
+      }
+      return super.requestRecovery(episodeId, requestId, lockId)
+    }
+  }
+
+  const env = new DenyOnceEnv({ recoveryApproved: true })
+  const agent = new RuaAgent({
+    env,
+    brainModel: scriptedBrain([
+      response('REPLACE_ALL', [makeGoal('G1', 'GRASP')]),
+      response('REPLACE_ALL', [makeGoal('G2', 'GRASP', 'firm')], { request_recovery: true }),
+      response('REPLACE_ALL', [makeGoal('G3', 'GRASP', 'firm')], { request_recovery: true, facts_patch: ['retry: recovered on attempt 2'] }),
+      response('TASK_DONE'),
+    ]),
+    cerebellumModel: deterministicCerebellum(() => { env.triggerCollision('GRIP_LOST') }),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    recoveryRetryDelayMs: 5,
+    maxRecoveryDenials: 3,
+    timeoutMs: 3000,
+  })
+  const result = await agent.run('Recover after a transient recovery denial.', 'PickCube-v1')
+  assert.equal(result.status, 'done')
+  assert.equal(env.recoveryAttempts, 2)
+  assert.equal(result.facts.includes('retry: recovered on attempt 2'), true)
+})
+
+test('recordSensor deduplicates stationary identical telemetry frames while keeping keyframes on state or image change', () => {
+  const savedFrames: string[] = []
+  const fakeTrace = {
+    frame(_img: unknown, text: string) { savedFrames.push(text) },
+    robotSensor() {},
+  }
+  const agent = new RuaAgent({
+    env: new MockRobotEnv(),
+    brainModel: scriptedBrain([response('TASK_DONE')]),
+    cerebellumModel: deterministicCerebellum(),
+    trace: fakeTrace as never,
+  })
+  const internal = agent as unknown as { recordSensor(frame: Record<string, unknown>): void }
+  const base = {
+    episodeId: 'E-dedup',
+    epoch: 1,
+    goalId: 'G1',
+    physicsStep: 10,
+    captureMonoMs: 1000,
+    sensor: { holdState: 'OPEN', contactState: 'FREE', reflexLocked: false },
+    mosaicJpegB64: Buffer.from('same-jpeg-bytes').toString('base64'),
+  }
+  internal.recordSensor({ ...base, observationId: 1 })
+  internal.recordSensor({ ...base, observationId: 2 })
+  internal.recordSensor({ ...base, observationId: 3 })
+  assert.equal(savedFrames.length, 1, 'identical stationary frames must be deduplicated')
+
+  internal.recordSensor({ ...base, observationId: 4, physicsStep: 15 })
+  assert.equal(savedFrames.length, 2, 'physicsStep change must save a keyframe')
+
+  internal.recordSensor({ ...base, observationId: 5, physicsStep: 15, sensor: { ...base.sensor, holdState: 'HOLDING' } })
+  assert.equal(savedFrames.length, 3, 'holdState change must save a keyframe')
+
+  internal.recordSensor({ ...base, observationId: 6, physicsStep: 15, sensor: { ...base.sensor, holdState: 'HOLDING' }, mosaicJpegB64: Buffer.from('new-jpeg-bytes').toString('base64') })
+  assert.equal(savedFrames.length, 4, 'image buffer change must save a keyframe')
+})

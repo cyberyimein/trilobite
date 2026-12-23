@@ -1,0 +1,873 @@
+"""Optional FastAPI and WebSocket gateway for a local simulation executor."""
+
+from __future__ import annotations
+
+import asyncio
+import argparse
+import base64
+import hmac
+import ipaddress
+import math
+import os
+import threading
+import time
+import uuid
+from collections import deque
+from io import BytesIO
+from typing import Any
+
+try:
+    from fastapi import WebSocket as _FastAPIWebSocket
+except ImportError:
+    _FastAPIWebSocket = Any  # type: ignore[misc,assignment]
+
+from .action_executor import ActionExecutor, TERMINAL_STATUSES
+from .maniskill_env import ManiSkillBackend, MockSimBackend
+
+
+class LatestFrameBuffer:
+    """Non-blocking latest telemetry slot with a small priority event queue."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latest: dict[str, Any] | None = None
+        self._latest_generation = 0
+        self._delivered_generation = 0
+        self._priority: deque[dict[str, Any]] = deque()
+
+    def publish_telemetry(self, frame: dict[str, Any]) -> None:
+        with self._lock:
+            self._latest = dict(frame)
+            self._latest_generation += 1
+
+    def publish_priority(self, message: dict[str, Any]) -> None:
+        with self._lock:
+            self._priority.append(dict(message))
+
+    def pop(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._priority:
+                return self._priority.popleft()
+            if self._latest is not None and self._delivered_generation != self._latest_generation:
+                self._delivered_generation = self._latest_generation
+                return dict(self._latest)
+            return None
+
+
+class TelemetryPublisher:
+    """Schedule coalesced telemetry captures without waiting on the physics loop."""
+
+    def __init__(self, executor: ActionExecutor, buffer: LatestFrameBuffer, fast_fps: float = 3.0) -> None:
+        if not isinstance(fast_fps, (int, float)) or not math.isfinite(float(fast_fps)) or fast_fps <= 0:
+            raise ValueError("fast_fps must be a positive finite number")
+        self.executor = executor
+        self.buffer = buffer
+        self.interval_ms = 1000.0 / float(fast_fps)
+        self._last_publish_ms: float | None = None
+        self._last_signature: tuple[Any, ...] | None = None
+        self._capture_task: asyncio.Task[Any] | None = None
+
+    def _state_signature(self) -> tuple[Any, ...]:
+        service = self.executor
+        force = getattr(service.backend, "contact_force_n", None)
+        try:
+            contact_force = None if force is None else float(force)
+        except (TypeError, ValueError):
+            contact_force = None
+        if service.reflex.locked:
+            contact_state = "COLLISION"
+        elif contact_force is None:
+            contact_state = "unknown"
+        elif contact_force >= service.reflex.touch_stop_n:
+            contact_state = "SOFT_TOUCH"
+        else:
+            contact_state = "FREE"
+        return (
+            service.episode_id,
+            service.active_epoch,
+            service.active_goal_id,
+            service.reflex.hold_state.value,
+            service.reflex.hold_profile,
+            contact_state,
+            service.reflex.locked,
+            service.reflex.lock_id,
+        )
+
+    def tick(self, now_mono_ms: float) -> None:
+        if self.executor.episode_id is None:
+            return
+        signature = self._state_signature()
+        changed = signature != self._last_signature
+        periodic = self._last_publish_ms is None or now_mono_ms - self._last_publish_ms >= self.interval_ms
+        if not changed and not periodic:
+            return
+        if self._capture_task is not None and not self._capture_task.done():
+            return
+        self._last_signature = signature
+        self._last_publish_ms = now_mono_ms
+        self._capture_task = asyncio.create_task(self._capture_and_publish())
+
+    async def _capture_and_publish(self) -> None:
+        observation = await asyncio.to_thread(self.executor.capture_observation)
+        self.buffer.publish_telemetry(build_telemetry_message(self.executor, observation))
+
+    async def wait(self) -> None:
+        if self._capture_task is not None:
+            await self._capture_task
+
+
+async def submit_opcode_nonblocking(executor: ActionExecutor, payload: dict[str, Any]) -> dict[str, Any]:
+    """Run synchronous control work off the FastAPI event loop."""
+    return await asyncio.to_thread(executor.submit_opcode, payload)
+
+
+def _wire_observation(observation: dict[str, Any] | None, *, include_raw_cameras: bool = False) -> dict[str, Any] | None:
+    if observation is None:
+        return None
+    excluded = {"calibration"} if include_raw_cameras else {"calibration", "cameraData", "cameraViews"}
+    result = {key: value for key, value in observation.items() if key not in excluded}
+    def wire_value(value: Any) -> Any:
+        if hasattr(value, "detach"):
+            value = value.detach().cpu()
+        if hasattr(value, "tolist"):
+            value = value.tolist()
+        if isinstance(value, dict):
+            return {key: wire_value(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return [wire_value(item) for item in value]
+        if isinstance(value, list):
+            return [wire_value(item) for item in value]
+        return value
+
+    if include_raw_cameras:
+        if "cameraData" in result:
+            result["cameraData"] = wire_value(result["cameraData"])
+        if "cameraViews" in result:
+            result["cameraViews"] = wire_value(result["cameraViews"])
+    calibration = observation.get("calibration")
+    if isinstance(calibration, dict):
+        result["calibration"] = wire_value(calibration)
+    elif calibration is not None:
+        result["calibration"] = {
+            "fx": calibration.fx,
+            "fy": calibration.fy,
+            "cx": calibration.cx,
+            "cy": calibration.cy,
+            "width": calibration.width,
+            "height": calibration.height,
+            "cropX": calibration.crop_x,
+            "cropY": calibration.crop_y,
+            "scaleX": calibration.scale_x,
+            "scaleY": calibration.scale_y,
+            "TBaseCam": calibration.T_base_cam,
+            "calibrationVersion": calibration.calibration_version,
+        }
+    return result
+
+
+_TINY_JPEG_B64 = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACAYGBwYHCAgICAgICQkJCgoKCQkJCQoKCgoKCgwMDAoKCgoKCgoMDAwMDQ4NDQ0MDQ4ODw8PEhIRERUVFRkZH//EAEsAAQEAAAAAAAAAAAAAAAAAAAAIAQEAAAAAAAAAAAAAAAAAAAAAEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAAgACAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8An8AH/9k="
+
+
+def _project_tcp_crosshair(
+    raw_observation: dict[str, Any] | None,
+    sensor: dict[str, Any] | None,
+    tile_w: int,
+    tile_h: int,
+) -> tuple[int, int]:
+    """Project the TCP drop point at object/table height into the wrist camera tile."""
+    default_xy = (tile_w // 2, tile_h // 2)
+    if not isinstance(raw_observation, dict) or not isinstance(sensor, dict):
+        return default_xy
+    calibration = raw_observation.get("calibration")
+    project = getattr(calibration, "project_base_point", None)
+    ee_pos = sensor.get("eePosCm")
+    if not callable(project) or not isinstance(ee_pos, (list, tuple)) or len(ee_pos) < 3:
+        return default_xy
+    try:
+        ee_x, ee_y, ee_z = float(ee_pos[0]), float(ee_pos[1]), float(ee_pos[2])
+        if ee_z <= 6.0:
+            # At grasping height, project the actual TCP midpoint directly between the fingers.
+            z_plane = ee_z
+        else:
+            # Above the tabletop, project TCP straight down onto the surface estimated from camera depth.
+            t_base_cam = getattr(calibration, "T_base_cam", None)
+            cam_z = float(t_base_cam[2][3]) if t_base_cam is not None and len(t_base_cam) >= 3 else ee_z + 6.9
+            center_depth = sensor.get("centerDepthCm")
+            if isinstance(center_depth, (int, float)) and center_depth > 1.0:
+                z_plane = max(0.0, min(ee_z - 1.0, cam_z - float(center_depth)))
+            else:
+                z_plane = min(2.0, max(0.0, ee_z - 1.0))
+        u, v = project((ee_x, ee_y, z_plane))
+        cal_w = float(getattr(calibration, "width", tile_w) or tile_w)
+        cal_h = float(getattr(calibration, "height", tile_h) or tile_h)
+        px = int(round(float(u) * tile_w / cal_w))
+        py = int(round(float(v) * tile_h / cal_h))
+        if 8 <= px <= tile_w - 8 and 8 <= py <= tile_h - 8:
+            return (px, py)
+    except (TypeError, ValueError):
+        pass
+    return default_xy
+
+
+def _mosaic_jpeg_b64(
+    observation: dict[str, Any],
+    sensor: dict[str, Any] | None = None,
+    raw_observation: dict[str, Any] | None = None,
+) -> str:
+    """Build a 512x256 wrist/base mosaic with projected TCP crosshair and compact HUD; fallback to tiny JPEG."""
+    views = observation.get("cameraViews") or {}
+    if not isinstance(views, dict):
+        views = {}
+    try:
+        from PIL import Image, ImageDraw
+        import numpy as np
+
+        images = []
+        ordered = sorted(views.items(), key=lambda item: ("wrist" not in item[0].lower() and "hand" not in item[0].lower(), item[0]))
+        tile_w, tile_h = 256, 256
+        for view_index, (view_name, view) in enumerate(ordered[:2]):
+            pixels = view.get("rgb") if isinstance(view, dict) else None
+            if pixels is None:
+                continue
+            if hasattr(pixels, "detach"):
+                pixels = pixels.detach().cpu().numpy()
+            array = np.asarray(pixels)
+            while array.ndim > 3 and array.shape[0] == 1:
+                array = array[0]
+            if array.ndim != 3 or array.shape[-1] < 3:
+                continue
+            array = array[..., :3]
+            if array.dtype != np.uint8:
+                if np.issubdtype(array.dtype, np.floating) and float(array.max(initial=0)) <= 1.0:
+                    array = array * 255.0
+                array = np.clip(array, 0, 255).astype(np.uint8)
+            image = Image.fromarray(array, mode="RGB").resize((tile_w, tile_h), Image.Resampling.BILINEAR)
+            if view_index == 0 and ("wrist" in view_name.lower() or "hand" in view_name.lower()):
+                draw = ImageDraw.Draw(image)
+                cx, cy = _project_tcp_crosshair(raw_observation, sensor, tile_w, tile_h)
+                draw.line((cx - 12, cy, cx + 12, cy), fill=(0, 255, 80), width=2)
+                draw.line((cx, cy - 12, cx, cy + 12), fill=(0, 255, 80), width=2)
+                draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), outline=(0, 255, 80), width=1)
+            images.append(image)
+        if images:
+            canvas = Image.new("RGB", (tile_w * len(images), tile_h), (24, 24, 24))
+            for index, image in enumerate(images):
+                canvas.paste(image, (index * tile_w, 0))
+            if isinstance(sensor, dict):
+                hud = ImageDraw.Draw(canvas)
+                ee_pos = sensor.get("eePosCm")
+                z_str = f"{ee_pos[2]:.1f}" if isinstance(ee_pos, (list, tuple)) and len(ee_pos) >= 3 and isinstance(ee_pos[2], (int, float)) else "?"
+                depth = sensor.get("centerDepthCm")
+                d_str = f"{depth:.1f}" if isinstance(depth, (int, float)) else "?"
+                grip = str(sensor.get("holdState") or "?")
+                hud_text = f"Z:{z_str}cm  D:{d_str}cm  GRIP:{grip}"
+                hud.rectangle((0, 0, canvas.width, 16), fill=(12, 16, 20))
+                hud.text((6, 3), hud_text, fill=(235, 245, 255))
+            stream = BytesIO()
+            canvas.save(stream, format="JPEG", quality=75, optimize=True)
+            return base64.b64encode(stream.getvalue()).decode("ascii")
+    except (ImportError, TypeError, ValueError, OSError):
+        pass
+    return _TINY_JPEG_B64
+
+
+def build_telemetry_message(
+    executor: ActionExecutor,
+    observation: dict[str, Any] | None,
+    *,
+    message_type: str = "telemetry",
+) -> dict[str, Any]:
+    wire = _wire_observation(observation, include_raw_cameras=False) or {}
+    mode = getattr(executor.backend, "observation_mode", "sensors")
+    sensor = dict(wire.get("sensor") or {})
+    sensor_defaults = {
+        "eePosCm": "unknown",
+        "eeRpyDeg": "unknown",
+        "eeVelCmS": "unknown",
+        "depthGridCm": "unknown",
+        "centerDepthCm": "unknown",
+        "gripWidthCm": "unknown",
+        "contactState": "unknown",
+        "contactDir": "unknown",
+        "contactSurface": "unknown",
+    }
+    for key, default in sensor_defaults.items():
+        sensor.setdefault(key, default)
+    hold_state = executor.reflex.hold_state.value
+    hold_profile = executor.reflex.hold_profile
+    locked = bool(executor.reflex.locked)
+    active_reflexes = sensor.get("activeReflexes")
+    active_reflexes = list(active_reflexes) if isinstance(active_reflexes, list) else []
+    if hold_state in {"HOLDING", "SLIP_COMPENSATING"}:
+        hold_reflex = f"GRASP_HOLD:{hold_profile}"
+        if hold_reflex not in active_reflexes:
+            active_reflexes.append(hold_reflex)
+    if hold_state == "COMPLIANT_SEAT" and "COMPLIANT_SEAT" not in active_reflexes:
+        active_reflexes.append("COMPLIANT_SEAT")
+    if hold_state == "SLIP_COMPENSATING" and "SLIP_COMPENSATING" not in active_reflexes:
+        active_reflexes.append("SLIP_COMPENSATING")
+    if executor.reflex.degraded_mode and "POSITION_HOLD_BASELINE" not in active_reflexes:
+        active_reflexes.append("POSITION_HOLD_BASELINE")
+    if locked and "REFLEX_LOCK" not in active_reflexes:
+        active_reflexes.append("REFLEX_LOCK")
+    signals = sensor.get("signals")
+    signals = list(signals) if isinstance(signals, list) else []
+    derived_signal = {
+        "HOLDING": "holding_stable",
+        "SLIP_COMPENSATING": "slip_compensating",
+        "EMPTY": "grip_empty",
+        "LOST": "grip_lost",
+        "CLOSING": "grip_closing",
+        "OPEN": "grip_open",
+    }.get(hold_state)
+    if derived_signal and derived_signal not in signals:
+        signals.append(derived_signal)
+    if locked and "reflex_locked" not in signals:
+        signals.append("reflex_locked")
+    min_joint_margin = sensor.get("minJointMarginDeg", sensor.get("minJointMargin", "unknown"))
+    if min_joint_margin is None:
+        min_joint_margin = "unknown"
+    obj_relief = sensor.get("objReliefCm", "unknown")
+    if obj_relief is None:
+        obj_relief = "unknown"
+    if executor.active_constraints.get("keepLevel") and "KEEP_LEVEL" not in active_reflexes:
+        active_reflexes.append("KEEP_LEVEL")
+    sensor.update({
+        "holdState": hold_state,
+        "holdProfile": hold_profile,
+        "reflexLocked": locked,
+        "lockId": executor.reflex.lock_id,
+        "forceCalibrationVerified": executor.reflex.force_calibration_verified,
+        "degradedMode": executor.reflex.degraded_mode,
+        "reflexState": executor.reflex.get_state(),
+        "reflexMetrics": executor.reflex.get_metrics(),
+        "activeReflexes": active_reflexes,
+        "motionState": "RUNNING" if executor._active_action_context is not None else "IDLE",
+        "wsWarn": "REFLEX_LOCKED" if locked else sensor.get("wsWarn", "none"),
+        "minJointMargin": min_joint_margin,
+        "objReliefCm": obj_relief,
+        "signals": signals,
+    })
+    frame: dict[str, Any] = {
+        "type": message_type,
+        "episodeId": executor.episode_id,
+        "epoch": executor.active_epoch,
+        "goalId": executor.active_goal_id or "",
+        "observationId": wire.get("observationId", 0),
+        "captureMonoMs": wire.get("captureMonoMs", executor.backend.clock.capture_mono_ms()),
+        "physicsStep": wire.get("physicsStep", executor.backend.clock.physics_steps),
+        "sensor": sensor,
+        "reflexMetrics": executor.reflex.get_metrics(),
+        "mosaicJpegB64": _mosaic_jpeg_b64(observation or wire, sensor=sensor, raw_observation=observation),
+    }
+    if mode == "oracle" and "rawSummary" in wire:
+        frame["rawSummary"] = wire["rawSummary"]
+        if "oracle" in wire:
+            frame["oracle"] = wire["oracle"]
+    elif mode == "sensors" and isinstance(wire.get("rawSummary"), dict):
+        allowed_raw_keys = (
+            "source",
+            "contactForceN",
+            "contactForceVectorN",
+            "contactForceAvailable",
+            "gripForceN",
+            "gripWidthCm",
+        )
+        sanitized = {key: wire["rawSummary"][key] for key in allowed_raw_keys if key in wire["rawSummary"]}
+        if sanitized:
+            frame["rawSummary"] = sanitized
+    for key in ("calibration", "cameraName"):
+        if key in wire:
+            frame[key] = wire[key]
+    if message_type == "snapshot":
+        raw_views = observation.get("cameraViews") if isinstance(observation, dict) else None
+        frame.update(_snapshot_camera_fields(raw_views))
+    return frame
+
+
+def _encode_snapshot_view(pixels: Any, *, draw_base_axes: bool = False) -> Any:
+    if isinstance(pixels, str):
+        return pixels
+    try:
+        from PIL import Image, ImageDraw
+        import numpy as np
+
+        data = pixels.detach().cpu().numpy() if hasattr(pixels, "detach") else pixels
+        array = np.asarray(data)
+        while array.ndim > 3 and array.shape[0] == 1:
+            array = array[0]
+        if array.ndim != 3 or array.shape[-1] < 3 or array.shape[0] < 32 or array.shape[1] < 32:
+            return pixels
+        array = array[..., :3]
+        if array.dtype != np.uint8:
+            if np.issubdtype(array.dtype, np.floating) and float(array.max(initial=0)) <= 1.0:
+                array = array * 255.0
+            array = np.clip(array, 0, 255).astype(np.uint8)
+        image = Image.fromarray(array, mode="RGB")
+        if draw_base_axes:
+            draw = ImageDraw.Draw(image)
+            ox, oy = 18, image.height - 18
+            draw.rectangle((4, image.height - 46, 108, image.height - 4), fill=(12, 16, 20))
+            draw.line((ox, oy, ox + 18, oy), fill=(255, 80, 80), width=2)
+            draw.line((ox, oy, ox - 10, oy - 8), fill=(80, 255, 80), width=2)
+            draw.line((ox, oy, ox, oy - 18), fill=(80, 160, 255), width=2)
+            draw.text((40, image.height - 43), "BASE AXES", fill=(230, 235, 240))
+            draw.text((40, image.height - 31), "+X  +Y  +Z", fill=(220, 230, 240))
+        stream = BytesIO()
+        image.save(stream, format="JPEG", quality=85, optimize=True)
+        return "data:image/jpeg;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
+    except (ImportError, TypeError, ValueError, OSError):
+        return pixels
+
+
+def _snapshot_camera_fields(camera_views: Any) -> dict[str, Any]:
+    if not isinstance(camera_views, dict):
+        return {}
+    views = [
+        (str(name).lower(), view.get("rgb"))
+        for name, view in camera_views.items()
+        if isinstance(view, dict) and view.get("rgb") is not None
+    ]
+    if not views:
+        return {}
+
+    def matching(*words: str) -> Any:
+        return next((rgb for name, rgb in views if any(word in name for word in words)), None)
+
+    wrist = matching("wrist", "hand")
+    side = matching("side")
+    base = matching("base", "main", "external", "agent")
+    if base is None:
+        base = next((rgb for name, rgb in views if "wrist" not in name and "hand" not in name and "side" not in name), None)
+    if base is None and wrist is None and side is None:
+        base = views[0][1]
+    result = {}
+    if base is not None:
+        result["baseRgb"] = _encode_snapshot_view(base, draw_base_axes=True)
+    if wrist is not None:
+        result["wristRgb"] = _encode_snapshot_view(wrist)
+    if side is not None:
+        result["sideRgb"] = _encode_snapshot_view(side)
+    return result
+
+
+def heartbeat_response(executor: ActionExecutor, message_type: str) -> dict[str, Any]:
+    acknowledgement = executor.heartbeat()
+    if message_type == "ping":
+        return {"type": "pong", "ts": acknowledgement["captureMonoMs"]}
+    return acknowledgement
+
+
+def opcode_ack(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "opcode_ack",
+        "episodeId": payload.get("episodeId"),
+        "epoch": payload.get("epoch"),
+        "goalId": payload.get("goalId"),
+        "id": payload.get("id"),
+        "status": "QUEUED",
+    }
+
+
+def normalize_evaluate(result: dict[str, Any], clock: dict[str, Any]) -> dict[str, Any]:
+    raw = result.get("result", result)
+    raw = raw if isinstance(raw, dict) else {"value": raw}
+    success = raw.get("success")
+    score = raw.get("score")
+    if success is None and isinstance(score, (int, float)):
+        success = bool(score >= 1.0)
+    if score is None and isinstance(success, bool):
+        score = 1.0 if success else 0.0
+    reason = result.get("terminationReason", clock.get("terminationReason"))
+    return {
+        "success": success,
+        "score": score,
+        "terminated": bool(result.get("terminated", clock.get("terminated", reason == "terminated"))),
+        "truncated": bool(result.get("truncated", clock.get("truncated", reason not in {None, "terminated"}))),
+        "terminationReason": reason,
+        "raw": raw,
+    }
+
+
+def _create_service(
+    mock: bool = False,
+    task: str = "PickCube-v1",
+    observation_mode: str = "sensors",
+    sim_backend: str = "cpu",
+    render_backend: str = "cpu",
+    robot_uids: str = "panda_wristcam",
+) -> ActionExecutor:
+    if mock:
+        return ActionExecutor(MockSimBackend(observation_mode=observation_mode))
+    backend_options = {
+        "sim_backend": sim_backend,
+        "render_backend": render_backend,
+        "robot_uids": robot_uids,
+    }
+    backend_options = {key: value for key, value in backend_options.items() if value}
+    executor = ActionExecutor(ManiSkillBackend(task=task, observation_mode=observation_mode, **backend_options))
+    executor.reflex.watchdog_timeout_ms = 5000.0
+    return executor
+
+
+def _requires_auth(host: str) -> bool:
+    normalized = host.strip().strip("[]").lower()
+    if normalized == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return True
+
+
+def _validate_server_auth(host: str, token: str | None) -> bool:
+    required = _requires_auth(host)
+    if required and not token:
+        raise RuntimeError("RUA_SERVER_TOKEN must be configured when binding to a non-loopback host")
+    return required or bool(token)
+
+
+def _token_matches(
+    expected: str | None,
+    authorization: str | None,
+    header_token: str | None,
+    query_token: str | None = None,
+) -> bool:
+    if not expected:
+        return False
+    if header_token and hmac.compare_digest(header_token, expected):
+        return True
+    if query_token and hmac.compare_digest(query_token, expected):
+        return True
+    if authorization:
+        scheme, separator, supplied = authorization.partition(" ")
+        if separator and scheme.lower() == "bearer" and hmac.compare_digest(supplied.strip(), expected):
+            return True
+    return False
+
+
+def create_app(
+    executor: ActionExecutor | None = None,
+    *,
+    mock: bool = False,
+    task: str | None = None,
+    observation_mode: str | None = None,
+    sim_backend: str = "cpu",
+    render_backend: str = "cpu",
+    robot_uids: str = "panda_wristcam",
+    fast_fps: float | None = None,
+    host: str = "127.0.0.1",
+    token: str | None = None,
+) -> Any:
+    """Build the FastAPI app, importing web dependencies only when requested."""
+    server_token = os.environ.get("RUA_SERVER_TOKEN") if token is None else token
+    auth_required = _validate_server_auth(host, server_token)
+    service = executor or _create_service(
+        mock=mock,
+        task=task or os.environ.get("MANISKILL_TASK", "PickCube-v1"),
+        observation_mode=observation_mode or os.environ.get("OBSERVATION_MODE", "sensors"),
+        sim_backend=sim_backend,
+        render_backend=render_backend,
+        robot_uids=robot_uids,
+    )
+    if executor is not None and observation_mode is not None and hasattr(service.backend, "set_observation_mode"):
+        service.backend.set_observation_mode(observation_mode)  # type: ignore[attr-defined]
+    try:
+        from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+    except ImportError as error:
+        raise RuntimeError("FastAPI is required to create the PC server app") from error
+
+    buffer = LatestFrameBuffer()
+    app = FastAPI(
+        title="Rua PC Simulation Server",
+        docs_url=None if auth_required else "/docs",
+        redoc_url=None if auth_required else "/redoc",
+        openapi_url=None if auth_required else "/openapi.json",
+    )
+    app.state.executor = service
+    app.state.telemetry_buffer = buffer
+    telemetry_publisher = TelemetryPublisher(
+        service,
+        buffer,
+        fast_fps=float(fast_fps if fast_fps is not None else os.environ.get("FAST_FPS", "3")),
+    )
+    app.state.telemetry_publisher = telemetry_publisher
+    app.state.backend = service.backend_mode
+    app.state.reflex_mode = "control_step_baseline"
+
+    async def verify_http_auth(
+        authorization: str | None = Header(default=None),
+        x_rua_server_token: str | None = Header(default=None),
+    ) -> None:
+        if auth_required and not _token_matches(server_token, authorization, x_rua_server_token):
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+    auth_dependencies = [Depends(verify_http_auth)] if auth_required else []
+
+    @app.on_event("startup")
+    async def start_simulation_loop() -> None:
+        async def run_loop() -> None:
+            last_mono_ms = time.monotonic() * 1000.0
+            last_watchdog_ms = last_mono_ms
+            while True:
+                await asyncio.sleep(0.01)
+                now_mono_ms = time.monotonic() * 1000.0
+                await asyncio.to_thread(service.advance_idle_wall_time, now_mono_ms - last_mono_ms, False)
+                last_mono_ms = now_mono_ms
+                telemetry_publisher.tick(now_mono_ms)
+                for event in service.drain_reflex_events():
+                    buffer.publish_priority(event)
+                if now_mono_ms - last_watchdog_ms >= 500.0:
+                    await asyncio.to_thread(service.check_watchdog, service.session_active)
+                    for event in service.drain_reflex_events():
+                        buffer.publish_priority(event)
+                    last_watchdog_ms = now_mono_ms
+
+        app.state.simulation_loop = asyncio.create_task(run_loop())
+
+    @app.on_event("shutdown")
+    async def stop_simulation_loop() -> None:
+        task = getattr(app.state, "simulation_loop", None)
+        if task is not None:
+            task.cancel()
+
+    @app.post("/reset", dependencies=auth_dependencies)
+    async def reset_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        result = await asyncio.to_thread(
+            service.reset,
+            seed=payload.get("seed"),
+            mode=payload.get("clockMode"),
+            scale=payload.get("scale"),
+            task=payload.get("task"),
+            observationMode=payload.get("observationMode"),
+        )
+        frame = build_telemetry_message(service, result.get("observation"))
+        result["observation"] = frame
+        if payload.get("task"):
+            result["task"] = payload["task"]
+        buffer.publish_telemetry(frame)
+        return result
+
+    @app.get("/snapshot/highres", dependencies=auth_dependencies)
+    async def highres_snapshot() -> dict[str, Any]:
+        observation = await asyncio.to_thread(service.capture_observation)
+        return build_telemetry_message(service, observation, message_type="snapshot")
+
+    @app.post("/evaluate", dependencies=auth_dependencies)
+    async def evaluate_endpoint() -> dict[str, Any]:
+        result = await asyncio.to_thread(service.backend.evaluate)
+        return normalize_evaluate(result, service.backend.clock.snapshot())
+
+    @app.get("/health", dependencies=auth_dependencies)
+    async def health_endpoint() -> dict[str, Any]:
+        return service.get_health()
+
+    @app.websocket("/ws/control")
+    async def control_socket(socket: _FastAPIWebSocket) -> None:
+        if auth_required and not _token_matches(
+            server_token,
+            socket.headers.get("authorization"),
+            socket.headers.get("x-rua-server-token"),
+            socket.query_params.get("token"),
+        ):
+            await socket.close(code=4401)
+            return
+        await socket.accept()
+        connection_id = uuid.uuid4().hex
+        service.register_session(connection_id)
+        opcode_tail: asyncio.Task[Any] | None = None
+        background_tasks: set[asyncio.Task[Any]] = set()
+        pending_opcodes: list[tuple[dict[str, Any], threading.Event]] = []
+
+        def track(task: asyncio.Task[Any]) -> None:
+            background_tasks.add(task)
+            task.add_done_callback(background_tasks.discard)
+
+        async def execute_opcode(
+            payload: dict[str, Any],
+            previous: asyncio.Task[Any] | None,
+            cancel_event: threading.Event,
+        ) -> None:
+            try:
+                if previous is not None:
+                    try:
+                        await previous
+                    except asyncio.CancelledError:
+                        return
+                    except Exception:
+                        pass
+                if cancel_event.is_set():
+                    receipt = await asyncio.to_thread(service.cancel_unstarted_opcode, payload, "preempted")
+                else:
+                    receipt = await submit_opcode_nonblocking(service, payload)
+                if receipt.get("type") == "receipt" and receipt.get("status") not in TERMINAL_STATUSES:
+                    buffer.publish_priority(opcode_ack(payload))
+                else:
+                    buffer.publish_priority(receipt)
+                observation = await asyncio.to_thread(service.capture_observation)
+                buffer.publish_telemetry(build_telemetry_message(service, observation))
+            finally:
+                pending_opcodes[:] = [item for item in pending_opcodes if item[1] is not cancel_event]
+
+        async def publish_executor_call(
+            message_type: str,
+            callable_value: Any,
+            arguments: tuple[Any, ...],
+            previous: asyncio.Task[Any] | None = None,
+            response_fields: dict[str, Any] | None = None,
+        ) -> None:
+            if previous is not None:
+                try:
+                    await previous
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    pass
+            result = await asyncio.to_thread(callable_value, *arguments)
+            if message_type == "preempt_ack":
+                result = {"type": "preempt_ack", "cancelled": bool(result), **(response_fields or {})}
+            buffer.publish_priority(result)
+            if message_type == "goal_ack" and result.get("episodeId") == service.episode_id and result.get("goalId") == service.active_goal_id:
+                observation = await asyncio.to_thread(service.capture_observation)
+                buffer.publish_telemetry(build_telemetry_message(service, observation))
+
+        try:
+            while True:
+                try:
+                    payload = await asyncio.wait_for(socket.receive_json(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    queued = buffer.pop()
+                    if queued:
+                        await socket.send_json(queued)
+                    continue
+                message_type = payload.get("type")
+                event_count = len(service.reflex.events)
+                if message_type == "sync_goal":
+                    previous = opcode_tail
+                    task = asyncio.create_task(publish_executor_call(
+                        "goal_ack",
+                        service.sync_goal,
+                        (
+                            payload.get("requestId", ""), payload.get("episodeId", ""), payload.get("epoch", -1),
+                            payload.get("goalSeq", -1), payload.get("goalId", ""), payload.get("constraints", {}),
+                        ),
+                        previous,
+                    ))
+                    opcode_tail = task
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "sync_goal", "requestId": payload.get("requestId", ""), "status": "QUEUED"}
+                elif message_type == "opcode":
+                    previous = opcode_tail
+                    cancel_event = threading.Event()
+                    pending_opcodes.append((payload, cancel_event))
+                    task = asyncio.create_task(execute_opcode(payload, previous, cancel_event))
+                    opcode_tail = task
+                    track(task)
+                    response = opcode_ack(payload)
+                elif message_type in {"ping", "heartbeat"}:
+                    response = heartbeat_response(service, message_type)
+                elif message_type == "preempt":
+                    requested_epoch = payload.get("epoch", -1)
+                    if isinstance(requested_epoch, int) and not isinstance(requested_epoch, bool):
+                        for pending_payload, cancel_event in tuple(pending_opcodes):
+                            if (
+                                str(pending_payload.get("episodeId")) == str(payload.get("episodeId", ""))
+                                and pending_payload.get("epoch") == requested_epoch
+                                and str(pending_payload.get("goalId")) == str(payload.get("goalId", ""))
+                                and (payload.get("batchId") is None or str(pending_payload.get("batchId")) == str(payload.get("batchId")))
+                                and pending_payload.get("interruptible", True)
+                            ):
+                                cancel_event.set()
+                    task = asyncio.create_task(publish_executor_call(
+                        "preempt_ack",
+                        service.preempt,
+                        (
+                            payload.get("episodeId", ""), payload.get("epoch", -1),
+                            payload.get("goalId", ""), payload.get("batchId"),
+                        ),
+                        None,
+                        {
+                            "requestId": payload.get("requestId"),
+                            "episodeId": payload.get("episodeId", ""),
+                            "epoch": payload.get("epoch", -1),
+                            "goalId": payload.get("goalId", ""),
+                            **({"batchId": payload["batchId"]} if payload.get("batchId") is not None else {}),
+                            "reason": payload.get("reason"),
+                        },
+                    ))
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "preempt", "status": "QUEUED"}
+                elif message_type == "request_recovery":
+                    previous = opcode_tail
+                    task = asyncio.create_task(publish_executor_call(
+                        "recovery_ack",
+                        service.request_recovery,
+                        (payload.get("episodeId", ""), payload.get("requestId", ""), payload.get("lockId", "")),
+                        previous,
+                    ))
+                    opcode_tail = task
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "request_recovery", "requestId": payload.get("requestId", ""), "status": "QUEUED"}
+                else:
+                    response = {"type": "error", "reason": "unknown_message_type"}
+                for event in service.drain_reflex_events():
+                    buffer.publish_priority(event)
+                await socket.send_json(response)
+                while True:
+                    queued = buffer.pop()
+                    if queued is None:
+                        break
+                    if queued != response:
+                        await socket.send_json(queued)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            service.unregister_session(connection_id)
+            pending = tuple(pending_opcodes)
+            for pending_payload, cancel_event in pending:
+                cancel_event.set()
+                pending_epoch = pending_payload.get("epoch", -1)
+                if isinstance(pending_epoch, int) and not isinstance(pending_epoch, bool):
+                    await asyncio.to_thread(
+                        service.preempt,
+                        pending_payload.get("episodeId", ""),
+                        pending_epoch,
+                        pending_payload.get("goalId", ""),
+                        pending_payload.get("batchId"),
+                    )
+            for task in background_tasks:
+                task.cancel()
+
+    return app
+
+
+def main() -> None:
+    try:
+        import uvicorn
+    except ImportError as error:
+        raise SystemExit("Install pc_server/requirements.txt to run the FastAPI server") from error
+    parser = argparse.ArgumentParser(description="Run the Rua PC simulation server")
+    parser.add_argument("--mock", action="store_true", help="Use the deterministic Python mock backend")
+    parser.add_argument("--task", default=os.environ.get("MANISKILL_TASK", "PickCube-v1"))
+    parser.add_argument("--sim-backend", default="cpu")
+    parser.add_argument("--render-backend", default="cpu")
+    parser.add_argument("--robot-uids", default="panda_wristcam")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    arguments = parser.parse_args()
+    uvicorn.run(
+        create_app(
+            mock=arguments.mock,
+            task=arguments.task,
+            host=arguments.host,
+            sim_backend=arguments.sim_backend,
+            render_backend=arguments.render_backend,
+            robot_uids=arguments.robot_uids,
+        ),
+        host=arguments.host,
+        port=arguments.port,
+    )
+
+
+if __name__ == "__main__":
+    main()
