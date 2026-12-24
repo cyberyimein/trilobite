@@ -207,3 +207,43 @@ class MotionFeedbackTests(unittest.TestCase):
         msg_missing = build_telemetry_message(executor, missing_obs)
         self.assertEqual(msg_missing["sensor"]["contactState"], "unknown")
         self.assertEqual(msg_missing["sensor"]["contactForceN"], "unknown")
+
+    def test_config_propagation_and_ts_protocol_enum_parity(self) -> None:
+        import re
+        from pathlib import Path
+        from pc_server.action_executor import ActionExecutor
+        from pc_server.contact import CONTACT_DIRS, CONTACT_STATES
+        from pc_server.server import LatestFrameBuffer, TelemetryPublisher, build_telemetry_message
+
+        # 1) Updating reflex thresholds via sync_goal propagates consistently across all modules.
+        backend = MockSimBackend()
+        executor = ActionExecutor(backend)
+        ep = executor.reset("threshold-propagation")["episodeId"]
+        backend.contact_force_n = 1.6
+        backend.contact_force_vector_n = (0.0, 0.0, 1.6)
+        pub = TelemetryPublisher(executor, LatestFrameBuffer())
+
+        executor.sync_goal("g-high", ep, 1, 1, "g-high", {"touchStopN": 2.5, "forceStopN": 12.0})
+        obs_high = executor.capture_observation()
+        self.assertEqual(obs_high["sensor"]["contactState"], "FREE")
+        self.assertEqual(pub._state_signature()[5], "FREE")
+        self.assertEqual(build_telemetry_message(executor, obs_high)["sensor"]["contactState"], "FREE")
+
+        executor.sync_goal("g-low", ep, 2, 2, "g-low", {"touchStopN": 1.5, "forceStopN": 12.0})
+        obs_low = executor.capture_observation()
+        self.assertEqual(obs_low["sensor"]["contactState"], "SOFT_TOUCH")
+        self.assertEqual(pub._state_signature()[5], "SOFT_TOUCH")
+        self.assertEqual(build_telemetry_message(executor, obs_low)["sensor"]["contactState"], "SOFT_TOUCH")
+
+        # 2) Python and TypeScript contact protocol enums stay in lockstep when repo root is present.
+        ts_types = Path(__file__).resolve().parents[2] / "src" / "robot-types.ts"
+        if ts_types.exists():
+            text = ts_types.read_text(encoding="utf-8")
+            cs_match = re.search(r"export type ContactState\s*=\s*([^\n]+)", text)
+            cd_match = re.search(r"contactDir\?:\s*([^\n]+)", text)
+            self.assertIsNotNone(cs_match)
+            self.assertIsNotNone(cd_match)
+            ts_states = set(re.findall(r"'([^']+)'", cs_match.group(1)))
+            ts_dirs = set(re.findall(r"'([^']+)'", cd_match.group(1)))
+            self.assertEqual(CONTACT_STATES, ts_states)
+            self.assertEqual(CONTACT_DIRS, ts_dirs)

@@ -8,6 +8,21 @@ import uuid
 import threading
 from typing import Any
 
+from .config.safety import (
+    BACKOFF_LOW_Z_CM,
+    BACKOFF_MAX_STEPS,
+    BACKOFF_MIN_UPWARD_Z_COMPONENT,
+    BACKOFF_STEP_CM,
+    RECOVERY_FORCE_FLOOR_N,
+    RECOVERY_FORCE_HYSTERESIS_RATIO,
+    TABLE_CLEARANCE_FLOOR_CM,
+)
+from .config.timing import (
+    MAX_PHYSICS_STEP_AGE,
+    MAX_VALID_FOR_MS_BY_OP,
+    PAUSED_MIN_VALIDITY_MS,
+    RECOVERY_OBS_MAX_AGE_MS,
+)
 from .contact import estimate_contact
 from .maniskill_env import MockSimBackend, SimBackend
 from .motion_controller import MotionController, MotionError
@@ -16,18 +31,6 @@ from .reflex_engine import HoldState, ReflexEngine
 
 TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED", "STALE"}
 MOTION_OPERATIONS = {"move_delta", "move_ee", "move_to", "align_pixel", "rotate", "orient", "descend", "home"}
-MAX_VALID_FOR_MS_BY_OP = {
-    "move_delta": 2000.0,
-    "move_ee": 2000.0,
-    "move_to": 2000.0,
-    "align_pixel": 2000.0,
-    "rotate": 2000.0,
-    "orient": 2000.0,
-    "descend": 2000.0,
-    "home": 5000.0,
-    "grip": 2000.0,
-    "measure_pixel": 5000.0,
-}
 
 
 class ActionExecutor:
@@ -65,7 +68,7 @@ class ActionExecutor:
         self._post_lock_id: str | None = None
         self._post_lock_observation_id: int | None = None
         self.max_valid_for_ms_by_op = dict(MAX_VALID_FOR_MS_BY_OP)
-        self.max_physics_step_age = 200
+        self.max_physics_step_age = MAX_PHYSICS_STEP_AGE
         self.last_observation: dict[str, Any] | None = None
         self.idle_ready = False
         self.last_touch_threshold_n: float | None = None
@@ -256,7 +259,7 @@ class ActionExecutor:
                 "workspace": {
                     "xCm": list(self.reflex.workspace[0]),
                     "yCm": list(self.reflex.workspace[1]),
-                    "zCm": [max(self.reflex.workspace[2][0], self.reflex.z_table_cm + 0.5), self.reflex.workspace[2][1]],
+                    "zCm": [max(self.reflex.workspace[2][0], self.reflex.z_table_cm + TABLE_CLEARANCE_FLOOR_CM), self.reflex.workspace[2][1]],
                 },
                 "locked": self.reflex.locked,
             }
@@ -291,7 +294,7 @@ class ActionExecutor:
     def _max_validity_for_op(self, op: str) -> float:
         base = self.max_valid_for_ms_by_op.get(str(op), 2000.0)
         if self.backend.clock.mode == "paused":
-            return max(base, 15000.0)
+            return max(base, PAUSED_MIN_VALIDITY_MS)
         return base
 
     def _receipt(self, command: dict[str, Any], status: str, note: str | None = None, **fields: Any) -> dict[str, Any]:
@@ -873,7 +876,7 @@ class ActionExecutor:
                 ):
                     try:
                         last_cap = float(self.last_observation["captureMonoMs"])
-                        if last_cap >= self.reflex.lock_mono_ms and 0.0 <= now_ms - last_cap <= 1500.0:
+                        if last_cap >= self.reflex.lock_mono_ms and 0.0 <= now_ms - last_cap <= RECOVERY_OBS_MAX_AGE_MS:
                             observation = self.last_observation
                     except (KeyError, TypeError, ValueError, OverflowError):
                         pass
@@ -885,7 +888,7 @@ class ActionExecutor:
                         fresh_obs_ok = bool(
                             observation.get("episodeId") == self._episode_id
                             and capture_mono_ms >= self.reflex.lock_mono_ms
-                            and 0.0 <= now_ms - capture_mono_ms <= 1500.0
+                            and 0.0 <= now_ms - capture_mono_ms <= RECOVERY_OBS_MAX_AGE_MS
                             and 0 <= physics_step_diff <= self.max_physics_step_age
                         )
                     except (KeyError, TypeError, ValueError, OverflowError):
@@ -925,7 +928,7 @@ class ActionExecutor:
                     and not self.backend.clock.sealed
                     and "COLLISION_ESTOP" in self.reflex.active_lock_causes
                     and contact_force is not None
-                    and float(contact_force) >= self.reflex.force_stop_n * 0.5
+                    and float(contact_force) >= self.reflex.force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO
                 ):
                     force_vec = getattr(self.backend, "contact_force_vector_n", None)
                     backoff_dir: tuple[float, float, float] | None = None
@@ -947,17 +950,17 @@ class ActionExecutor:
                         # object clears the table instead of scraping laterally under SOFT_TOUCH.
                         cur_z = float(self.backend.ee_pos_cm[2])
                         holding_now = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
-                        if (cur_z < 6.0 or holding_now) and backoff_dir[2] < 0.6:
-                            bx, by, bz = backoff_dir[0], backoff_dir[1], 0.6
+                        if (cur_z < BACKOFF_LOW_Z_CM or holding_now) and backoff_dir[2] < BACKOFF_MIN_UPWARD_Z_COMPONENT:
+                            bx, by, bz = backoff_dir[0], backoff_dir[1], BACKOFF_MIN_UPWARD_Z_COMPONENT
                             bnorm = math.sqrt(bx * bx + by * by + bz * bz)
                             if bnorm > 1e-6:
                                 backoff_dir = (bx / bnorm, by / bnorm, bz / bnorm)
-                        for _ in range(2):
+                        for _ in range(BACKOFF_MAX_STEPS):
                             if self.backend.clock.sealed:
                                 break
                             cur_pos = tuple(float(value) for value in self.backend.ee_pos_cm)
-                            raw_target = tuple(cur_pos[axis] + backoff_dir[axis] * 1.5 for axis in range(3))
-                            low_z = max(self.reflex.workspace[2][0], self.reflex.z_table_cm + 0.5)
+                            raw_target = tuple(cur_pos[axis] + backoff_dir[axis] * BACKOFF_STEP_CM for axis in range(3))
+                            low_z = max(self.reflex.workspace[2][0], self.reflex.z_table_cm + TABLE_CLEARANCE_FLOOR_CM)
                             limits = (self.reflex.workspace[0], self.reflex.workspace[1], (low_z, self.reflex.workspace[2][1]))
                             safe_target = tuple(
                                 min(max(raw_target[axis], limits[axis][0]), limits[axis][1])
@@ -972,7 +975,10 @@ class ActionExecutor:
                             if not self.backend.move_tcp(safe_target, backoff_control):
                                 break
                             contact_force = getattr(self.backend, "contact_force_n", None)
-                            recovery_limit = max(self.reflex.force_stop_n * 0.5, min(self.reflex.local_force_stop_n * 0.5, 5.0))
+                            recovery_limit = max(
+                                self.reflex.force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO,
+                                min(self.reflex.local_force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO, RECOVERY_FORCE_FLOOR_N),
+                            )
                             if contact_force is None or float(contact_force) < recovery_limit:
                                 break
                         self.last_observation = self.backend.capture_observation()

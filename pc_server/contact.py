@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .config.safety import DEFAULT_FORCE_STOP_N, DEFAULT_TOUCH_STOP_N
+
 CONTACT_STATES = frozenset({
     "FREE",
     "SOFT_TOUCH",
@@ -25,9 +27,6 @@ CONTACT_DIRS = frozenset({
     "back",
     "unknown",
 })
-
-DEFAULT_TOUCH_STOP_N = 2.5
-DEFAULT_FORCE_STOP_N = 15.0
 
 
 def contact_direction_from_vector(force_vector_n: Any) -> str:

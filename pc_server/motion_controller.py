@@ -6,6 +6,30 @@ import math
 import time
 from typing import Any
 
+from .config.motion import (
+    DEFAULT_MAX_STEP_CM,
+    DESCEND_MAX_STEP_CM,
+    HARD_MAX_STEP_CM,
+    HOME_POS_RESETTLE_STEPS,
+    HOME_TARGET_CM,
+    HOME_UNWIND_MAX_STEPS,
+    MAX_ORIENT_SETTLE_EXTRA_STEPS,
+    MAX_TRANSLATION_SETTLE_STEPS,
+    PD_ACTION_ROT_SCALE_RAD,
+    POSITION_REACHED_TOL_CM,
+    POSITION_SETTLE_TOL_CM,
+    ROTATION_REACHED_TOL_DEG,
+    ROTATION_SETTLE_TOL_DEG,
+    VELOCITY_SETTLE_TOL_CM_S,
+)
+from .config.perception import (
+    DEPTH_HIGH_MAX_SPREAD_CM,
+    DEPTH_HIGH_MIN_NEIGHBORS,
+    DEPTH_MED_MAX_SPREAD_CM,
+    DEPTH_MED_MIN_NEIGHBORS,
+    SELF_OCCLUSION_MARGIN_CM,
+)
+from .config.timing import DEFAULT_OBSERVATION_AGE_MS, PAUSED_MIN_VALIDITY_MS
 from .maniskill_env import CameraCalibration
 from .reflex_engine import ReflexEngine
 
@@ -19,12 +43,12 @@ class MotionError(ValueError):
 class MotionController:
     def __init__(
         self,
-        max_step_cm: float = 8.0,
+        max_step_cm: float = DEFAULT_MAX_STEP_CM,
         clock_ms: Any = None,
-        max_observation_age_ms: float = 1500.0,
+        max_observation_age_ms: float = DEFAULT_OBSERVATION_AGE_MS,
         grasp_offset_cm: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> None:
-        self.max_step_cm = min(10.0, float(max_step_cm))
+        self.max_step_cm = min(HARD_MAX_STEP_CM, float(max_step_cm))
         self.clock_ms = clock_ms or (lambda: time.monotonic() * 1000.0)
         self.max_observation_age_ms = float(max_observation_age_ms)
         self.grasp_offset_cm = tuple(float(value) for value in grasp_offset_cm)
@@ -80,9 +104,9 @@ class MotionController:
                     if nd is not None and math.isfinite(float(nd)) and float(nd) > 0:
                         neighbors.append(float(nd))
         spread = (max(neighbors) - min(neighbors)) if neighbors else float("inf")
-        if len(neighbors) >= 7 and spread <= 1.0:
+        if len(neighbors) >= DEPTH_HIGH_MIN_NEIGHBORS and spread <= DEPTH_HIGH_MAX_SPREAD_CM:
             confidence = "high"
-        elif len(neighbors) >= 4 and spread <= 3.0:
+        elif len(neighbors) >= DEPTH_MED_MIN_NEIGHBORS and spread <= DEPTH_MED_MAX_SPREAD_CM:
             confidence = "medium"
         else:
             confidence = "low"
@@ -104,7 +128,7 @@ class MotionController:
             current_tcp_cm = tuple(float(value) for value in sensor.get("eePosCm", (0.0, 0.0, 0.0)))
         tcp_z = float(current_tcp_cm[2])
         surface_z = float(base_point[2])
-        if surface_z >= tcp_z - 0.5:
+        if surface_z >= tcp_z - SELF_OCCLUSION_MARGIN_CM:
             confidence = "self_occluded"
         return {
             "u": round(float(u), 1),
@@ -296,7 +320,7 @@ class MotionController:
             if observation is None or len(args) != 2:
                 raise MotionError("invalid_arguments")
             pixel_values = validate_numbers(args[:2])
-            max_age = max(self.max_observation_age_ms, 15000.0) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
+            max_age = max(self.max_observation_age_ms, PAUSED_MIN_VALIDITY_MS) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
             try:
                 measurement = self.deproject_pixel(
                     pixel_values[0],
@@ -328,7 +352,7 @@ class MotionController:
         if operation == "align_pixel":
             if observation is None or len(args) != 2:
                 raise MotionError("calibration_missing")
-            max_age = max(self.max_observation_age_ms, 15000.0) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
+            max_age = max(self.max_observation_age_ms, PAUSED_MIN_VALIDITY_MS) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
             delta = self.align_pixel(float(args[0]), float(args[1]), observation, current, max_observation_age_ms=max_age)
             measurement_payload = dict(self.last_measurement) if self.last_measurement is not None else None
             if self.last_step_was_clamped:
@@ -370,7 +394,7 @@ class MotionController:
         elif operation == "home":
             if args:
                 raise MotionError("invalid_arguments")
-            target = (0.0, 0.0, 20.0)
+            target = HOME_TARGET_CM
             delta = tuple(target[index] - current[index] for index in range(3))
             home_rpy = getattr(backend, "home_rpy_deg", None)
             if isinstance(home_rpy, (tuple, list)) and len(home_rpy) >= 3:
@@ -384,13 +408,13 @@ class MotionController:
                 raise MotionError("invalid_arguments")
             initial_rpy = tuple(float(value) for value in backend.ee_rpy_deg)
             expected_yaw = ((initial_rpy[2] + yaw_delta + 180.0) % 360.0) - 180.0
-            angle_step_deg = math.degrees(0.1)
+            angle_step_deg = math.degrees(PD_ACTION_ROT_SCALE_RAD)
             steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(abs(yaw_delta) / angle_step_deg))
-            max_steps = max(steps + 6, math.ceil(abs(yaw_delta) / 2.0) + 8)
+            max_steps = max(steps + 6, math.ceil(abs(yaw_delta) / 2.0) + MAX_ORIENT_SETTLE_EXTRA_STEPS)
             for step_index in range(max_steps):
                 current_yaw = float(backend.ee_rpy_deg[2])
                 remaining = ((expected_yaw - current_yaw + 180.0) % 360.0) - 180.0
-                if step_index > 0 and abs(remaining) <= 0.8:
+                if step_index > 0 and abs(remaining) <= ROTATION_SETTLE_TOL_DEG:
                     break
                 if step_index < steps:
                     nominal = yaw_delta / steps
@@ -409,7 +433,7 @@ class MotionController:
                 update_hold_state()
             maintain_grip_after_motion()
             actual_yaw = float(backend.ee_rpy_deg[2])
-            if abs((actual_yaw - expected_yaw + 180.0) % 360.0 - 180.0) > 3.0:
+            if abs((actual_yaw - expected_yaw + 180.0) % 360.0 - 180.0) > ROTATION_REACHED_TOL_DEG:
                 raise MotionError("orientation_not_reached")
             return {"note": "COMPLETED", "deltaCm": measured_delta(), "_completedAtSeal": bool(backend.clock.sealed)}
         elif operation == "orient":
@@ -425,14 +449,14 @@ class MotionController:
                 )
             shortest_deltas = tuple(((target_rpy[axis] - current_rpy[axis] + 180.0) % 360.0) - 180.0 for axis in range(3))
             maximum_axis_delta = max(abs(value) for value in shortest_deltas)
-            angle_step_deg = math.degrees(0.1)
+            angle_step_deg = math.degrees(PD_ACTION_ROT_SCALE_RAD)
             steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(maximum_axis_delta / angle_step_deg))
-            for index in range(1, steps + 9):
+            for index in range(1, steps + MAX_ORIENT_SETTLE_EXTRA_STEPS + 1):
                 if index <= steps:
                     intermediate = tuple(current_rpy[axis] + shortest_deltas[axis] * index / steps for axis in range(3))
                 else:
                     actual_now = tuple(float(value) for value in backend.ee_rpy_deg)
-                    if all(abs((actual_now[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) <= 0.8 for axis in range(3)):
+                    if all(abs((actual_now[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) <= ROTATION_SETTLE_TOL_DEG for axis in range(3)):
                         break
                     intermediate = target_rpy
                 controlled_rpy = reflex.correct_level_orientation(intermediate) if reflex.keep_level else intermediate
@@ -444,7 +468,7 @@ class MotionController:
                 update_hold_state()
             maintain_grip_after_motion()
             actual_rpy = tuple(float(value) for value in backend.ee_rpy_deg)
-            if any(abs((actual_rpy[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) > 3.0 for axis in range(3)):
+            if any(abs((actual_rpy[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) > ROTATION_REACHED_TOL_DEG for axis in range(3)):
                 raise MotionError("orientation_not_reached")
             return {"note": "COMPLETED", "deltaCm": measured_delta(), "_completedAtSeal": bool(backend.clock.sealed)}
         else:
@@ -468,7 +492,11 @@ class MotionController:
                 reflex.collision_estop(force)
                 raise MotionError("COLLISION_ESTOP")
             if force is not None and reflex.touch_stop("descend", force, threshold_n=threshold):
-                return {"note": "CONTACT_STOP", "deltaCm": measured_delta()}
+                return {
+                    "note": "CONTACT_STOP",
+                    "deltaCm": measured_delta(),
+                    "_effectiveTouchStopN": float(threshold),
+                }
 
         margin = getattr(backend, "min_joint_margin_deg", None)
         if margin is not None:
@@ -483,7 +511,7 @@ class MotionController:
         final_position = current
         steps = max(1, math.ceil(1.0 / motion_speed))
         if operation == "descend":
-            steps = max(steps, math.ceil(abs(bounded_delta[2]) / 1.5))
+            steps = max(steps, math.ceil(abs(bounded_delta[2]) / DESCEND_MAX_STEP_CM))
         if reflex.keep_level:
             steps = max(3, steps)
         if reflex.keep_level:
@@ -535,14 +563,14 @@ class MotionController:
         # Closed-loop settling tail: if a real PD backend lags behind the nominal target or
         # still carries momentum, spend a bounded number of settling steps to converge cleanly
         # and damp residual velocity (zero extra steps on ideal/mock backends).
-        if not contact_stopped and not backend.clock.sealed and math.dist(final_position, target) > 0.15:
-            for _ in range(10):
+        if not contact_stopped and not backend.clock.sealed and math.dist(final_position, target) > POSITION_SETTLE_TOL_CM:
+            for _ in range(MAX_TRANSLATION_SETTLE_STEPS):
                 if backend.clock.sealed:
                     break
                 pos_err = math.dist(final_position, target)
                 vel = getattr(backend, "ee_vel_cm_s", (0.0, 0.0, 0.0))
                 vel_mag = math.sqrt(sum(float(v) * float(v) for v in vel)) if isinstance(vel, (tuple, list)) and len(vel) >= 3 else 0.0
-                if pos_err <= 0.15 and vel_mag <= 2.5:
+                if pos_err <= POSITION_SETTLE_TOL_CM and vel_mag <= VELOCITY_SETTLE_TOL_CM_S:
                     break
                 settle_traj: dict[str, Any] = {"armTargetCm": target, "speedScale": motion_speed}
                 if reflex.keep_level:
@@ -576,25 +604,25 @@ class MotionController:
             home_rpy = getattr(backend, "home_rpy_deg", None)
             if isinstance(home_rpy, (tuple, list)) and len(home_rpy) >= 3:
                 target_home_rpy = tuple(float(v) for v in home_rpy[:3])
-                for _ in range(95):
+                for _ in range(HOME_UNWIND_MAX_STEPS):
                     if backend.clock.sealed:
                         break
                     cur_rpy = tuple(float(v) for v in backend.ee_rpy_deg)
-                    if all(abs(((target_home_rpy[i] - cur_rpy[i] + 180.0) % 360.0) - 180.0) <= 3.0 for i in range(3)):
+                    if all(abs(((target_home_rpy[i] - cur_rpy[i] + 180.0) % 360.0) - 180.0) <= ROTATION_REACHED_TOL_DEG for i in range(3)):
                         break
                     ctrl = reflex.compose_control({"rpyDeg": target_home_rpy, "speedScale": motion_speed})
                     run_step(lambda: backend.orient_tcp(target_home_rpy, ctrl), allow_sealed_completion=True)
                     update_hold_state()
-                if any(abs((backend.ee_rpy_deg[i] - target_home_rpy[i] + 180) % 360 - 180) > 3
+                if any(abs((backend.ee_rpy_deg[i] - target_home_rpy[i] + 180) % 360 - 180) > ROTATION_REACHED_TOL_DEG
                        for i in range(3)):
                     raise MotionError("orientation_not_reached")
-                for _ in range(8):
-                    if backend.clock.sealed or math.dist(backend.ee_pos_cm, target) <= 0.15:
+                for _ in range(HOME_POS_RESETTLE_STEPS):
+                    if backend.clock.sealed or math.dist(backend.ee_pos_cm, target) <= POSITION_SETTLE_TOL_CM:
                         break
                     pos_ctrl = reflex.compose_control({"armTargetCm": target, "rpyDeg": target_home_rpy, "speedScale": motion_speed})
                     run_step(lambda target=target, pos_ctrl=pos_ctrl: backend.move_tcp(target, pos_ctrl), allow_sealed_completion=True)
                     update_hold_state()
-        if not contact_stopped and math.dist(backend.ee_pos_cm, target) > 0.35:
+        if not contact_stopped and math.dist(backend.ee_pos_cm, target) > POSITION_REACHED_TOL_CM:
             raise MotionError("position_not_reached")
         output: dict[str, Any] = {
             "note": note or "COMPLETED",

@@ -22,6 +22,7 @@ except ImportError:
     _FastAPIWebSocket = Any  # type: ignore[misc,assignment]
 
 from .action_executor import ActionExecutor, TERMINAL_STATUSES
+from .config.timing import DEFAULT_FAST_FPS, MANISKILL_WATCHDOG_TIMEOUT_MS, WS_IDLE_TIMEOUT_S
 from .contact import estimate_contact
 from .maniskill_env import ManiSkillBackend, MockSimBackend
 from .simulation_clock import SimulationClock
@@ -59,7 +60,7 @@ class LatestFrameBuffer:
 class TelemetryPublisher:
     """Schedule coalesced telemetry captures without waiting on the physics loop."""
 
-    def __init__(self, executor: ActionExecutor, buffer: LatestFrameBuffer, fast_fps: float = 3.0) -> None:
+    def __init__(self, executor: ActionExecutor, buffer: LatestFrameBuffer, fast_fps: float = DEFAULT_FAST_FPS) -> None:
         if not isinstance(fast_fps, (int, float)) or not math.isfinite(float(fast_fps)) or fast_fps <= 0:
             raise ValueError("fast_fps must be a positive finite number")
         self.executor = executor
@@ -628,7 +629,7 @@ def _create_service(
     if max_control_steps is not None:
         backend_options["max_episode_steps"] = int(max_control_steps)
     executor = ActionExecutor(ManiSkillBackend(task=task, observation_mode=observation_mode, **backend_options))
-    executor.reflex.watchdog_timeout_ms = 5000.0
+    executor.reflex.watchdog_timeout_ms = MANISKILL_WATCHDOG_TIMEOUT_MS
     return executor
 
 
@@ -859,7 +860,7 @@ def create_app(
         try:
             while True:
                 try:
-                    payload = await asyncio.wait_for(socket.receive_json(), timeout=0.5)
+                    payload = await asyncio.wait_for(socket.receive_json(), timeout=WS_IDLE_TIMEOUT_S)
                 except asyncio.TimeoutError:
                     while True:
                         queued = conn_buffer.pop() or buffer.pop()

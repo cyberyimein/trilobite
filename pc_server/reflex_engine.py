@@ -7,6 +7,19 @@ import time
 from enum import Enum
 from typing import Any, Callable
 
+from .config.motion import DEFAULT_MAX_STEP_CM, HARD_MAX_STEP_CM
+from .config.safety import (
+    DEFAULT_FORCE_STOP_N,
+    DEFAULT_GRIP_FORCE_CAP_N,
+    DEFAULT_TOUCH_STOP_N,
+    MIN_JOINT_MARGIN_DEG,
+    RECOVERY_FORCE_FLOOR_N,
+    RECOVERY_FORCE_HYSTERESIS_RATIO,
+    TABLE_CLEARANCE_FLOOR_CM,
+    WORKSPACE_CLAMP_TOLERANCE_CM,
+)
+from .config.timing import DEFAULT_WATCHDOG_TIMEOUT_MS
+
 
 HOLD_PROFILE_BOUNDS: dict[str, dict[str, float]] = {
     "fragile": {"F_min": 0.8, "F_target": 1.5, "F_max": 3.0, "max_seat_shift_cm": 1.0},
@@ -35,20 +48,20 @@ class HoldState(str, Enum):
 class ReflexEngine:
     def __init__(
         self,
-        max_step_cm: float = 8.0,
+        max_step_cm: float = DEFAULT_MAX_STEP_CM,
         speed_scale: float = 1.0,
-        force_stop_n: float = 15.0,
-        touch_stop_n: float = 2.5,
+        force_stop_n: float = DEFAULT_FORCE_STOP_N,
+        touch_stop_n: float = DEFAULT_TOUCH_STOP_N,
         workspace: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] = (
-            (-50.0, 50.0), (-50.0, 50.0), (0.5, 60.0)
+            (-50.0, 50.0), (-50.0, 50.0), (TABLE_CLEARANCE_FLOOR_CM, 60.0)
         ),
         z_table_cm: float = 0.0,
         event_sink: Callable[[dict[str, Any]], None] | None = None,
         clock_ms: Callable[[], float] | None = None,
         force_calibration_verified: bool = False,
-        local_grip_force_cap_n: float = 14.0,
+        local_grip_force_cap_n: float = DEFAULT_GRIP_FORCE_CAP_N,
     ) -> None:
-        self.local_max_step_cm = min(10.0, float(max_step_cm))
+        self.local_max_step_cm = min(HARD_MAX_STEP_CM, float(max_step_cm))
         self.local_speed_scale = min(1.0, float(speed_scale))
         self.local_force_stop_n = float(force_stop_n)
         self.local_grip_force_cap_n = max(0.0, float(local_grip_force_cap_n))
@@ -74,7 +87,7 @@ class ReflexEngine:
         self.events: list[dict[str, Any]] = []
         self._hold_loss_since_ms: float | None = None
         self._last_heartbeat_ms = 0.0
-        self.watchdog_timeout_ms = 1500.0
+        self.watchdog_timeout_ms = DEFAULT_WATCHDOG_TIMEOUT_MS
         self._last_watchdog_lock: str | None = None
         self._stall_count = 0
         self._stall_started_ms: float | None = None
@@ -231,7 +244,7 @@ class ReflexEngine:
                 raise ValueError(f"invalid_constraint:{name}")
             return value
 
-        max_step = min(self.local_max_step_cm, 10.0, get_positive_number("maxStepCm", self.local_max_step_cm))
+        max_step = min(self.local_max_step_cm, HARD_MAX_STEP_CM, get_positive_number("maxStepCm", self.local_max_step_cm))
         speed_scale = min(self.local_speed_scale, get_positive_number("speedScale", self.local_speed_scale))
         force_stop = min(self.local_force_stop_n, get_positive_number("forceStopN", self.local_force_stop_n))
         touch_stop = min(self.local_touch_stop_n, get_positive_number("touchStopN", self.local_touch_stop_n))
@@ -518,14 +531,14 @@ class ReflexEngine:
         return None
 
     def guard_workspace(self, target_cm: tuple[float, float, float]) -> tuple[tuple[float, float, float], str | None]:
-        low_z = max(self.workspace[2][0], self.z_table_cm + 0.5)
+        low_z = max(self.workspace[2][0], self.z_table_cm + TABLE_CLEARANCE_FLOOR_CM)
         limits = (self.workspace[0], self.workspace[1], (low_z, self.workspace[2][1]))
         target = tuple(float(value) for value in target_cm)
         clamped = tuple(min(max(value, limits[index][0]), limits[index][1]) for index, value in enumerate(target))
         excess = math.sqrt(sum((target[index] - clamped[index]) ** 2 for index in range(3)))
         if excess == 0:
             return clamped, None
-        if excess <= 3.0:
+        if excess <= WORKSPACE_CLAMP_TOLERANCE_CM:
             self._emit("WORKSPACE_CLAMPED")
             return clamped, "WORKSPACE_CLAMPED"
         raise ValueError("WORKSPACE_REJECTED")
@@ -533,7 +546,7 @@ class ReflexEngine:
     def limit_step(self, delta_cm: tuple[float, float, float]) -> tuple[tuple[float, float, float], str | None]:
         delta = tuple(float(value) for value in delta_cm)
         length = math.sqrt(sum(value * value for value in delta))
-        cap = min(self.max_step_cm, 10.0)
+        cap = min(self.max_step_cm, HARD_MAX_STEP_CM)
         if length <= cap or length == 0:
             return delta, None
         ratio = cap / length
@@ -545,7 +558,7 @@ class ReflexEngine:
         return self._emit("STEP_CLAMPED")
 
     def guard_joint_margin(self, min_joint_margin_deg: float) -> None:
-        if min_joint_margin_deg < 3.0:
+        if min_joint_margin_deg < MIN_JOINT_MARGIN_DEG:
             self._emit("IK_UNREACHABLE")
             raise ValueError("IK_UNREACHABLE")
 
@@ -626,7 +639,10 @@ class ReflexEngine:
             return {"approved": False, "locked": True, "reason": "comms_unavailable"}
         if pending_motion:
             return {"approved": False, "locked": True, "reason": "pending_motion"}
-        recovery_force_limit = max(self.force_stop_n * 0.5, min(self.local_force_stop_n * 0.5, 5.0))
+        recovery_force_limit = max(
+            self.force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO,
+            min(self.local_force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO, RECOVERY_FORCE_FLOOR_N),
+        )
         if (
             "COLLISION_ESTOP" in self.active_lock_causes
             and contact_force_n is not None

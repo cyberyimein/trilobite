@@ -13,6 +13,29 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 from .reflex_engine import HOLD_PROFILE_BOUNDS
+from .config.motion import (
+    PD_ACTION_POS_SCALE_CM,
+    PD_ACTION_ROT_SCALE_RAD,
+    PD_LOW_DESCENT_GAIN,
+    PD_LOW_DESCENT_Z_CM,
+    PD_POS_GAIN,
+    PD_ROT_GAIN,
+)
+from .config.perception import (
+    CLOSED_GRIPPER_WIDTH_CM,
+    GRASP_MAX_WIDTH_CM,
+    GRASP_MIN_FINGER_FORCE_N,
+    GRASP_MIN_WIDTH_CM,
+    HEIGHTMAP_DEFAULT_CELL_CM,
+    HEIGHTMAP_DEFAULT_SIZE,
+    HEIGHTMAP_FINGER_CLEARANCE_CM,
+    HEIGHTMAP_MIN_Z_CM,
+    HEIGHTMAP_PIXEL_STRIDE,
+    MAX_CACHED_OBSERVATIONS,
+    MIN_VALID_DEPTH_CM,
+    OPPOSING_SQUEEZE_COS_MAX,
+)
+from .config.safety import HOLD_ASSEMBLY_TARE_MAX_N
 from .contact import estimate_contact
 from .simulation_clock import SimulationClock
 
@@ -100,17 +123,17 @@ class CameraCalibration:
             return (None, None)
         try:
             ee_x, ee_y, ee_z = float(ee_pos_cm[0]), float(ee_pos_cm[1]), float(ee_pos_cm[2])
-            if not (math.isfinite(ee_x) and math.isfinite(ee_y) and math.isfinite(ee_z)) or ee_z <= 0.5:
+            if not (math.isfinite(ee_x) and math.isfinite(ee_y) and math.isfinite(ee_z)) or ee_z <= MIN_VALID_DEPTH_CM:
                 return (None, None)
             tx, ty, tz = float(self.T_base_cam[0][3]), float(self.T_base_cam[1][3]), float(self.T_base_cam[2][3])
             r02, r12, r22 = float(self.T_base_cam[0][2]), float(self.T_base_cam[1][2]), float(self.T_base_cam[2][2])
             if r22 >= -1e-6:
                 return (None, None)
-            steps = math.ceil(ee_z / 0.5)
+            steps = math.ceil(ee_z / MIN_VALID_DEPTH_CM)
             for idx in range(steps + 1):
-                z_cand = max(0.0, ee_z - 0.5 * idx)
+                z_cand = max(0.0, ee_z - MIN_VALID_DEPTH_CM * idx)
                 cam_z_cand = r02 * (ee_x - tx) + r12 * (ee_y - ty) + r22 * (z_cand - tz)
-                if cam_z_cand <= 0.5:
+                if cam_z_cand <= MIN_VALID_DEPTH_CM:
                     continue
                 try:
                     u_cand, v_cand = self.project_base_point((ee_x, ee_y, z_cand))
@@ -119,11 +142,11 @@ class CameraCalibration:
                 if not (0.0 <= u_cand < self.width and 0.0 <= v_cand < self.height):
                     continue
                 d_img = self.depth_at(u_cand, v_cand)
-                if d_img is not None and math.isfinite(float(d_img)) and float(d_img) > 0.5:
+                if d_img is not None and math.isfinite(float(d_img)) and float(d_img) > MIN_VALID_DEPTH_CM:
                     # Refine the crossing along the vertical, then check visibility
                     # at the refined pixel. A closer foreground is not a hit.
                     surface = z_cand + (float(d_img) - cam_z_cand) / r22
-                    if not -0.05 <= surface <= ee_z or abs(surface - z_cand) > 0.5:
+                    if not -0.05 <= surface <= ee_z or abs(surface - z_cand) > MIN_VALID_DEPTH_CM:
                         continue
                     surface = max(0.0, surface)
                     u, v = self.project_base_point((ee_x, ee_y, surface))
@@ -139,9 +162,9 @@ class CameraCalibration:
     def build_local_heightmap(
         self,
         ee_pos_cm: tuple[float, float, float] | list[float],
-        grid_size: int = 7,
-        cell_cm: float = 1.5,
-        pixel_stride: int = 4,
+        grid_size: int = HEIGHTMAP_DEFAULT_SIZE,
+        cell_cm: float = HEIGHTMAP_DEFAULT_CELL_CM,
+        pixel_stride: int = HEIGHTMAP_PIXEL_STRIDE,
     ) -> dict[str, Any] | None:
         """Build a base-frame TCP-centered local heightmap (cm) strictly from wrist RGB-D depth.
 
@@ -170,7 +193,7 @@ class CameraCalibration:
                 cy_term = (v * inv_sy + self.crop_y - self.cy) * inv_fy
                 for u in range(0, int(self.width), stride):
                     d = self.depth_sampler(float(u), float(v))
-                    if d is None or not math.isfinite(float(d)) or float(d) <= 0.5:
+                    if d is None or not math.isfinite(float(d)) or float(d) <= MIN_VALID_DEPTH_CM:
                         continue
                     df = float(d)
                     xc = (u * inv_sx + self.crop_x - self.cx) * inv_fx * df
@@ -179,7 +202,7 @@ class CameraCalibration:
                     by = r10 * xc + r11 * yc + r12 * df + ty
                     bz = r20 * xc + r21 * yc + r22 * df + tz
                     # Filter out pixels belonging to the gripper fingers/body around TCP
-                    if bz >= ee_z - 1.5 or bz < -2.0:
+                    if bz >= ee_z - HEIGHTMAP_FINGER_CLEARANCE_CM or bz < HEIGHTMAP_MIN_Z_CM:
                         continue
                     col = int(math.floor((bx - ee_x) / cell_cm + half + 0.5))
                     row = int(math.floor((ee_y - by) / cell_cm + half + 0.5))
@@ -460,7 +483,7 @@ class MockSimBackend:
             observation["sensor"]["holdProfile"] = "normal" if self.grasped else "off"
             observation["rawSummary"].update({"cubePoseCm": list(self.cube_pose_cm), "isGrasping": self.grasped})
         self._observations[self._next_observation_id] = observation
-        if len(self._observations) > 30:
+        if len(self._observations) > MAX_CACHED_OBSERVATIONS:
             oldest = next(iter(self._observations))
             self._observations.pop(oldest, None)
         return observation
@@ -1038,13 +1061,13 @@ class ManiSkillBackend:
                         and right_finger_vec is not None
                         and self.left_finger_contact_force_n is not None
                         and self.right_finger_contact_force_n is not None
-                        and self.left_finger_contact_force_n >= 1.0
-                        and self.right_finger_contact_force_n >= 1.0
+                        and self.left_finger_contact_force_n >= GRASP_MIN_FINGER_FORCE_N
+                        and self.right_finger_contact_force_n >= GRASP_MIN_FINGER_FORCE_N
                     ):
                         dot = sum(left_finger_vec[i] * right_finger_vec[i] for i in range(3))
                         denom = self.left_finger_contact_force_n * self.right_finger_contact_force_n
                         # Opposing jaw squeeze has negative/orthogonal dot product; common-mode table impact is parallel (cos > 0.5).
-                        opposing_squeeze = (dot / denom) <= 0.5 if denom > 1e-9 else False
+                        opposing_squeeze = (dot / denom) <= OPPOSING_SQUEEZE_COS_MAX if denom > 1e-9 else False
                     self._last_opposing_squeeze = opposing_squeeze
                     holding_now = bool(self.grasped or opposing_squeeze)
                     if holding_now:
@@ -1061,7 +1084,7 @@ class ManiSkillBackend:
                             net_mag = math.sqrt(sum(value * value for value in net_external))
                             r_ee = self._rpy_to_matrix(self.ee_rpy_deg)
                             residual_local = getattr(self, "_hold_finger_residual_local_n", None)
-                            if residual_local is None and net_mag < 35.0:
+                            if residual_local is None and net_mag < HOLD_ASSEMBLY_TARE_MAX_N:
                                 # R_ee^T @ net_external
                                 residual_local = tuple(
                                     sum(r_ee[row][col] * net_external[row] for row in range(3))
@@ -1257,7 +1280,7 @@ class ManiSkillBackend:
             "minJointMarginDeg": self.min_joint_margin_deg,
         }
         if camera_calibration is not None and self.observation_mode != "vision":
-            if not self.grasped and self.grip_width_cm >= 2.0:
+            if not self.grasped and self.grip_width_cm >= CLOSED_GRIPPER_WIDTH_CM:
                 surf_z, clearance = camera_calibration.measure_tcp_clearance(position_cm)
                 sensor["tcpSurfaceZCm"] = surf_z
                 sensor["tcpClearanceCm"] = clearance
@@ -1302,7 +1325,7 @@ class ManiSkillBackend:
         if self.observation_mode == "oracle" and isinstance(observation_data.get("extra"), dict):
             observation["rawSummary"]["extra"] = self._plain(observation_data["extra"])
         self._observations[self._next_observation_id] = observation
-        if len(self._observations) > 30:
+        if len(self._observations) > MAX_CACHED_OBSERVATIONS:
             oldest = next(iter(self._observations))
             self._observations.pop(oldest, None)
         return observation
@@ -1389,16 +1412,16 @@ class ManiSkillBackend:
         # pd_ee_delta_pose with stiffness=1000/damping=100 at 20Hz tracks ~35-45% of a single-step delta;
         # apply a bounded proportional gain so each control step tracks the commanded waypoint cleanly,
         # while keeping downward (-Z) motion near the tabletop gentle to avoid impact force spikes.
-        pos_gain = 2.8
-        rot_gain = 2.6
+        pos_gain = PD_POS_GAIN
+        rot_gain = PD_ROT_GAIN
         pos = []
         for axis, value in enumerate(delta_cm):
-            gain = 1.0 if (axis == 2 and float(value) < 0.0 and self.ee_pos_cm[2] < 7.0) else pos_gain
-            pos.append(max(-1.0, min(1.0, (float(value) / 10.0) * gain)))
+            gain = PD_LOW_DESCENT_GAIN if (axis == 2 and float(value) < 0.0 and self.ee_pos_cm[2] < PD_LOW_DESCENT_Z_CM) else pos_gain
+            pos.append(max(-1.0, min(1.0, (float(value) / PD_ACTION_POS_SCALE_CM) * gain)))
         # ManiSkill PDEEPoseController root_aligned_body_rotation applies the inverse sign on delta_rot
         # relative to right-handed base-frame RPY; negate base-frame axis-angle delta so +yaw increases yaw.
         rotation = [
-            max(-1.0, min(1.0, (-math.radians(self._wrap_angle_deg(value)) / 0.1) * rot_gain))
+            max(-1.0, min(1.0, (-math.radians(self._wrap_angle_deg(value)) / PD_ACTION_ROT_SCALE_RAD) * rot_gain))
             for value in rpy_delta_deg
         ]
         values = pos + rotation + [max(-1.0, min(1.0, float(gripper)))]
@@ -1507,11 +1530,11 @@ class ManiSkillBackend:
     def _estimated_grasped(self) -> bool:
         return (
             math.isfinite(self.grip_width_cm)
-            and 0.3 <= self.grip_width_cm <= 7.5
+            and GRASP_MIN_WIDTH_CM <= self.grip_width_cm <= GRASP_MAX_WIDTH_CM
             and self.left_finger_contact_force_n is not None
             and self.right_finger_contact_force_n is not None
-            and self.left_finger_contact_force_n >= 1.0
-            and self.right_finger_contact_force_n >= 1.0
+            and self.left_finger_contact_force_n >= GRASP_MIN_FINGER_FORCE_N
+            and self.right_finger_contact_force_n >= GRASP_MIN_FINGER_FORCE_N
             and bool(getattr(self, "_last_opposing_squeeze", False))
         )
 
