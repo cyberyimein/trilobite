@@ -240,15 +240,15 @@ def _draw_base_axes_hud(
     draw: Any,
     t_base_cam: Any,
     origin_xy: tuple[int, int],
-    axis_len: int = 20,
+    axis_len: int = 14,
 ) -> None:
     """Draw the base-frame +X (red), +Y (green), +Z (blue) axes projected into a camera tile."""
     if not isinstance(t_base_cam, (list, tuple)) or len(t_base_cam) < 3:
         return
     try:
         ox, oy = int(origin_xy[0]), int(origin_xy[1])
-        pad = axis_len + 12
-        draw.rectangle((ox - pad, oy - pad, ox + pad, oy + pad), fill=(12, 16, 20), outline=(70, 80, 90))
+        pad = axis_len + 8
+        draw.rectangle((ox - pad, oy - pad, ox + pad, oy + pad), fill=(18, 24, 30), outline=(60, 72, 84))
         axes = (
             ("X", (255, 80, 80), 0),
             ("Y", (80, 255, 110), 1),
@@ -261,14 +261,13 @@ def _draw_base_axes_hud(
             dy = float(t_base_cam[row][1])
             norm = (dx * dx + dy * dy) ** 0.5
             if norm < 0.12:
-                # Axis is nearly perpendicular to image plane; mark as dot + label.
-                draw.ellipse((ox - 3, oy - 3, ox + 3, oy + 3), fill=color)
+                draw.ellipse((ox - 2, oy - 2, ox + 2, oy + 2), fill=color)
                 continue
             ex = int(round(ox + dx * axis_len))
             ey = int(round(oy + dy * axis_len))
             draw.line((ox, oy, ex, ey), fill=color, width=2)
-            lx = int(round(ox + dx * (axis_len + 6))) - 3
-            ly = int(round(oy + dy * (axis_len + 6))) - 5
+            lx = int(round(ox + dx * (axis_len + 5))) - 3
+            ly = int(round(oy + dy * (axis_len + 5))) - 5
             draw.text((lx, ly), label, fill=color)
         draw.ellipse((ox - 2, oy - 2, ox + 2, oy + 2), fill=(240, 240, 240))
     except (TypeError, ValueError, IndexError):
@@ -282,7 +281,7 @@ def _mosaic_jpeg_b64(
     *,
     show_hud: bool = True,
 ) -> str:
-    """Build a 512x256 wrist/base mosaic with projected TCP crosshair and compact HUD; fallback to tiny JPEG."""
+    """Build a wrist/base mosaic with projected TCP crosshair and a non-occluding bottom HUD bar."""
     views = observation.get("cameraViews") or {}
     if not isinstance(views, dict):
         views = {}
@@ -293,7 +292,7 @@ def _mosaic_jpeg_b64(
         import numpy as np
 
         images = []
-        image_meta: list[tuple[str, Any]] = []
+        view_extrinsics: list[Any] = []
         ordered = sorted(views.items(), key=lambda item: ("wrist" not in item[0].lower() and "hand" not in item[0].lower(), item[0]))
         tile_w, tile_h = 256, 256
         for view_index, (view_name, view) in enumerate(ordered[:2]):
@@ -323,26 +322,31 @@ def _mosaic_jpeg_b64(
                 draw.line((cx - 12, cy, cx + 12, cy), fill=(0, 255, 80), width=2)
                 draw.line((cx, cy - 12, cx, cy + 12), fill=(0, 255, 80), width=2)
                 draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), outline=(0, 255, 80), width=1)
-            if show_hud and view_ext is not None:
-                _draw_base_axes_hud(ImageDraw.Draw(image), view_ext, (tile_w - 34, tile_h - 34), axis_len=18)
             images.append(image)
-            image_meta.append((view_name, is_wrist))
+            view_extrinsics.append(view_ext)
         if images:
-            canvas = Image.new("RGB", (tile_w * len(images), tile_h), (24, 24, 24))
+            hud_h = 48 if (show_hud and isinstance(sensor, dict)) else 0
+            canvas = Image.new("RGB", (tile_w * len(images), tile_h + hud_h), (12, 16, 20))
             for index, image in enumerate(images):
                 canvas.paste(image, (index * tile_w, 0))
-            if show_hud and isinstance(sensor, dict):
+            if hud_h > 0 and isinstance(sensor, dict):
                 hud = ImageDraw.Draw(canvas)
                 ee_pos = sensor.get("eePosCm")
                 z_str = f"{ee_pos[2]:.1f}" if isinstance(ee_pos, (list, tuple)) and len(ee_pos) >= 3 and isinstance(ee_pos[2], (int, float)) else "?"
                 depth = sensor.get("centerDepthCm")
                 d_str = f"{depth:.1f}" if isinstance(depth, (int, float)) else "?"
                 grip = str(sensor.get("holdState") or "?")
-                hud.rectangle((0, 0, canvas.width, 16), fill=(12, 16, 20))
-                hud.text((6, 3), f"WRIST | Z:{z_str}cm D:{d_str}cm GRIP:{grip}", fill=(235, 245, 255))
+                hud.line((0, tile_h, canvas.width, tile_h), fill=(70, 82, 96), width=1)
+                hud.text((6, tile_h + 6), f"WRIST | Z:{z_str}cm D:{d_str}cm", fill=(235, 245, 255))
+                hud.text((6, tile_h + 24), f"GRIP:{grip}  (u,v in 0..255)", fill=(190, 210, 230))
+                if view_extrinsics and view_extrinsics[0] is not None:
+                    _draw_base_axes_hud(hud, view_extrinsics[0], (tile_w - 26, tile_h + hud_h // 2), axis_len=13)
                 if len(images) >= 2:
-                    hud.line((tile_w, 0, tile_w, 16), fill=(80, 95, 110), width=1)
-                    hud.text((tile_w + 6, 3), "BASE | +X:R +Y:G +Z:B", fill=(235, 245, 255))
+                    hud.line((tile_w, tile_h, tile_w, tile_h + hud_h), fill=(70, 82, 96), width=1)
+                    hud.text((tile_w + 6, tile_h + 6), "BASE VIEW (3rd-person)", fill=(235, 245, 255))
+                    hud.text((tile_w + 6, tile_h + 24), "Base axes: +X:R +Y:G +Z:B", fill=(190, 210, 230))
+                    if len(view_extrinsics) >= 2 and view_extrinsics[1] is not None:
+                        _draw_base_axes_hud(hud, view_extrinsics[1], (tile_w * 2 - 26, tile_h + hud_h // 2), axis_len=13)
             stream = BytesIO()
             canvas.save(stream, format="JPEG", quality=75, optimize=True)
             return base64.b64encode(stream.getvalue()).decode("ascii")
