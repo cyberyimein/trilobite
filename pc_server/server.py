@@ -438,6 +438,7 @@ def build_telemetry_message(
         "reflexMetrics": executor.reflex.get_metrics(),
         "activeReflexes": [] if mode == "vision" else active_reflexes,
         "motionState": "RUNNING" if executor._active_action_context is not None else "IDLE",
+        **({"eeVelCmS": [0.0, 0.0, 0.0]} if executor._active_action_context is None and mode != "vision" else {}),
         "wsWarn": "REFLEX_LOCKED" if locked else sensor.get("wsWarn", "none"),
         "minJointMargin": "unknown" if mode == "vision" else min_joint_margin,
         "objReliefCm": "unknown" if mode == "vision" else obj_relief,
