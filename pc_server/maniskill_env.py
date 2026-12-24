@@ -765,6 +765,7 @@ class ManiSkillBackend:
         self.z_table_cm = 0.0
         self._has_reset = False
         self.force_calibration_verified = False
+        self._hold_finger_residual_vec_n: tuple[float, float, float] | None = None
         self.hold_force_cap_n = 14.0
         self.commanded_squeeze_target_n = 0.0
         self.width_contraction_rate_cm_s = 0.0
@@ -1018,11 +1019,24 @@ class ManiSkillBackend:
                     if holding_now:
                         collision_vectors = list(arm_force_vectors)
                         if left_finger_vec is not None and right_finger_vec is not None:
-                            # Equal-and-opposite jaw squeeze cancels out (fL + fR ~= 0), while external
-                            # obstacle/table contact transmitted through the held object appears in fL + fR.
+                            # Equal-and-opposite jaw squeeze cancels out (fL + fR ~= 0), while
+                            # slight grasp asymmetry + held object weight create a small static
+                            # residual vector. Tare that static residual when first grasped so
+                            # free-air holding reports FREE, while new external contact spikes
+                            # immediately appear in (net_external - residual).
                             net_external = tuple(left_finger_vec[i] + right_finger_vec[i] for i in range(3))
-                            collision_vectors.append(net_external)
+                            net_mag = math.sqrt(sum(value * value for value in net_external))
+                            residual = getattr(self, "_hold_finger_residual_vec_n", None)
+                            if residual is None and net_mag < 10.0:
+                                self._hold_finger_residual_vec_n = net_external
+                                residual = net_external
+                            if residual is not None:
+                                delta_external = tuple(net_external[i] - residual[i] for i in range(3))
+                                collision_vectors.append(delta_external)
+                            else:
+                                collision_vectors.append(net_external)
                     else:
+                        self._hold_finger_residual_vec_n = None
                         collision_vectors = force_vectors
                     if collision_vectors:
                         self.contact_force_vector_n = max(collision_vectors, key=lambda vector: math.sqrt(sum(value * value for value in vector)))
@@ -1061,6 +1075,7 @@ class ManiSkillBackend:
         self._last_info = info
         self._observations.clear()
         self._next_observation_id = 0
+        self._hold_finger_residual_vec_n = None
         self._refresh_robot_state()
         result: dict[str, Any] = {"episodeId": self._episode_id, "observation": self.capture_observation(), "clock": self.clock.snapshot()}
         extra = observation.get("extra", {}) if isinstance(observation, dict) else {}
@@ -1207,9 +1222,10 @@ class ManiSkillBackend:
             "minJointMarginDeg": self.min_joint_margin_deg,
         }
         if camera_calibration is not None and self.observation_mode != "vision":
-            surf_z, clearance = camera_calibration.measure_tcp_clearance(position_cm)
-            sensor["tcpSurfaceZCm"] = surf_z
-            sensor["tcpClearanceCm"] = clearance
+            if not self.grasped:
+                surf_z, clearance = camera_calibration.measure_tcp_clearance(position_cm)
+                sensor["tcpSurfaceZCm"] = surf_z
+                sensor["tcpClearanceCm"] = clearance
             sensor["localHeightmap"] = camera_calibration.build_local_heightmap(position_cm)
         grid, center_depth, obj_relief = self._compute_depth_grid_and_relief(selected_depth_list, selected_depth_dtype)
         if any(value is not None for value in grid):
@@ -1281,6 +1297,49 @@ class ManiSkillBackend:
     def _wrap_angle_deg(delta_deg: float) -> float:
         return ((float(delta_deg) + 180.0) % 360.0) - 180.0
 
+    @staticmethod
+    def _rpy_to_matrix(rpy_deg: tuple[float, float, float]) -> tuple[tuple[float, float, float], ...]:
+        roll, pitch, yaw = (math.radians(float(v)) for v in rpy_deg)
+        cr, sr = math.cos(roll), math.sin(roll)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        return (
+            (cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+            (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+            (-sp, cp * sr, cp * cr),
+        )
+
+    @classmethod
+    def _base_rot_delta_deg(
+        cls,
+        current_rpy_deg: tuple[float, float, float],
+        target_rpy_deg: tuple[float, float, float],
+    ) -> tuple[float, float, float]:
+        """Compute base-frame small-angle rotation delta (deg) from current to target orientation."""
+        r_cur = cls._rpy_to_matrix(current_rpy_deg)
+        r_tgt = cls._rpy_to_matrix(target_rpy_deg)
+        # R_err = R_tgt @ R_cur^T
+        r_err = tuple(
+            tuple(sum(r_tgt[i][k] * r_cur[j][k] for k in range(3)) for j in range(3))
+            for i in range(3)
+        )
+        trace = r_err[0][0] + r_err[1][1] + r_err[2][2]
+        cos_theta = max(-1.0, min(1.0, 0.5 * (trace - 1.0)))
+        theta = math.acos(cos_theta)
+        if theta < 1e-6:
+            return (0.0, 0.0, 0.0)
+        if theta < 1e-3:
+            scale = 0.5
+        else:
+            sin_theta = math.sin(theta)
+            if abs(sin_theta) < 1e-6:
+                return (0.0, 0.0, 0.0)
+            scale = theta / (2.0 * sin_theta)
+        wx = (r_err[2][1] - r_err[1][2]) * scale
+        wy = (r_err[0][2] - r_err[2][0]) * scale
+        wz = (r_err[1][0] - r_err[0][1]) * scale
+        return (math.degrees(wx), math.degrees(wy), math.degrees(wz))
+
     def _make_action(
         self,
         delta_cm: tuple[float, float, float],
@@ -1291,11 +1350,17 @@ class ManiSkillBackend:
         # apply a bounded proportional gain so each control step tracks the commanded waypoint cleanly,
         # while keeping downward (-Z) motion near the tabletop gentle to avoid impact force spikes.
         pos_gain = 2.8
+        rot_gain = 2.6
         pos = []
         for axis, value in enumerate(delta_cm):
             gain = 1.0 if (axis == 2 and float(value) < 0.0 and self.ee_pos_cm[2] < 7.0) else pos_gain
             pos.append(max(-1.0, min(1.0, (float(value) / 10.0) * gain)))
-        rotation = [max(-1.0, min(1.0, math.radians(self._wrap_angle_deg(value)) / 0.1)) for value in rpy_delta_deg]
+        # ManiSkill PDEEPoseController root_aligned_body_rotation applies the inverse sign on delta_rot
+        # relative to right-handed base-frame RPY; negate base-frame axis-angle delta so +yaw increases yaw.
+        rotation = [
+            max(-1.0, min(1.0, (-math.radians(self._wrap_angle_deg(value)) / 0.1) * rot_gain))
+            for value in rpy_delta_deg
+        ]
         values = pos + rotation + [max(-1.0, min(1.0, float(gripper)))]
         try:
             import numpy as np
@@ -1351,7 +1416,8 @@ class ManiSkillBackend:
         target_rpy = control.get("rpyDeg")
         rpy_delta = (0.0, 0.0, 0.0)
         if isinstance(target_rpy, (tuple, list)) and len(target_rpy) >= 3:
-            rpy_delta = tuple(self._wrap_angle_deg(float(target_rpy[index]) - self.ee_rpy_deg[index]) for index in range(3))
+            desired = (float(target_rpy[0]), float(target_rpy[1]), float(target_rpy[2]))
+            rpy_delta = self._base_rot_delta_deg(self.ee_rpy_deg, desired)
         advanced = self._step_action(delta, gripper, rpy_delta)
         return advanced
 
@@ -1359,30 +1425,20 @@ class ManiSkillBackend:
         control = control or {}
         grip = -1.0 if control.get("gripper") == "hold" or self.grasped else 1.0
         target_rpy = control.get("rpyDeg")
-        roll_delta = pitch_delta = 0.0
         if isinstance(target_rpy, (tuple, list)) and len(target_rpy) >= 2:
-            roll_delta = self._wrap_angle_deg(float(target_rpy[0]) - self.ee_rpy_deg[0])
-            pitch_delta = self._wrap_angle_deg(float(target_rpy[1]) - self.ee_rpy_deg[1])
-        return self._step_action((0.0, 0.0, 0.0), grip, (roll_delta, pitch_delta, float(yaw_delta_deg)))
+            desired_roll, desired_pitch = float(target_rpy[0]), float(target_rpy[1])
+        else:
+            desired_roll, desired_pitch = self.ee_rpy_deg[0], self.ee_rpy_deg[1]
+        desired_yaw = self._wrap_angle_deg(self.ee_rpy_deg[2] + float(yaw_delta_deg))
+        base_delta = self._base_rot_delta_deg(self.ee_rpy_deg, (desired_roll, desired_pitch, desired_yaw))
+        return self._step_action((0.0, 0.0, 0.0), grip, base_delta)
 
     def orient_tcp(self, rpy_deg: tuple[float, float, float], control: dict[str, Any] | None = None) -> bool:
-        current = self.ee_rpy_deg
-        current_position = self.ee_pos_cm
-        delta = tuple(math.radians(float(rpy_deg[index]) - current[index]) / 0.1 for index in range(3))
-        if not self.clock.step_control():
-            return False
-        try:
-            import numpy as np
-        except ImportError as error:
-            raise RuntimeError("numpy is required by the ManiSkill action adapter") from error
-        grip = -1.0 if (control or {}).get("gripper") == "hold" or self.grasped else 1.0
-        action = np.asarray([0.0, 0.0, 0.0, *delta, grip], dtype=np.float32)
-        self._last_obs, _reward, terminated, truncated, self._last_info = self.env.step(action)
-        self._refresh_robot_state()
-        self.ee_vel_cm_s = tuple((self.ee_pos_cm[index] - current_position[index]) * self.clock.control_hz for index in range(3))
-        if terminated or truncated:
-            self.clock._seal("terminated" if terminated else "truncated")
-        return True
+        control = control or {}
+        grip = -1.0 if control.get("gripper") == "hold" or self.grasped else 1.0
+        desired = (float(rpy_deg[0]), float(rpy_deg[1]), float(rpy_deg[2]))
+        base_delta = self._base_rot_delta_deg(self.ee_rpy_deg, desired)
+        return self._step_action((0.0, 0.0, 0.0), grip, base_delta)
 
     def contact_force_at(self, z_cm: float) -> float:
         return 0.0 if self.contact_force_n is None else float(self.contact_force_n)

@@ -1524,5 +1524,57 @@ class GatewayBufferTests(unittest.TestCase):
         )
         self.assertIsNone(cal_none.build_local_heightmap((0.0, 0.0, 10.0)))
 
+    def test_base_rot_delta_and_holding_force_tare_and_clearance(self):
+        # 1) Pure yaw change at inverted roll=180, yaw=90 produces pure base wz with zero wx/wy.
+        wx, wy, wz = ManiSkillBackend._base_rot_delta_deg((180.0, 0.0, 90.0), (180.0, 0.0, 105.0))
+        self.assertAlmostEqual(wx, 0.0, places=4)
+        self.assertAlmostEqual(wy, 0.0, places=4)
+        self.assertAlmostEqual(wz, 15.0, places=4)
+
+        # 2) Holding static residual (4N asymmetric squeeze) is tared to FREE; new 10N bump triggers SOFT_TOUCH.
+        backend = ManiSkillBackend.__new__(ManiSkillBackend)
+        backend.observation_mode = "sensors"
+        backend.task = "StackCube-v1"
+        backend.clock = SimulationClock(mode="paused")
+        backend.ee_pos_cm = (0.0, 0.0, 14.0)
+        backend.ee_rpy_deg = (180.0, 0.0, 90.0)
+        backend.ee_vel_cm_s = (0.0, 0.0, 0.0)
+        backend.grip_width_cm = 4.0
+        backend.grasped = True
+        backend.min_joint_margin_deg = 25.0
+        backend._last_obs = {}
+        backend._observations = {}
+        backend._next_observation_id = 0
+        backend._episode_id = "ep-tare"
+        backend._hold_finger_residual_vec_n = None
+        forces_state = {"f": [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, -16.0, 0.0]]}
+
+        class FakeRobot:
+            links_map = {"panda_hand": 0, "panda_leftfinger": 1, "panda_rightfinger": 2}
+            def get_net_contact_forces(self, _names):
+                return forces_state["f"]
+            def get_qpos(self):
+                return [0.0] * 7 + [0.02, 0.02]
+
+        class FakeAgent:
+            robot = FakeRobot()
+            tcp = None
+
+        class FakeEnv:
+            agent = FakeAgent()
+
+        backend.env = FakeEnv()
+        obs_free = backend.capture_observation()
+        self.assertAlmostEqual(backend.contact_force_n, 0.0, places=4)
+        self.assertEqual(obs_free["sensor"]["contactState"], "FREE")
+        self.assertIsNone(obs_free["sensor"]["tcpClearanceCm"])
+
+        # Add 10N bottom impact while holding -> must trigger SOFT_TOUCH.
+        forces_state["f"] = [[0.0, 0.0, 0.0], [0.0, 20.0, 5.0], [0.0, -16.0, 5.0]]
+        obs_hit = backend.capture_observation()
+        self.assertAlmostEqual(backend.contact_force_n, 10.0, places=4)
+        self.assertEqual(obs_hit["sensor"]["contactState"], "SOFT_TOUCH")
+        self.assertEqual(obs_hit["sensor"]["contactDir"], "bottom")
+
 if __name__ == "__main__":
     unittest.main()

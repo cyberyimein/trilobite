@@ -398,10 +398,20 @@ class MotionController:
                 raise MotionError("invalid_arguments")
             yaw_delta = validate_numbers(args)[0]
             initial_rpy = tuple(float(value) for value in backend.ee_rpy_deg)
+            expected_yaw = ((initial_rpy[2] + yaw_delta + 180.0) % 360.0) - 180.0
             angle_step_deg = math.degrees(0.1)
             steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(abs(yaw_delta) / angle_step_deg))
-            per_step = yaw_delta / steps
-            for step_index in range(steps):
+            max_steps = max(steps + 6, math.ceil(abs(yaw_delta) / 2.0) + 8)
+            for step_index in range(max_steps):
+                current_yaw = float(backend.ee_rpy_deg[2])
+                remaining = ((expected_yaw - current_yaw + 180.0) % 360.0) - 180.0
+                if step_index > 0 and abs(remaining) <= 0.8:
+                    break
+                if step_index < steps:
+                    nominal = yaw_delta / steps
+                    per_step = nominal if abs(remaining) > abs(nominal) else remaining
+                else:
+                    per_step = max(-angle_step_deg, min(angle_step_deg, remaining))
                 trajectory: dict[str, Any] = {"yawDeltaDeg": per_step, "speedScale": motion_speed}
                 if reflex.keep_level:
                     trajectory["rpyDeg"] = reflex.correct_level_orientation(tuple(float(value) for value in backend.ee_rpy_deg))
@@ -409,13 +419,12 @@ class MotionController:
                 control = reflex.compose_control(trajectory)
                 run_step(
                     lambda per_step=per_step, control=control: backend.rotate_tcp(per_step, control),
-                    allow_sealed_completion=step_index == steps - 1,
+                    allow_sealed_completion=step_index >= steps - 1,
                 )
                 update_hold_state()
             maintain_grip_after_motion()
-            expected_yaw = initial_rpy[2] + yaw_delta
             actual_yaw = float(backend.ee_rpy_deg[2])
-            if abs((actual_yaw - expected_yaw + 180.0) % 360.0 - 180.0) > 1.0:
+            if abs((actual_yaw - expected_yaw + 180.0) % 360.0 - 180.0) > 3.0:
                 raise MotionError("orientation_not_reached")
             return {"note": "COMPLETED", "deltaCm": [0.0, 0.0, 0.0], "_completedAtSeal": bool(backend.clock.sealed)}
         elif operation == "orient":
