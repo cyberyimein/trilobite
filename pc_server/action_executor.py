@@ -8,6 +8,7 @@ import uuid
 import threading
 from typing import Any
 
+from .contact import estimate_contact
 from .maniskill_env import MockSimBackend, SimBackend
 from .motion_controller import MotionController, MotionError
 from .reflex_engine import HoldState, ReflexEngine
@@ -427,10 +428,13 @@ class ActionExecutor:
             except (MotionError, ValueError, RuntimeError, TypeError) as error:
                 reason = error.reason if isinstance(error, MotionError) else str(error)
                 status = "CANCELLED" if reason == "preempted" else "FAILED"
+                if str(command.get("op", "")) in MOTION_OPERATIONS:
+                    self.last_touch_threshold_n = None
+                    self.last_contact_stop_active = False
                 if self.reflex.locked:
                     self._record_post_lock_observation()
                 else:
-                    self.last_observation = self.backend.capture_observation()
+                    self.last_observation = self._freeze_observation(self.backend.capture_observation())
                 receipt = self._store_receipt(
                     key, signature, command, status, reason,
                     actionObservationId=command["observationId"],
@@ -465,21 +469,15 @@ class ActionExecutor:
                 )
                 self._cancel_queued_dependents(action_id)
                 return receipt
-            self.last_observation = self.backend.capture_observation()
             op_name = str(command.get("op", ""))
             if op_name == "descend":
-                cmd_args = command.get("args") or []
-                req_touch = self.reflex.touch_stop_n
-                if isinstance(cmd_args, list) and len(cmd_args) >= 2:
-                    try:
-                        req_touch = min(req_touch, float(cmd_args[1]))
-                    except (TypeError, ValueError):
-                        pass
-                self.last_touch_threshold_n = req_touch
+                eff_touch = result.get("_effectiveTouchStopN")
+                self.last_touch_threshold_n = float(eff_touch) if isinstance(eff_touch, (int, float)) else self.reflex.touch_stop_n
                 self.last_contact_stop_active = result.get("note") == "CONTACT_STOP"
             elif op_name in MOTION_OPERATIONS:
                 self.last_touch_threshold_n = None
                 self.last_contact_stop_active = False
+            self.last_observation = self._freeze_observation(self.backend.capture_observation())
             return self._store_receipt(
                 key,
                 signature,
@@ -493,7 +491,7 @@ class ActionExecutor:
                 validForMs=min(valid_for_ms, self._max_validity_for_op(str(command.get("op", "")))),
                 completionObservationId=self.last_observation["observationId"],
                 observationId=self.last_observation["observationId"],
-                **{key: value for key, value in result.items() if key not in {"note", "_completedAtSeal", "_readOnly"}},
+                **{key: value for key, value in result.items() if key not in {"note", "_completedAtSeal", "_readOnly", "_effectiveTouchStopN"}},
             )
 
     def _cancel_queued_dependents(self, failed_action_id: int) -> None:
@@ -532,14 +530,7 @@ class ActionExecutor:
 
     def capture_observation(self) -> dict[str, Any]:
         with self._lock:
-            observation = self.backend.capture_observation()
-            if isinstance(observation, dict):
-                observation["_snapshotEpoch"] = self.active_epoch
-                observation["_snapshotGoalId"] = self.active_goal_id or ""
-                observation["_snapshotHoldState"] = self.reflex.hold_state.value
-                observation["_snapshotHoldProfile"] = self.reflex.hold_profile
-                observation["_snapshotLocked"] = bool(self.reflex.locked)
-                observation["_snapshotLockId"] = self.reflex.lock_id
+            observation = self._freeze_observation(self.backend.capture_observation())
             self.last_observation = observation
             if self.reflex.locked and self.reflex.lock_id is not None:
                 self._post_lock_id = self.reflex.lock_id
@@ -1043,8 +1034,52 @@ class ActionExecutor:
                 self._record_post_lock_observation()
             return event
 
+    def effective_touch_stop_n(self) -> float:
+        """Single source of truth for the currently active touch-stop threshold."""
+        if self.last_touch_threshold_n is not None:
+            return min(self.reflex.touch_stop_n, float(self.last_touch_threshold_n))
+        return float(self.reflex.touch_stop_n)
+
+    def _freeze_observation(self, observation: dict[str, Any]) -> dict[str, Any]:
+        """Freeze epoch, reflex, and contact estimation onto an observation snapshot immutably."""
+        if not isinstance(observation, dict):
+            return observation
+        observation["_snapshotEpoch"] = self.active_epoch
+        observation["_snapshotGoalId"] = self.active_goal_id or ""
+        observation["_snapshotHoldState"] = self.reflex.hold_state.value
+        observation["_snapshotHoldProfile"] = self.reflex.hold_profile
+        observation["_snapshotLocked"] = bool(self.reflex.locked)
+        observation["_snapshotLockId"] = self.reflex.lock_id
+        observation["_snapshotContactStopActive"] = bool(self.last_contact_stop_active)
+        eff_touch = self.effective_touch_stop_n()
+        eff_force = float(self.reflex.force_stop_n)
+        observation["_snapshotEffectiveTouchStopN"] = eff_touch
+        observation["_snapshotEffectiveForceStopN"] = eff_force
+        raw_summary = observation.get("rawSummary") if isinstance(observation.get("rawSummary"), dict) else {}
+        sensor = observation.get("sensor") if isinstance(observation.get("sensor"), dict) else {}
+        raw_force = raw_summary.get("contactForceN")
+        raw_vec = raw_summary.get("contactForceVectorN")
+        default_surface = str(sensor.get("contactSurface", "none")) if sensor.get("contactSurface") not in {None, "unknown"} else "none"
+        contact = estimate_contact(
+            raw_force,
+            raw_vec,
+            touch_stop_n=eff_touch,
+            force_stop_n=eff_force,
+            default_surface=default_surface,
+        )
+        observation["_snapshotContactState"] = contact["contactState"]
+        observation["_snapshotContactForceN"] = contact["contactForceN"]
+        observation["_snapshotContactDir"] = contact["contactDir"]
+        observation["_snapshotContactSurface"] = contact["contactSurface"]
+        if isinstance(observation.get("sensor"), dict):
+            observation["sensor"]["contactState"] = contact["contactState"]
+            observation["sensor"]["contactForceN"] = contact["contactForceN"]
+            observation["sensor"]["contactDir"] = contact["contactDir"]
+            observation["sensor"]["contactSurface"] = contact["contactSurface"]
+        return observation
+
     def _record_post_lock_observation(self) -> None:
-        observation = self.backend.capture_observation()
+        observation = self._freeze_observation(self.backend.capture_observation())
         self.last_observation = observation
         self._post_lock_id = self.reflex.lock_id
         self._post_lock_observation_id = observation["observationId"]

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 from .reflex_engine import HOLD_PROFILE_BOUNDS
+from .contact import estimate_contact
 from .simulation_clock import SimulationClock
 
 
@@ -413,6 +414,11 @@ class MockSimBackend:
                 grid.append(None if value is None else round(value, 3))
         outer_valid = [grid[i] for i in (0, 1, 2, 3, 5, 6, 7, 8) if grid[i] is not None]
         obj_relief = round(float(statistics.median(outer_valid)) - center_depth, 3) if center_depth is not None and outer_valid else None
+        contact_info = estimate_contact(
+            self.contact_force_n,
+            [0.0, 0.0, self.contact_force_n],
+            default_surface="table",
+        )
         sensor = {
             "eePosCm": [round(value, 4) for value in self.ee_pos_cm],
             "eeRpyDeg": [round(value, 3) for value in self.ee_rpy_deg],
@@ -424,9 +430,10 @@ class MockSimBackend:
             "holdStateSource": "estimated",
             "holdProfile": "normal" if self._estimated_grasped() else "off",
             "gripWidthCm": round(self.grip_width_cm, 3),
-            "contactState": "SOFT_TOUCH" if self.contact_force_n >= 2.5 else "FREE",
-            "contactDir": "bottom" if self.contact_force_n >= 2.5 else "none",
-            "contactSurface": "table" if self.contact_force_n >= 2.5 else "none",
+            "contactState": contact_info["contactState"],
+            "contactForceN": contact_info["contactForceN"],
+            "contactDir": contact_info["contactDir"],
+            "contactSurface": contact_info["contactSurface"],
             "minJointMarginDeg": self.min_joint_margin_deg,
         }
         observation: dict[str, Any] = {
@@ -1224,21 +1231,11 @@ class ManiSkillBackend:
                         depth_sampler=depth_sampler,
                         calibration_version=f"{self.task}:{camera_name}",
                     )
-        contact_state = (
-            "unknown"
-            if self.contact_force_n is None
-            else ("HARD_CONTACT" if self.contact_force_n >= 15.0 else ("SOFT_TOUCH" if self.contact_force_n >= 2.5 else "FREE"))
+        contact_info = estimate_contact(
+            self.contact_force_n,
+            self.contact_force_vector_n,
+            default_surface="none",
         )
-        contact_dir = "none"
-        if contact_state in {"SOFT_TOUCH", "HARD_CONTACT"} and self.contact_force_vector_n is not None:
-            fx, fy, fz = self.contact_force_vector_n
-            ax, ay, az = abs(fx), abs(fy), abs(fz)
-            if az >= ax and az >= ay:
-                contact_dir = "bottom" if fz >= 0 else "top"
-            elif ax >= ay:
-                contact_dir = "front" if fx < 0 else "back"
-            else:
-                contact_dir = "left" if fy < 0 else "right"
         sensor = {
             "eePosCm": position_cm,
             "eeRpyDeg": list(self.ee_rpy_deg),
@@ -1253,9 +1250,10 @@ class ManiSkillBackend:
             "holdStateSource": "oracle" if self.observation_mode == "oracle" else "estimated",
             "holdProfile": "normal" if self.grasped else "off",
             "gripWidthCm": self.grip_width_cm,
-            "contactState": contact_state,
-            "contactDir": contact_dir,
-            "contactSurface": "none",
+            "contactState": contact_info["contactState"],
+            "contactForceN": contact_info["contactForceN"],
+            "contactDir": contact_info["contactDir"],
+            "contactSurface": contact_info["contactSurface"],
             "minJointMarginDeg": self.min_joint_margin_deg,
         }
         if camera_calibration is not None and self.observation_mode != "vision":

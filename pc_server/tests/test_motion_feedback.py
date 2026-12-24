@@ -138,3 +138,72 @@ class MotionFeedbackTests(unittest.TestCase):
         result = self.motion.execute("align_pixel", [128, 128], self.backend, self.reflex,
                                      self.backend.capture_observation())
         self.assertNotIn("measurement", result)
+
+    def test_contact_estimator_boundaries_and_missing_force(self):
+        from pc_server.contact import CONTACT_DIRS, CONTACT_STATES, estimate_contact
+
+        cases = [
+            (2.5, 1.8, 1.79, "FREE"),
+            (2.5, 1.8, 1.80, "SOFT_TOUCH"),
+            (2.5, 1.8, 1.81, "SOFT_TOUCH"),
+            (2.5, 3.0, 2.50, "SOFT_TOUCH"),
+            (2.5, 1.8, 15.00, "HARD_CONTACT"),
+            (2.5, 1.8, None, "unknown"),
+        ]
+        for default_t, action_t, force, expected in cases:
+            eff_t = min(default_t, action_t)
+            out = estimate_contact(force, (0.0, 0.0, force or 0.0), touch_stop_n=eff_t, force_stop_n=15.0)
+            self.assertEqual(out["contactState"], expected, f"case={(default_t, action_t, force)}")
+            self.assertIn(out["contactState"], CONTACT_STATES)
+            self.assertIn(out["contactDir"], CONTACT_DIRS)
+
+    def test_immutable_observation_snapshot_and_publisher_ssot_invariants(self):
+        from pc_server.action_executor import ActionExecutor
+        from pc_server.server import LatestFrameBuffer, TelemetryPublisher, build_telemetry_message
+
+        class LightTouchBackend(MockSimBackend):
+            def move_tcp(self, target_cm, control=None):
+                ok = super().move_tcp(target_cm, control)
+                if self.ee_pos_cm[2] <= 7.0:
+                    self.contact_force_n = 1.85
+                    self.contact_force_vector_n = (0.0, 0.0, 1.85)
+                return ok
+
+        backend = LightTouchBackend()
+        executor = ActionExecutor(backend)
+        ep = executor.reset("ssot-invariants")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 7.5)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 5.0, "touchStopN": 2.5})
+        executor.heartbeat()
+        rcpt = executor.submit_opcode({
+            "episodeId": ep, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 1,
+            "observationId": executor.last_observation["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "descend", "args": [-1.0, 1.8],
+        })
+        self.assertEqual(rcpt["note"], "CONTACT_STOP")
+        frozen_obs = executor.last_observation
+
+        # 1) Publisher signature, frozen observation sensor, and built telemetry all agree on SOFT_TOUCH.
+        pub = TelemetryPublisher(executor, LatestFrameBuffer())
+        self.assertEqual(pub._state_signature()[5], "SOFT_TOUCH")
+        self.assertEqual(frozen_obs["sensor"]["contactState"], "SOFT_TOUCH")
+        msg_before = build_telemetry_message(executor, frozen_obs)
+        self.assertEqual(msg_before["sensor"]["contactState"], "SOFT_TOUCH")
+        self.assertIn("contact_stop", msg_before["sensor"]["signals"])
+
+        # 2) Switching goal mutates executor thresholds, but re-reading the historical observation is immutable.
+        executor.sync_goal("g2", ep, 2, 2, "g2", {"maxStepCm": 5.0, "touchStopN": 2.5})
+        msg_after = build_telemetry_message(executor, frozen_obs)
+        self.assertEqual(msg_after["sensor"]["contactState"], "SOFT_TOUCH")
+        self.assertAlmostEqual(msg_after["sensor"]["contactForceN"], 1.85, places=2)
+        self.assertIn("contact_stop", msg_after["sensor"]["signals"])
+
+        # 3) Missing force in a historical observation must stay unknown even if live backend force is 16N.
+        backend.contact_force_n = 16.0
+        missing_obs = {
+            "episodeId": ep, "observationId": 99, "captureMonoMs": 5000.0, "physicsStep": 5,
+            "sensor": {"eePosCm": [0, 0, 10]}, "rawSummary": {"source": "mock_sensor"},
+        }
+        msg_missing = build_telemetry_message(executor, missing_obs)
+        self.assertEqual(msg_missing["sensor"]["contactState"], "unknown")
+        self.assertEqual(msg_missing["sensor"]["contactForceN"], "unknown")

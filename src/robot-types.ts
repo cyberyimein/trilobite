@@ -10,7 +10,7 @@ export type HoldState =
   | 'EMPTY'
   | 'LOST'
   | 'unknown'
-export type ContactState = 'FREE' | 'SOFT_TOUCH' | 'SIDE_BRUSH' | 'BLOCKED' | 'COLLISION' | 'unknown'
+export type ContactState = 'FREE' | 'SOFT_TOUCH' | 'HARD_CONTACT' | 'SIDE_BRUSH' | 'BLOCKED' | 'COLLISION' | 'unknown'
 export type GoalKind =
   | 'APPROACH'
   | 'ALIGN'
@@ -95,7 +95,7 @@ export type SensorPacket = {
   gripWidthCm?: number | 'unknown'
   contactState?: ContactState
   contactForceN?: number | 'unknown'
-  contactDir?: 'none' | 'bottom' | 'left' | 'right' | 'front' | 'back' | 'unknown'
+  contactDir?: 'none' | 'bottom' | 'top' | 'left' | 'right' | 'front' | 'back' | 'unknown'
   contactSurface?: 'none' | 'table' | 'object' | 'obstacle' | 'unknown'
   activeReflexes?: string[] | 'unknown'
   wsWarn?: string | 'none' | 'unknown'

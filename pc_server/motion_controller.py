@@ -601,6 +601,8 @@ class MotionController:
             "deltaCm": measured_delta(),
             "_completedAtSeal": bool(backend.clock.sealed),
         }
+        if operation == "descend":
+            output["_effectiveTouchStopN"] = float(threshold)
         if measurement_payload is not None and getattr(backend, "observation_mode", None) != "vision":
             output["measurement"] = measurement_payload
         return output

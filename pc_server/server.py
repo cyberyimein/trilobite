@@ -22,6 +22,7 @@ except ImportError:
     _FastAPIWebSocket = Any  # type: ignore[misc,assignment]
 
 from .action_executor import ActionExecutor, TERMINAL_STATUSES
+from .contact import estimate_contact
 from .maniskill_env import ManiSkillBackend, MockSimBackend
 from .simulation_clock import SimulationClock
 
@@ -70,19 +71,16 @@ class TelemetryPublisher:
 
     def _state_signature(self) -> tuple[Any, ...]:
         service = self.executor
-        force = getattr(service.backend, "contact_force_n", None)
-        try:
-            contact_force = None if force is None else float(force)
-        except (TypeError, ValueError):
-            contact_force = None
         if service.reflex.locked:
             contact_state = "COLLISION"
-        elif contact_force is None:
-            contact_state = "unknown"
-        elif contact_force >= service.reflex.touch_stop_n:
-            contact_state = "SOFT_TOUCH"
         else:
-            contact_state = "FREE"
+            contact_info = estimate_contact(
+                getattr(service.backend, "contact_force_n", None),
+                getattr(service.backend, "contact_force_vector_n", None),
+                touch_stop_n=service.effective_touch_stop_n(),
+                force_stop_n=service.reflex.force_stop_n,
+            )
+            contact_state = contact_info["contactState"]
         return (
             service.episode_id,
             service.active_epoch,
@@ -407,54 +405,46 @@ def build_telemetry_message(
         obj_relief = "unknown"
     if executor.active_constraints.get("keepLevel") and "KEEP_LEVEL" not in active_reflexes:
         active_reflexes.append("KEEP_LEVEL")
-    # Single source of truth for discrete contactState/contactDir derived from continuous force
-    # and the active reflex thresholds (never hardcoded magic thresholds diverging from descend).
-    raw_summary = wire.get("rawSummary") if isinstance(wire.get("rawSummary"), dict) else {}
-    raw_force = raw_summary.get("contactForceN")
-    if raw_force is None:
-        raw_force = getattr(executor.backend, "contact_force_n", None)
-    raw_force_vec = raw_summary.get("contactForceVectorN")
-    if raw_force_vec is None:
-        raw_force_vec = getattr(executor.backend, "contact_force_vector_n", None)
-    effective_touch_n = executor.reflex.touch_stop_n
-    if executor.last_touch_threshold_n is not None:
-        effective_touch_n = min(effective_touch_n, float(executor.last_touch_threshold_n))
+    # Read immutable contact state frozen onto the observation snapshot. Never fall back to live
+    # backend force or mutable executor thresholds when formatting a historical observation.
+    obs_dict = observation if isinstance(observation, dict) else {}
     if mode == "vision":
-        derived_contact_state = "unknown"
-        derived_contact_force: Any = "unknown"
-        derived_contact_dir = "unknown"
-    elif isinstance(raw_force, (int, float)) and math.isfinite(float(raw_force)):
-        force_val = float(raw_force)
-        derived_contact_force = round(force_val, 2)
-        if force_val >= executor.reflex.force_stop_n:
-            derived_contact_state = "HARD_CONTACT"
-        elif force_val >= effective_touch_n:
-            derived_contact_state = "SOFT_TOUCH"
-        else:
-            derived_contact_state = "FREE"
-        if derived_contact_state in {"SOFT_TOUCH", "HARD_CONTACT"} and isinstance(raw_force_vec, (list, tuple)) and len(raw_force_vec) >= 3:
-            fx, fy, fz = float(raw_force_vec[0]), float(raw_force_vec[1]), float(raw_force_vec[2])
-            ax, ay, az = abs(fx), abs(fy), abs(fz)
-            if az >= ax and az >= ay:
-                derived_contact_dir = "bottom" if fz >= 0 else "top"
-            elif ax >= ay:
-                derived_contact_dir = "front" if fx < 0 else "back"
-            else:
-                derived_contact_dir = "left" if fy < 0 else "right"
-        else:
-            derived_contact_dir = sensor.get("contactDir", "none") if derived_contact_state != "FREE" else "none"
+        snap_contact_state = "unknown"
+        snap_contact_force: Any = "unknown"
+        snap_contact_dir = "unknown"
+        snap_contact_surface = "unknown"
+        snap_contact_stop = False
+    elif "_snapshotContactState" in obs_dict:
+        snap_contact_state = str(obs_dict["_snapshotContactState"])
+        raw_snap_force = obs_dict.get("_snapshotContactForceN")
+        snap_contact_force = "unknown" if raw_snap_force is None else raw_snap_force
+        snap_contact_dir = str(obs_dict.get("_snapshotContactDir", "unknown"))
+        snap_contact_surface = str(obs_dict.get("_snapshotContactSurface", sensor.get("contactSurface", "unknown")))
+        snap_contact_stop = bool(obs_dict.get("_snapshotContactStopActive", False))
     else:
-        derived_contact_state = sensor.get("contactState", "unknown")
-        derived_contact_force = "unknown"
-        derived_contact_dir = sensor.get("contactDir", "unknown")
-    if mode != "vision" and getattr(executor, "last_contact_stop_active", False) and "contact_stop" not in signals:
+        # Unfrozen observation (e.g., direct unit-test dict): compute strictly from this observation's
+        # own rawSummary using reflex defaults; missing force strictly yields unknown.
+        raw_summary = wire.get("rawSummary") if isinstance(wire.get("rawSummary"), dict) else {}
+        contact_info = estimate_contact(
+            raw_summary.get("contactForceN"),
+            raw_summary.get("contactForceVectorN"),
+            touch_stop_n=executor.reflex.touch_stop_n,
+            force_stop_n=executor.reflex.force_stop_n,
+        )
+        snap_contact_state = contact_info["contactState"]
+        snap_contact_force = "unknown" if contact_info["contactForceN"] is None else contact_info["contactForceN"]
+        snap_contact_dir = contact_info["contactDir"]
+        snap_contact_surface = contact_info["contactSurface"]
+        snap_contact_stop = False
+    if mode != "vision" and snap_contact_stop and "contact_stop" not in signals:
         signals.append("contact_stop")
     sensor.update({
         "holdState": "unknown" if mode == "vision" else hold_state,
         "holdProfile": "unknown" if mode == "vision" else hold_profile,
-        "contactState": derived_contact_state,
-        "contactForceN": derived_contact_force,
-        "contactDir": derived_contact_dir,
+        "contactState": snap_contact_state,
+        "contactForceN": snap_contact_force,
+        "contactDir": snap_contact_dir,
+        "contactSurface": snap_contact_surface,
         "reflexLocked": locked,
         "lockId": lock_id,
         "forceCalibrationVerified": executor.reflex.force_calibration_verified,
