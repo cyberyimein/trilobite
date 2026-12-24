@@ -179,6 +179,8 @@ export type ExploreResult = {
 export type ExploreSummaryPayload = {
   sessionId: string
   episodeId?: string
+  readiness?: 'COMPLETE' | 'INCOMPLETE'
+  unresolved?: string[]
   observations?: Array<{ object: string; measurementId: number; posCm?: Vec3; frame?: string }>
   viewpoints?: Array<{ observationId: number; actionId?: number; actualYawDeltaDeg?: number; purpose: string }>
   inferences?: string[]

@@ -76,6 +76,8 @@ class ExploreSession:
     started_mono_ms: float
     start_obs_id: int
     start_point: TrajectoryPoint
+    current_obs: dict[str, Any] | None = None
+    current_obs_id: int = 0
     trajectory: list[TrajectoryPoint] = field(default_factory=list)
     measurements: dict[int, dict[str, Any]] = field(default_factory=dict)
     action_records: dict[int, dict[str, Any]] = field(default_factory=dict)
@@ -230,6 +232,8 @@ class ExploreSessionManager:
             started_mono_ms=now_ms,
             start_obs_id=int(hd_obs.get("observationId", 0)),
             start_point=start_pt,
+            current_obs=hd_obs,
+            current_obs_id=int(hd_obs.get("observationId", 0)),
             trajectory=[start_pt],
         )
         self.state = "EXPLORING"
@@ -535,10 +539,15 @@ class ExploreSessionManager:
                     entry["tcpPosCm"] = act_ref["tcpPosCm"]
             verified_viewpoints.append(entry)
 
+        readiness_raw = str(payload.get("readiness") or "").upper()
+        readiness = readiness_raw if readiness_raw in {"COMPLETE", "INCOMPLETE"} else None
+        unresolved = [str(x)[:120] for x in (payload.get("unresolved") or [])[:8]]
         summary_record = {
             "episodeId": session.episode_id,
             "sessionId": session.session_id,
             "objective": session.objective,
+            **({"readiness": readiness} if readiness else {}),
+            **({"unresolved": unresolved} if unresolved else {}),
             "observations": verified_obs,
             "rejectedObservations": rejected_obs,
             "viewpoints": verified_viewpoints,

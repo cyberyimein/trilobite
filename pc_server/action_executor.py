@@ -1284,25 +1284,43 @@ class ActionExecutor:
                     "status": "FAILED",
                     "note": "opcode_forbidden_in_explore",
                 }
-            if int(observation_id) < session.start_obs_id:
+            def _stale_with_fresh_hd(note_reason: str) -> dict[str, Any]:
+                fresh_obs = self._capture_with_size(EXPLORE_IMAGE_SIZE)
+                session.current_obs = fresh_obs
+                session.current_obs_id = int(fresh_obs.get("observationId", 0))
                 return {
                     "type": "explore_action_ack",
                     "sessionId": str(session_id),
-                    "actionId": action_id,
+                    "episodeId": session.episode_id,
+                    "epoch": session.epoch,
+                    "actionId": int(action_id),
+                    "op": op_name,
                     "status": "STALE",
-                    "note": "pre_explore_observation_rejected",
+                    "note": note_reason,
+                    "state": self.explore.state,
+                    "observationId": session.current_obs_id,
+                    "observation": fresh_obs,
                 }
-            obs = self.backend.get_observation(int(observation_id))
+
+            if int(observation_id) < session.start_obs_id:
+                return _stale_with_fresh_hd("pre_explore_observation_rejected")
+            obs: dict[str, Any] | None = None
+            if session.current_obs is not None and int(observation_id) == session.current_obs_id:
+                obs = session.current_obs
+            if obs is None:
+                obs = self.backend.get_observation(int(observation_id))
             if obs is None and self.last_observation is not None and self.last_observation.get("observationId") == int(observation_id):
                 obs = self.last_observation
             if obs is None:
-                return {
-                    "type": "explore_action_ack",
-                    "sessionId": str(session_id),
-                    "actionId": action_id,
-                    "status": "STALE",
-                    "note": "observation_unknown",
-                }
+                return _stale_with_fresh_hd("observation_unknown")
+            # Verify physical state has not changed since this HD observation was captured
+            if int(obs.get("physicsStep", -1)) != int(self.backend.clock.physics_steps):
+                return _stale_with_fresh_hd("physics_step_advanced")
+            # Physics is confirmed identical while Brain reasoned; pass a shallow copy with current
+            # captureMonoMs so MotionController's short wall-clock window does not falsely reject
+            # a physically fresh pinned HD frame after 15-25s of Brain inference.
+            exec_obs = dict(obs)
+            exec_obs["captureMonoMs"] = self.backend.clock.capture_mono_ms()
 
             is_motion = op_name in EXPLORE_MOTION_OPS
             if is_motion:
@@ -1346,7 +1364,7 @@ class ActionExecutor:
                     self.backend.orient_tcp = _wrap_mock(orig_ori_tcp)  # type: ignore[method-assign]
 
             try:
-                result = self.motion.execute(op_name, list(args), self.backend, self.reflex, obs)
+                result = self.motion.execute(op_name, list(args), self.backend, self.reflex, exec_obs)
                 status = "COMPLETED"
                 note = str(result.get("note", "COMPLETED"))
             except (MotionError, ValueError, RuntimeError, TypeError) as error:
@@ -1373,6 +1391,8 @@ class ActionExecutor:
                 self.spatial_memory.observe_motion_segment(prev_pos, cur_pos, holding=False)
 
             new_obs = self._capture_with_size(EXPLORE_IMAGE_SIZE)
+            session.current_obs = new_obs
+            session.current_obs_id = int(new_obs.get("observationId", 0))
             measurement = result.get("measurement")
             measurement_id: int | None = None
             if isinstance(measurement, dict):

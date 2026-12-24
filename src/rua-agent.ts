@@ -629,6 +629,10 @@ export class RuaAgent {
         }
         if (ack.measurement) collectedMeasurements.push(ack.measurement as unknown as Record<string, unknown>)
         collectedActions.push({ actionId, op: act.op, status: ack.status, note: ack.note, actualDeltaCm: ack.actualDeltaCm, actualYawDeltaDeg: ack.actualYawDeltaDeg, observationId: currentObsId })
+        if (ack.status === 'STALE') {
+          // Fresh HD observation is now loaded in currentObs/currentObsId; stop batch so Brain re-decides on the fresh frame.
+          break
+        }
         if (ack.state === 'RECOVERY_REQUIRED') {
           hitRecovery = true
           endReason = 'recovery_required'
@@ -665,7 +669,7 @@ export class RuaAgent {
       `Objective: ${objective}`,
       `PC verified measurements: ${JSON.stringify(collectedMeasurements)}`,
       `PC verified actions: ${JSON.stringify(collectedActions)}`,
-      'Return ONLY a JSON object with optional fields: {"observations":[{"object":"<name>","measurementId":<id>}],"viewpoints":[{"observationId":<id>,"actionId":<id>,"purpose":"..."}],"inferences":["..."],"experience":["..."],"nextSteps":["..."],"facts_patch":["key: value"],"spatial_memory_patch":{"upsert":[...]}}.',
+      'Return ONLY a JSON object with optional fields: {"readiness":"COMPLETE"|"INCOMPLETE","unresolved":["..."],"observations":[{"object":"<name>","measurementId":<id>}],"viewpoints":[{"observationId":<id>,"actionId":<id>,"purpose":"..."}],"inferences":["..."],"experience":["..."],"nextSteps":["..."],"facts_patch":["key: value"],"spatial_memory_patch":{"upsert":[...]}}. Explicitly assess whether all critical pre-grasp features (especially those at risk of occlusion after grasp) are verified before setting readiness="COMPLETE".',
     ].join('\n')
     try {
       const review = this.options.trace

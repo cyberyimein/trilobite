@@ -719,3 +719,59 @@ test('Brain EXPLORE session runs HD measure + motion, returns, summarizes, and r
   assert.equal(finalWakePrompt.includes('exploreSummaries'), true)
   assert.equal(finalWakePrompt.includes('hole_rim'), true)
 })
+
+test('Brain validator rejects lift goal missing zCm successCheck and repairs automatically', async () => {
+  const { Brain } = await import('../src/brain.ts')
+  let calls = 0
+  const brain = new Brain({
+    async chat() {
+      calls++
+      if (calls === 1) {
+        return {
+          content: JSON.stringify({
+            diagnosis: 'Grasp and lift peg.',
+            queue_op: 'REPLACE_ALL',
+            request_recovery: false,
+            goals: [{
+              goalId: 'G-lift-bad',
+              kind: 'GRASP',
+              objective: 'Grasp the peg and lift it clear of the table.',
+              visualAnchor: 'peg center',
+              constraints: { maxStepCm: 5, speedScale: 0.5, holdProfile: 'normal' },
+              successCriteria: 'Peg is held and lifted clear of the table.',
+              successChecks: [{ field: 'holdState', op: 'eq', value: 'HOLDING' }],
+              abortConditions: [],
+              timeoutMs: 10000,
+            }],
+          }),
+        }
+      }
+      return {
+        content: JSON.stringify({
+          diagnosis: 'Grasp and lift peg with zCm check.',
+          queue_op: 'REPLACE_ALL',
+          request_recovery: false,
+          goals: [{
+            goalId: 'G-lift-ok',
+            kind: 'GRASP',
+            objective: 'Grasp the peg and lift it clear of the table.',
+            visualAnchor: 'peg center',
+            constraints: { maxStepCm: 5, speedScale: 0.5, holdProfile: 'normal' },
+            successCriteria: 'Peg is held and lifted clear of the table.',
+            successChecks: [
+              { field: 'holdState', op: 'eq', value: 'HOLDING' },
+              { field: 'zCm', op: 'gte', value: 10 },
+            ],
+            abortConditions: [],
+            timeoutMs: 10000,
+          }],
+        }),
+      }
+    },
+  })
+  brain.reset('Test lift check consistency.', { episodeId: 'E-lift' })
+  const turn = await brain.plan({ episodeId: 'E-lift', epoch: 0, events: [{ code: 'TASK_START', priority: 'P2' }] })
+  assert.equal(calls, 2, 'validator should trigger repair when lift goal lacks zCm check')
+  assert.equal(turn.plan.goals[0].goalId, 'G-lift-ok')
+  assert.equal(turn.plan.goals[0].successChecks?.length, 2)
+})

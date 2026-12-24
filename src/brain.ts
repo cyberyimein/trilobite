@@ -234,6 +234,20 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal
     }
     approxTargetCm = value.approxTargetCm.map((coordinate, index) => boundedNumber(coordinate, 'approxTargetCm[' + index + ']', -100, 100)) as Goal['approxTargetCm']
   }
+  const checked = validateSuccessChecks(value.successChecks, goalId)
+  if (checked?.length) {
+    const checksHold = checked.some((c) => c.field === 'holdState' && c.value === 'HOLDING')
+    const checksZ = checked.some((c) => c.field === 'zCm')
+    const requiresLift = /\b(?:lift(?:ed|ing)?|raise(?:d|ing)?|elevat(?:e|ed|ing)|clear of the table|off the table|above the table)\b/i.test(
+      objective + ' ' + successCriteria,
+    )
+    if (checksHold && !checksZ && requiresLift) {
+      throw new Error(
+        `Invalid Brain response: goal ${goalId} objective/successCriteria requires lifting/raising the object, ` +
+          'so successChecks must also include {"field": "zCm", "op": "gte", "value": <number>} (or split GRASP and LIFT into separate goals).',
+      )
+    }
+  }
   return {
     goalId,
     epoch,
@@ -245,7 +259,7 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal
     ...(approachHint && { approachHint }),
     constraints: validateConstraints(value.constraints, goalId),
     successCriteria,
-    ...(validateSuccessChecks(value.successChecks, goalId) && { successChecks: validateSuccessChecks(value.successChecks, goalId) }),
+    ...(checked && { successChecks: checked }),
     abortConditions,
     timeoutMs,
   }
@@ -664,8 +678,12 @@ export class Brain {
           }))
       : []
     const strList = (val: unknown) => (Array.isArray(val) ? val.filter((x): x is string => typeof x === 'string') : [])
+    const rawReadiness = typeof parsed.readiness === 'string' ? parsed.readiness.toUpperCase() : undefined
+    const readiness = rawReadiness === 'COMPLETE' || rawReadiness === 'INCOMPLETE' ? rawReadiness : undefined
     return {
       summary: {
+        ...(readiness && { readiness }),
+        ...(strList(parsed.unresolved).length && { unresolved: strList(parsed.unresolved) }),
         observations,
         viewpoints,
         inferences: strList(parsed.inferences),

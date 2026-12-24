@@ -147,6 +147,35 @@ class ExploreSessionTests(unittest.TestCase):
         self.assertFalse(rej["ok"])
         self.assertEqual(rej["reason"], "gripper_not_empty")
 
+    def test_pinned_hd_observation_survives_telemetry_eviction_and_stale_refreshes_hd(self) -> None:
+        backend = MockSimBackend()
+        executor = ActionExecutor(backend)
+        ep = executor.reset("exp-pin", task="StackCube-v1")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 8.0})
+        executor.heartbeat()
+
+        start = executor.explore_start("req-pin", ep, 1, "g1", "Pinned HD test", allow_motion=True)
+        self.assertTrue(start["ok"])
+        sid = start["sessionId"]
+        pinned_id = start["startObservationId"]
+
+        # Simulate 40 background 3Hz telemetry captures evicting backend._observations (cap=30)
+        for _ in range(40):
+            executor.capture_observation()
+        self.assertIsNone(backend.get_observation(pinned_id))
+
+        # Pinned HD observation still succeeds because physicsStep did not change
+        act = executor.explore_action(sid, ep, 1, 1, pinned_id, "measure_pixel", ["base", 256, 256])
+        self.assertEqual(act["status"], "COMPLETED")
+
+        # Passing an unknown/stale observationId returns STALE along with a fresh 512x512 HD observation
+        stale = executor.explore_action(sid, ep, 1, 2, 99999, "measure_pixel", ["base", 256, 256])
+        self.assertEqual(stale["status"], "STALE")
+        self.assertIn("observation", stale)
+        self.assertEqual(stale["observation"]["imageSize"], 512)
+        self.assertGreater(stale["observationId"], pinned_id)
+
 
 if __name__ == "__main__":
     unittest.main()
