@@ -931,6 +931,16 @@ class ActionExecutor:
                             if rmag > 1e-6:
                                 backoff_dir = (rx / rmag, ry / rmag, rz / rmag)
                     if backoff_dir is not None:
+                        # When pinned low near the table or while holding an object, ensure
+                        # compliant backoff includes an upward (+Z) lift component so the held
+                        # object clears the table instead of scraping laterally under SOFT_TOUCH.
+                        cur_z = float(self.backend.ee_pos_cm[2])
+                        holding_now = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+                        if (cur_z < 6.0 or holding_now) and backoff_dir[2] < 0.6:
+                            bx, by, bz = backoff_dir[0], backoff_dir[1], 0.6
+                            bnorm = math.sqrt(bx * bx + by * by + bz * bz)
+                            if bnorm > 1e-6:
+                                backoff_dir = (bx / bnorm, by / bnorm, bz / bnorm)
                         for _ in range(2):
                             if self.backend.clock.sealed:
                                 break

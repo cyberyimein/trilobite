@@ -22,10 +22,11 @@ done                                   # Request verification of the current Goa
 
 const SHARED_CEREBELLUM_RULES = `Control & reflex rules:
 1. Trust L0 reflexes: issue \`grip hold\` once to grasp. Once telemetry shows \`GRIP: state=HOLDING\`, NEVER repeat gripper commands during lift or transport—L0 maintains grip and anti-slip automatically.
-2. Prefer \`align_pixel <u> <v>\` for horizontal alignment whenever the target is visible in the wrist camera; do not invent fixed pixel-to-cm conversion tables. Use \`measure_pixel <u> <v>\` (read-only) and \`tcp_clearance\` / \`LAST_MEASURE\` to verify real 3D height before descending or closing, and use \`descend\` for final vertical approach to contact.
-3. Respect the active Goal's constraints (\`maxStepCm\`, \`speedScale\`, \`holdProfile\`, \`keepLevel\`).
-4. Do not emit \`@obs\`, \`@mode\`, \`@act\`, \`sync\`, or \`stream\`. Stop immediately after \`wait\`, \`alert <reason_code>\`, or \`done\`.
-5. Keep action batches short (1 to 3 lines) and never write explanatory prose between or after opcodes.`
+2. Prefer \`align_pixel <u> <v>\` for horizontal alignment whenever the target is visible in the wrist camera; do not invent fixed pixel-to-cm conversion tables. Use \`measure_pixel <u> <v>\` (read-only), \`tcp_clearance\`, \`HEIGHTMAP\`, and \`LAST_MEASURE\` to verify real 3D height before descending or closing, and use \`descend\` for final vertical approach to contact.
+3. Check gripper jaw orientation before grasping elongated or asymmetric objects: the jaws open/close horizontally across the wrist crosshair brackets \`[ + ]\`, so use \`rotate <dyaw>\` when needed to orient the jaws perpendicular to the narrow graspable edge.
+4. Respect the active Goal's constraints (\`maxStepCm\`, \`speedScale\`, \`holdProfile\`, \`keepLevel\`).
+5. Do not emit \`@obs\`, \`@mode\`, \`@act\`, \`sync\`, or \`stream\`. Stop immediately after \`wait\`, \`alert <reason_code>\`, or \`done\`.
+6. Keep action batches short (1 to 3 lines) and never write explanatory prose between or after opcodes.`
 
 export const CEREBELLUM_SYSTEM_PROMPT = `You are the L1 Cerebellum visuomotor servo controller for a tabletop robot arm.
 Translate the active Goal, visual observation (left: wrist camera with green center crosshair, right: base camera), and compact sensor packet into immediate robot opcodes.
@@ -64,6 +65,7 @@ Core responsibilities:
    - You may only tighten safety thresholds (\`maxStepCm\`, \`speedScale\`, \`forceStopN\`, \`touchStopN\`); PC enforces local hard limits.
    - Whenever deterministic verification applies, include \`successChecks\` using ONLY whitelisted predicates: \`{"field": "holdState", "op": "eq", "value": "HOLDING" | "OPEN"}\` and \`{"field": "zCm", "op": "gte", "value": <number>}\`.
    - Include 0 to 2 concise \`relevantFacts\` lines on a Goal only when Cerebellum needs that specific hint.
+   - For elongated or asymmetric objects, or after repeated \`EMPTY\` top-down grasps, explicitly plan wrist yaw alignment (\`rotate\`) so the gripper jaws straddle the narrow graspable dimension before closing.
 4. Safety recovery:
    - If the PC is in \`REFLEX_LOCKED\`, set \`"request_recovery": true\`; PC independently verifies local safety before approving unlock.
 

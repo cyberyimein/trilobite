@@ -112,6 +112,80 @@ class CameraCalibration:
             pass
         return (None, None)
 
+    def build_local_heightmap(
+        self,
+        ee_pos_cm: tuple[float, float, float] | list[float],
+        grid_size: int = 7,
+        cell_cm: float = 1.5,
+        pixel_stride: int = 4,
+    ) -> dict[str, Any] | None:
+        """Build a base-frame TCP-centered local heightmap (cm) strictly from wrist RGB-D depth.
+
+        Rows run +Y (top) -> -Y (bottom); columns run -X (left) -> +X (right).
+        Unobserved/occluded cells remain None (unknown); never fabricates estimates.
+        """
+        if self.T_base_cam is None or self.depth_sampler is None or self.fx <= 0 or self.fy <= 0:
+            return None
+        try:
+            ee_x, ee_y, ee_z = float(ee_pos_cm[0]), float(ee_pos_cm[1]), float(ee_pos_cm[2])
+            if not (math.isfinite(ee_x) and math.isfinite(ee_y) and math.isfinite(ee_z)):
+                return None
+            half = grid_size // 2
+            buckets: list[list[list[float]]] = [[[] for _ in range(grid_size)] for _ in range(grid_size)]
+            t = self.T_base_cam
+            r00, r01, r02, tx = float(t[0][0]), float(t[0][1]), float(t[0][2]), float(t[0][3])
+            r10, r11, r12, ty = float(t[1][0]), float(t[1][1]), float(t[1][2]), float(t[1][3])
+            r20, r21, r22, tz = float(t[2][0]), float(t[2][1]), float(t[2][2]), float(t[2][3])
+            inv_fx = 1.0 / float(self.fx)
+            inv_fy = 1.0 / float(self.fy)
+            inv_sx = 1.0 / float(self.scale_x)
+            inv_sy = 1.0 / float(self.scale_y)
+            stride = max(1, int(pixel_stride))
+            any_point = False
+            for v in range(0, int(self.height), stride):
+                cy_term = (v * inv_sy + self.crop_y - self.cy) * inv_fy
+                for u in range(0, int(self.width), stride):
+                    d = self.depth_sampler(float(u), float(v))
+                    if d is None or not math.isfinite(float(d)) or float(d) <= 0.5:
+                        continue
+                    df = float(d)
+                    xc = (u * inv_sx + self.crop_x - self.cx) * inv_fx * df
+                    yc = cy_term * df
+                    bx = r00 * xc + r01 * yc + r02 * df + tx
+                    by = r10 * xc + r11 * yc + r12 * df + ty
+                    bz = r20 * xc + r21 * yc + r22 * df + tz
+                    # Filter out pixels belonging to the gripper fingers themselves above/around TCP
+                    if bz > ee_z + 1.0 or bz < -2.0:
+                        continue
+                    col = int(math.floor((bx - ee_x) / cell_cm + half + 0.5))
+                    row = int(math.floor((ee_y - by) / cell_cm + half + 0.5))
+                    if 0 <= row < grid_size and 0 <= col < grid_size:
+                        buckets[row][col].append(bz)
+                        any_point = True
+            if not any_point:
+                return None
+            grid: list[list[float | None]] = []
+            for row in range(grid_size):
+                row_vals: list[float | None] = []
+                for col in range(grid_size):
+                    pts = buckets[row][col]
+                    if not pts:
+                        row_vals.append(None)
+                    else:
+                        pts.sort()
+                        # Use upper-quartile (75th percentile) to capture object tops robustly without single-pixel spikes
+                        idx = min(len(pts) - 1, int(0.75 * (len(pts) - 1)))
+                        row_vals.append(round(max(0.0, pts[idx]), 1))
+                grid.append(row_vals)
+            return {
+                "size": grid_size,
+                "cellCm": cell_cm,
+                "originBaseCm": [round(ee_x, 2), round(ee_y, 2)],
+                "gridCm": grid,
+            }
+        except (TypeError, ValueError, IndexError):
+            return None
+
 
 class SimBackend(Protocol):
     clock: SimulationClock
@@ -1122,6 +1196,7 @@ class ManiSkillBackend:
             "objReliefCm": None,
             "tcpSurfaceZCm": None,
             "tcpClearanceCm": None,
+            "localHeightmap": None,
             "holdState": "HOLDING" if self.grasped else "OPEN",
             "holdStateSource": "oracle" if self.observation_mode == "oracle" else "estimated",
             "holdProfile": "normal" if self.grasped else "off",
@@ -1135,6 +1210,7 @@ class ManiSkillBackend:
             surf_z, clearance = camera_calibration.measure_tcp_clearance(position_cm)
             sensor["tcpSurfaceZCm"] = surf_z
             sensor["tcpClearanceCm"] = clearance
+            sensor["localHeightmap"] = camera_calibration.build_local_heightmap(position_cm)
         grid, center_depth, obj_relief = self._compute_depth_grid_and_relief(selected_depth_list, selected_depth_dtype)
         if any(value is not None for value in grid):
             sensor["depthGridCm"] = grid

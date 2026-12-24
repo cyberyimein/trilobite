@@ -52,6 +52,15 @@ export function formatSensorPacket(frame: TelemetryFrame) {
       `LAST_MEASURE: pixel=(${value(m.u)},${value(m.v)}) pos=(${value(m.xCm)},${value(m.yCm)})cm surface_z=${value(m.surfaceZCm, 'cm')} tcp_z=${value(m.tcpZCm, 'cm')} vertical_gap=${value(m.verticalGapCm, 'cm')} conf=${value(m.confidence)}`,
     )
   }
+  const hm = sensor.localHeightmap
+  if (hm && typeof hm === 'object' && Array.isArray(hm.gridCm)) {
+    const rows = hm.gridCm.map((row) =>
+      Array.isArray(row)
+        ? row.map((cell) => (typeof cell === 'number' && Number.isFinite(cell) ? String(Math.round(cell)) : '.')).join(' ')
+        : '',
+    )
+    lines.push(`HEIGHTMAP_${hm.size}x${hm.size}(${hm.cellCm}cm/cell, +Y up, +X right, cm, .=unknown): ${rows.join(' | ')}`)
+  }
   return lines.join('\n')
 }
 
@@ -163,6 +172,7 @@ export class PerceptionRouter {
         objReliefCm: UNKNOWN,
         tcpSurfaceZCm: UNKNOWN,
         tcpClearanceCm: UNKNOWN,
+        localHeightmap: UNKNOWN,
         lastMeasurement: UNKNOWN,
         holdState: 'unknown',
         holdProfile: 'unknown',

@@ -1464,5 +1464,65 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertEqual(v_rcpt["status"], "FAILED")
         self.assertEqual(v_rcpt["note"], "vision_mode_disabled")
 
+    def test_low_holding_backoff_adds_upward_z_and_local_heightmap(self):
+        # 1) Low/holding lateral collision backoff must include upward +Z lift to clear tabletop.
+        class LateralPinBackend(MockSimBackend):
+            def move_tcp(self, target_cm, control=None):
+                ok = super().move_tcp(target_cm, control)
+                if self.ee_pos_cm[2] <= 4.3:
+                    self.contact_force_n = 18.0
+                    self.contact_force_vector_n = (18.0, 0.0, 0.0)
+                else:
+                    self.contact_force_n = 0.0
+                    self.contact_force_vector_n = (0.0, 0.0, 0.0)
+                return ok
+
+        backend = LateralPinBackend()
+        executor = ActionExecutor(backend)
+        ep = executor.reset("lat-backoff")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 4.5)
+        executor.sync_goal("sg1", ep, 1, 1, "g1", {"maxStepCm": 5.0})
+        executor.heartbeat()
+        rcpt = executor.submit_opcode({
+            "episodeId": ep, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 1,
+            "observationId": executor.last_observation["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "move_delta", "args": [0, 0, -0.5],
+        })
+        self.assertEqual(rcpt["note"], "COLLISION_ESTOP")
+        executor.heartbeat()
+        ack = executor.request_recovery(ep, "rec-lat", executor.reflex.lock_id)
+        self.assertTrue(ack["approved"])
+        self.assertGreater(backend.ee_pos_cm[2], 4.3)
+
+        # 2) Base-frame 7x7 local heightmap captures elevated center cube vs flat tabletop and returns None without depth.
+        t_topdown = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, -1.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0, 15.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        # Cube of +/-2cm around (0,0) has z=4cm -> depth=11cm; tabletop z=0cm -> depth=15cm.
+        def cube_depth(u: float, v: float) -> float:
+            # At depth 11cm, +/-2cm spans +/-36px around (128,128).
+            if abs(u - 128.0) <= 32.0 and abs(v - 128.0) <= 32.0:
+                return 11.0
+            return 15.0
+
+        cal = CameraCalibration(
+            fx=200.0, fy=200.0, cx=128.0, cy=128.0, width=256, height=256,
+            T_base_cam=t_topdown, depth_sampler=cube_depth,
+        )
+        hm = cal.build_local_heightmap((0.0, 0.0, 10.0), grid_size=7, cell_cm=1.5, pixel_stride=4)
+        self.assertIsNotNone(hm)
+        self.assertEqual(hm["size"], 7)
+        self.assertAlmostEqual(hm["gridCm"][3][3], 4.0, delta=0.2)
+        self.assertAlmostEqual(hm["gridCm"][0][0], 0.0, delta=0.2)
+
+        cal_none = CameraCalibration(
+            fx=200.0, fy=200.0, cx=128.0, cy=128.0, width=256, height=256,
+            T_base_cam=t_topdown, depth_sampler=None,
+        )
+        self.assertIsNone(cal_none.build_local_heightmap((0.0, 0.0, 10.0)))
+
 if __name__ == "__main__":
     unittest.main()

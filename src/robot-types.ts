@@ -73,6 +73,12 @@ export type PixelMeasurement = {
   verticalGapCm: number | null
   confidence: 'high' | 'medium' | 'low' | 'unknown'
 }
+export type LocalHeightmap = {
+  size: number
+  cellCm: number
+  originBaseCm: [number, number]
+  gridCm: (number | null)[][]
+}
 export type SensorPacket = {
   eePosCm?: Vec3 | 'unknown'
   eeRpyDeg?: Vec3 | 'unknown'
@@ -82,6 +88,7 @@ export type SensorPacket = {
   objReliefCm?: number | 'unknown'
   tcpSurfaceZCm?: number | null | 'unknown'
   tcpClearanceCm?: number | null | 'unknown'
+  localHeightmap?: LocalHeightmap | null | 'unknown'
   lastMeasurement?: PixelMeasurement | 'unknown'
   holdState?: HoldState
   holdProfile?: HoldProfile | 'unknown'

@@ -322,6 +322,13 @@ def _mosaic_jpeg_b64(
                 draw.line((cx - 12, cy, cx + 12, cy), fill=(0, 255, 80), width=2)
                 draw.line((cx, cy - 12, cx, cy + 12), fill=(0, 255, 80), width=2)
                 draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), outline=(0, 255, 80), width=1)
+                # Subtle jaw-closing brackets ([ + ]) showing the physical left-right jaw closing axis.
+                draw.line((cx - 16, cy - 6, cx - 16, cy + 6), fill=(0, 220, 120), width=1)
+                draw.line((cx - 16, cy - 6, cx - 13, cy - 6), fill=(0, 220, 120), width=1)
+                draw.line((cx - 16, cy + 6, cx - 13, cy + 6), fill=(0, 220, 120), width=1)
+                draw.line((cx + 16, cy - 6, cx + 16, cy + 6), fill=(0, 220, 120), width=1)
+                draw.line((cx + 16, cy - 6, cx + 13, cy - 6), fill=(0, 220, 120), width=1)
+                draw.line((cx + 16, cy + 6, cx + 13, cy + 6), fill=(0, 220, 120), width=1)
             images.append(image)
             view_extrinsics.append(view_ext)
         if images:
