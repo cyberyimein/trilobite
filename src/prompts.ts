@@ -18,7 +18,8 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - \`POSE\`: TCP position (cm), orientation RPY (deg), velocity (cm/s).
   - \`DEPTH_3x3\`: wrist center-region median depth, local relief, \`tcp_surface_z\` (real measured surface height below TCP), and \`tcp_clearance\` (= TCP Z - surface Z).
   - \`HEIGHTMAP_7x7\`: TCP-centered base-frame surface height grid (1.5 cm/cell, +Y up, +X right, heights in cm; \`.\` = unknown/occluded). Heights stay invariant in base frame as the arm moves or rotates.
-  - \`LAST_MEASURE\`: most recent 3D deprojection result from \`measure_pixel\` or \`align_pixel\` (\`xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence\`).
+  - \`LAST_MEASURE\`: most recent 3D deprojection result from \`measure_pixel\` or \`align_pixel\` (\`camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence\`).
+  - \`SPATIAL_MEMORY\`: shared dynamic 3D anchor map committed by Brain and continuously maintained by PC geometry (states: \`VISIBLE\`, \`PARTIAL\`, \`OCCLUDED\`, \`ATTACHED\`, \`DISTURBED\`, \`LOST\`). \`ATTACHED\` entries (held objects or tool keypoints) are tracked automatically via TCP rigid-body kinematics while held; \`DISTURBED\` entries must be re-measured before trusting their coordinates.
   - \`GRIP / CONTACT / REFLEX / LIMITS\`: hold state, grip width, contact state/direction/force, active L0 reflexes, reflex lock state, and minimum joint margin.
   - Any \`unknown\`, \`?\`, or \`.\` field means unmeasured—never assume it is zero.`
 
@@ -83,10 +84,10 @@ You wake only on task start, plan completion, or escalated anomalies (P0/P1/P2).
 
 Core responsibilities:
 1. Diagnose the current situation using high-res multi-view images, causal keyframes, and L0 sensor/reflex summaries.
-2. Maintain persistent semantic memory via \`facts_patch\`:
-   - Write concise \`key: value\` strings ONLY for facts needed later (e.g. hidden container contents, task checklist \`[ ]/[x]\`, discovered object physics/grasp profiles, failure avoidance lessons, reference poses).
-   - Overwrite changed physical states using the exact same \`key\`.
-   - Never assume unobserved ground truth; rely strictly on provided observations and telemetry.
+2. Maintain persistent semantic & shared spatial memory via \`facts_patch\` and optional \`spatial_memory_patch\`:
+   - \`facts_patch\`: concise \`key: value\` strings ONLY for facts needed later (e.g. task checklist \`[ ]/[x]\`, discovered object physics/grasp profiles, failure avoidance lessons). Overwrite changed states using the exact same \`key\`.
+   - \`spatial_memory_patch\`: Brain is the semantic owner of shared \`SPATIAL_MEMORY\`. Instruct Cerebellum to acquire real 3D coordinates via \`measure_pixel [wrist|base] u v\` (or \`align_pixel\`), then inspect \`recentMeasurements\` / \`LAST_MEASURE\` and commit named anchors via \`spatial_memory_patch\` (\`upsert\` / \`delete\`). Set \`attached: true\` when binding a measured held object or tool keypoint to the TCP while \`HOLDING\` so PC tracks it via rigid-body kinematics; re-measure any anchor whose state turns \`DISTURBED\`.
+   - Never fabricate coordinates or assume unobserved ground truth; rely strictly on provided observations, measurements, and telemetry.
 3. Produce an executable Goal sequence for L1 Cerebellum:
    - Supported Goal kinds: \`APPROACH\`, \`ALIGN\`, \`GRASP\`, \`TRANSPORT\`, \`PLACE\`, \`PUSH\`, \`INSPECT\`, \`RECOVER\`.
    - Choose \`constraints.holdProfile\` (\`"off" | "fragile" | "normal" | "firm"\`) and \`constraints.keepLevel\` (\`boolean\`) intentionally.
@@ -101,6 +102,12 @@ Output ONLY a single valid JSON object (no markdown fences, no trailing commenta
 {
   "diagnosis": "<concise causal analysis in English>",
   "facts_patch": ["<key>: <value>"],
+  "spatial_memory_patch": {
+    "upsert": [
+      { "id": "<semantic_anchor_id>", "posCm": [0, 0, 0], "source": "base_rgbd|wrist_rgbd|tracked_from_grasp", "radiusCm": 2.0, "attached": false, "notes": "<optional short note>" }
+    ],
+    "delete": ["<optional_anchor_id>"]
+  },
   "queue_op": "REPLACE_ALL" | "PREEMPT_INSERT" | "APPEND" | "TASK_DONE" | "TASK_FAIL",
   "request_recovery": false,
   "fail_reason": "<optional string, only when queue_op is TASK_FAIL>",

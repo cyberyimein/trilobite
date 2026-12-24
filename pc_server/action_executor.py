@@ -27,6 +27,7 @@ from .contact import estimate_contact
 from .maniskill_env import MockSimBackend, SimBackend
 from .motion_controller import MotionController, MotionError
 from .reflex_engine import HoldState, ReflexEngine
+from .spatial_memory import DynamicSpatialMemory
 
 
 TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED", "STALE"}
@@ -73,6 +74,7 @@ class ActionExecutor:
         self.idle_ready = False
         self.last_touch_threshold_n: float | None = None
         self.last_contact_stop_active = False
+        self.spatial_memory = DynamicSpatialMemory()
         self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
         self._last_client_heartbeat_ms: float | None = None
         self._heartbeat_after_lock_id: str | None = None
@@ -144,6 +146,7 @@ class ActionExecutor:
             self.idle_ready = False
             self.last_touch_threshold_n = None
             self.last_contact_stop_active = False
+            self.spatial_memory.reset()
             self._published_event_cursor = 0
             self.reflex.reset_episode()
             calibration_verified = getattr(self.backend, "force_calibration_verified", None)
@@ -248,6 +251,7 @@ class ActionExecutor:
             self.idle_ready = False
             self.last_touch_threshold_n = None
             self.last_contact_stop_active = False
+            self.spatial_memory.reset()
             ack = {
                 "type": "goal_ack",
                 "requestId": request_id,
@@ -426,11 +430,18 @@ class ActionExecutor:
                 bool(command.get("interruptible", True)), cancel_event,
             )
             started_mono_ms = self.backend.clock.capture_mono_ms()
+            prev_tcp_cm = tuple(float(v) for v in self.backend.ee_pos_cm)
             try:
                 result = self._execute(command, observation, cancel_event)
             except (MotionError, ValueError, RuntimeError, TypeError) as error:
                 reason = error.reason if isinstance(error, MotionError) else str(error)
                 status = "CANCELLED" if reason == "preempted" else "FAILED"
+                cur_tcp_cm = tuple(float(v) for v in self.backend.ee_pos_cm)
+                self.spatial_memory.observe_motion_segment(
+                    prev_tcp_cm,
+                    cur_tcp_cm,
+                    holding=self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"},
+                )
                 if str(command.get("op", "")) in MOTION_OPERATIONS:
                     self.last_touch_threshold_n = None
                     self.last_contact_stop_active = False
@@ -452,6 +463,12 @@ class ActionExecutor:
                 return receipt
             finally:
                 self._active_action_context = None
+            cur_tcp_cm = tuple(float(v) for v in self.backend.ee_pos_cm)
+            self.spatial_memory.observe_motion_segment(
+                prev_tcp_cm,
+                cur_tcp_cm,
+                holding=self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"},
+            )
             if self.backend.clock.sealed:
                 self._fail_queued_for_seal()
                 if not result.get("_completedAtSeal", False):
@@ -1040,6 +1057,52 @@ class ActionExecutor:
                 self._record_post_lock_observation()
             return event
 
+    def sync_spatial_memory(
+        self,
+        request_id: str,
+        episode_id: str,
+        patch: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Apply a Brain-committed spatial memory patch under the executor lock."""
+        with self._lock:
+            req_id = str(request_id)
+            if str(episode_id) != self._episode_id:
+                return {
+                    "type": "spatial_memory_ack",
+                    "requestId": req_id,
+                    "episodeId": str(episode_id),
+                    "ok": False,
+                    "reason": "episode_mismatch",
+                    "spatialMemory": [],
+                }
+            if getattr(self.backend, "observation_mode", "sensors") == "vision":
+                return {
+                    "type": "spatial_memory_ack",
+                    "requestId": req_id,
+                    "episodeId": str(episode_id),
+                    "ok": False,
+                    "reason": "vision_mode_disabled",
+                    "spatialMemory": [],
+                }
+            obs_id = int((self.last_observation or {}).get("observationId", 0) or 0)
+            tcp_pos = tuple(float(v) for v in self.backend.ee_pos_cm)
+            tcp_rpy = tuple(float(v) for v in self.backend.ee_rpy_deg)
+            holding = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+            snapshot = self.spatial_memory.apply_patch(
+                patch or {},
+                observation_id=obs_id,
+                tcp_pos_cm=tcp_pos,
+                tcp_rpy_deg=tcp_rpy,
+                holding=holding,
+            )
+            return {
+                "type": "spatial_memory_ack",
+                "requestId": req_id,
+                "episodeId": str(episode_id),
+                "ok": True,
+                "spatialMemory": snapshot,
+            }
+
     def effective_touch_stop_n(self) -> float:
         """Single source of truth for the currently active touch-stop threshold."""
         if self.last_touch_threshold_n is not None:
@@ -1077,11 +1140,28 @@ class ActionExecutor:
         observation["_snapshotContactForceN"] = contact["contactForceN"]
         observation["_snapshotContactDir"] = contact["contactDir"]
         observation["_snapshotContactSurface"] = contact["contactSurface"]
+        if getattr(self.backend, "observation_mode", "sensors") != "vision":
+            tcp_pos = tuple(float(v) for v in self.backend.ee_pos_cm)
+            tcp_rpy = tuple(float(v) for v in self.backend.ee_rpy_deg)
+            holding = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+            spatial_snapshot = self.spatial_memory.update_from_observation(
+                observation,
+                tcp_pos_cm=tcp_pos,
+                tcp_rpy_deg=tcp_rpy,
+                holding=holding,
+                hold_state=self.reflex.hold_state.value,
+                contact_state="COLLISION" if self.reflex.locked else contact["contactState"],
+            )
+            observation["_snapshotSpatialMemory"] = spatial_snapshot
+        else:
+            observation["_snapshotSpatialMemory"] = None
         if isinstance(observation.get("sensor"), dict):
             observation["sensor"]["contactState"] = contact["contactState"]
             observation["sensor"]["contactForceN"] = contact["contactForceN"]
             observation["sensor"]["contactDir"] = contact["contactDir"]
             observation["sensor"]["contactSurface"] = contact["contactSurface"]
+            if observation["_snapshotSpatialMemory"] is not None:
+                observation["sensor"]["spatialMemory"] = observation["_snapshotSpatialMemory"]
         return observation
 
     def _record_post_lock_observation(self) -> None:

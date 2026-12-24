@@ -338,6 +338,64 @@ def scenario_8_base_camera_measure_and_align() -> str:
         h.close()
 
 
+def scenario_9_dynamic_spatial_memory_and_attached_fk() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s9-smem", {"maxStepCm": 8.0, "speedScale": 0.6, "holdProfile": "normal", "keepLevel": True})
+        # 1) Measure cubeB from base camera and commit it to shared spatial memory
+        obs = h.executor.capture_observation()
+        cB = [float(x) * 100.0 for x in h.backend.env.unwrapped.cubeB.pose.p[0]]
+        u, v = obs["calibrations"]["base"].project_base_point((cB[0], cB[1], cB[2] + 2.0))
+        meas = h.op("measure_pixel", ["base", u, v])["measurement"]
+        ack = h.executor.sync_spatial_memory("s9-r1", h.episode_id, {
+            "upsert": [{"id": "green_cube", "posCm": [meas["xCm"], meas["yCm"], meas["surfaceZCm"]], "source": "base_rgbd"}],
+        })
+        assert ack["ok"], f"sync_spatial_memory failed: {ack}"
+        obs_check = h.executor.capture_observation()
+        green_entry = next(e for e in obs_check["sensor"]["spatialMemory"] if e["id"] == "green_cube")
+        assert green_entry["state"] == "VISIBLE", f"expected VISIBLE for real cubeB, got {green_entry}"
+
+        # 2) Grasp cubeA, bind an attached tool keypoint (+6cm X in base frame at grasp), move & rotate +90 deg
+        cA = [float(x) * 100.0 for x in h.backend.env.unwrapped.cubeA.pose.p[0]]
+        for _ in range(4):
+            dx, dy = cA[0] - h.backend.ee_pos_cm[0], cA[1] - h.backend.ee_pos_cm[1]
+            if math.hypot(dx, dy) < 0.35:
+                break
+            h.op("move_delta", [max(-7.0, min(7.0, dx)), max(-7.0, min(7.0, dy)), 0.0])
+        for _ in range(5):
+            dz = 2.0 - h.backend.ee_pos_cm[2]
+            if abs(dz) < 0.4:
+                break
+            h.op("descend", [max(-6.0, dz)])
+        h.op("grip", ["hold", "normal"])
+        h.op("move_delta", [0.0, 0.0, 8.0])
+        tcp0 = h.backend.ee_pos_cm
+        rpy0 = h.backend.ee_rpy_deg
+        tip0 = [tcp0[0] + 6.0, tcp0[1], tcp0[2]]
+        ack2 = h.executor.sync_spatial_memory("s9-r2", h.episode_id, {
+            "upsert": [{"id": "tool_tip", "posCm": tip0, "attached": True, "source": "tracked_from_grasp"}],
+        })
+        assert ack2["ok"] and any(e["id"] == "tool_tip" and e["state"] == "ATTACHED" for e in ack2["spatialMemory"])
+        h.op("rotate", [90.0])
+        obs_rot = h.executor.last_observation
+        tip_entry = next(e for e in obs_rot["sensor"]["spatialMemory"] if e["id"] == "tool_tip")
+        assert tip_entry["state"] == "ATTACHED", f"expected ATTACHED after rotate, got {tip_entry}"
+        # +90 deg yaw rotates base (+6, 0, 0) to approximately (0, +6, 0) relative to new TCP
+        expected_rot = (h.backend.ee_pos_cm[0], h.backend.ee_pos_cm[1] + 6.0, h.backend.ee_pos_cm[2])
+        fk_err = math.dist(tuple(tip_entry["posCm"]), expected_rot)
+        assert fk_err <= 0.6, f"live FK err={fk_err:.2f}cm got={tip_entry['posCm']} expected={expected_rot} rpy0={rpy0} rpy1={h.backend.ee_rpy_deg}"
+
+        # 3) Release -> attached keypoint automatically invalidates to DISTURBED
+        h.op("grip", ["release"])
+        obs_rel = h.executor.last_observation
+        tip_rel = next(e for e in obs_rel["sensor"]["spatialMemory"] if e["id"] == "tool_tip")
+        assert tip_rel["state"] == "DISTURBED" and not tip_rel["attached"], f"expected DISTURBED after release, got {tip_rel}"
+        return f"green=VISIBLE fk_rot90_err={fk_err:.2f}cm release->DISTURBED"
+    finally:
+        h.close()
+
+
 def main() -> int:
     scenarios: list[tuple[str, Callable[[], str]]] = [
         ("S1_xyz_and_home", scenario_1_xyz_and_home),
@@ -348,6 +406,7 @@ def main() -> int:
         ("S6_repeated_shuttle_drift", scenario_6_repeated_shuttle_drift),
         ("S7_collision_backoff_and_recovery", scenario_7_collision_backoff_and_recovery),
         ("S8_base_camera_measure_and_align", scenario_8_base_camera_measure_and_align),
+        ("S9_dynamic_spatial_memory_and_attached_fk", scenario_9_dynamic_spatial_memory_and_attached_fk),
     ]
     passed = 0
     for name, fn in scenarios:

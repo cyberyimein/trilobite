@@ -9,7 +9,7 @@ import { PerceptionRouter } from './perception.ts'
 import { diff, grayscale } from './screen-watch.ts'
 import type { Trace } from './trace.ts'
 import type { RobotEnv } from './robot-env.ts'
-import type { EvaluateResult, Goal, ReflexEvent, TelemetryFrame } from './robot-types.ts'
+import type { EvaluateResult, Goal, PixelMeasurement, ReflexEvent, TelemetryFrame } from './robot-types.ts'
 import { DeterministicDetector, WakeManager, type WakeBundle, type WakeEvent, type WakeExecutionContext } from './wake-manager.ts'
 
 export type RuaResult = {
@@ -56,6 +56,7 @@ export class RuaAgent {
   private episodeId = ''
   private resetMetadata: Record<string, unknown> = {}
   private recentCerebellumObservations: string[] = []
+  private recentMeasurements: PixelMeasurement[] = []
   private goalTimer?: ReturnType<typeof setTimeout>
   private recoveryRetryTimer?: ReturnType<typeof setTimeout>
   private recoveryDenials = new Map<string, number>()
@@ -98,6 +99,7 @@ export class RuaAgent {
     this.runAbortController = new AbortController()
     this.finalResult = undefined
     this.recentCerebellumObservations = []
+    this.recentMeasurements = []
     this.recoveryDenials.clear()
     this.lookaheadRequestedForGoalId = undefined
     if (this.recoveryRetryTimer) clearTimeout(this.recoveryRetryTimer)
@@ -308,6 +310,10 @@ export class RuaAgent {
           void this.fail(receipt.note)
           return
         }
+        if (receipt.status === 'COMPLETED' && receipt.measurement && this.perception.mode !== 'vision') {
+          this.recentMeasurements.push(receipt.measurement)
+          if (this.recentMeasurements.length > 6) this.recentMeasurements.shift()
+        }
         this.recordSensor(after)
         const beforePosition = before.sensor.eePosCm
         const afterPosition = after.sensor.eePosCm
@@ -363,6 +369,9 @@ export class RuaAgent {
       ...((latest?.rawSummary ?? latestCausal?.rawSummary) && { rawSummary: latest?.rawSummary ?? latestCausal?.rawSummary }),
       causalKeyframes,
       recentCerebellumObservations: [...this.recentCerebellumObservations],
+      ...(this.recentMeasurements.length && this.perception.mode !== 'vision'
+        ? { recentMeasurements: [...this.recentMeasurements] }
+        : {}),
       resetMetadata: this.resetMetadata,
     }
   }
@@ -494,6 +503,20 @@ export class RuaAgent {
     if (recoveryApproved || turn.plan.queue_op === 'REPLACE_ALL' || turn.plan.queue_op === 'PREEMPT_INSERT') {
       const includeP1 = bundle.events.some((event) => event.priority === 'P0' || event.priority === 'P1')
       this.wakeManager?.clearPendingNonCritical(includeP1)
+    }
+    if (turn.spatialMemoryPatch && this.perception.mode !== 'vision' && context.isCurrent()) {
+      try {
+        const smAck = await this.options.env.syncSpatialMemory?.(this.episodeId, turn.spatialMemoryPatch)
+        if (smAck) {
+          this.traceEvent('spatial_memory_committed', {
+            ok: smAck.ok,
+            entries: smAck.spatialMemory,
+            epoch: this.goals.epoch,
+          })
+        }
+      } catch (error) {
+        this.traceEvent('spatial_memory_error', { error: String(error) })
+      }
     }
     let installed = false
     let stillCurrent = false

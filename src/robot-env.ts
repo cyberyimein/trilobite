@@ -12,6 +12,9 @@ import type {
   ResetResponse,
   RobotAction,
   SensorPacket,
+  SpatialMemoryAck,
+  SpatialMemoryEntry,
+  SpatialMemoryPatch,
   TelemetryFrame,
 } from './robot-types.ts'
 
@@ -20,6 +23,7 @@ export interface RobotEnv {
   readonly latestTelemetry?: TelemetryFrame
   reset(task?: string, signal?: AbortSignal): Promise<ResetResponse>
   syncGoal(goal: Goal, goalSeq: number): Promise<GoalAck>
+  syncSpatialMemory?(episodeId: string, patch: SpatialMemoryPatch): Promise<SpatialMemoryAck>
   submitOpcode(action: RobotAction): Promise<SubmitResult>
   requestRecovery(episodeId: string, requestId: string, lockId: string): Promise<RecoveryAck>
   preempt(req: PreemptRequest): Promise<PreemptAck>
@@ -458,6 +462,16 @@ export class ManiSkillRobotEnv implements RobotEnv {
     return (await response) as unknown as PreemptAck
   }
 
+  async syncSpatialMemory(episodeId: string, patch: SpatialMemoryPatch): Promise<SpatialMemoryAck> {
+    const socket = await this.connect()
+    const requestId = 'smem-' + ++this.sequence
+    const response = this.waitForWireMessage(
+      (message) => message.type === 'spatial_memory_ack' && message.requestId === requestId && message.episodeId === episodeId,
+    )
+    socket.send(JSON.stringify({ type: 'sync_spatial_memory', requestId, episodeId, patch }))
+    return (await response) as unknown as SpatialMemoryAck
+  }
+
   async highResSnapshot(signal?: AbortSignal) {
     return normalizeHighResSnapshot(await this.http('/snapshot/highres', signal ? { signal } : undefined))
   }
@@ -549,6 +563,7 @@ export class MockRobotEnv implements RobotEnv {
   private recoveryApproved: boolean
   private currentFrame?: TelemetryFrame
   private closed = false
+  private spatialAnchors = new Map<string, SpatialMemoryEntry>()
 
   constructor(options: MockOptions = {}) {
     this.graspSucceeds = options.graspSucceeds ?? true
@@ -569,6 +584,7 @@ export class MockRobotEnv implements RobotEnv {
     this.actionPayloads.clear()
     this.observationTimes.clear()
     this.submittedActions.length = 0
+    this.spatialAnchors.clear()
     this.sensor = {
       eePosCm: [0, 0, 10],
       eeRpyDeg: [0, 0, 0],
@@ -622,6 +638,31 @@ export class MockRobotEnv implements RobotEnv {
       goalId: goal.goalId,
       locked: this.locked,
     }
+  }
+
+  async syncSpatialMemory(episodeId: string, patch: SpatialMemoryPatch): Promise<SpatialMemoryAck> {
+    if (episodeId !== this.episodeId) {
+      return { type: 'spatial_memory_ack', episodeId, ok: false, reason: 'episode_mismatch', spatialMemory: [] }
+    }
+    for (const id of patch.delete ?? []) this.spatialAnchors.delete(id)
+    for (const item of patch.upsert ?? []) {
+      const attached = Boolean(item.attached && this.sensor.holdState === 'HOLDING')
+      this.spatialAnchors.set(item.id, {
+        id: item.id,
+        posCm: [...item.posCm] as [number, number, number],
+        state: attached ? 'ATTACHED' : 'VISIBLE',
+        source: item.source ?? (attached ? 'tracked_from_grasp' : 'brain_recorded'),
+        lastSeenObsId: this.observationId,
+        uncertaintyCm: 0.4,
+        radiusCm: item.radiusCm ?? 2.0,
+        attached,
+        ...(item.notes ? { notes: item.notes } : {}),
+      })
+    }
+    const spatialMemory = [...this.spatialAnchors.values()]
+    this.sensor.spatialMemory = spatialMemory
+    this.publish(this.makeTelemetry())
+    return { type: 'spatial_memory_ack', episodeId, ok: true, spatialMemory }
   }
 
   async submitOpcode(action: RobotAction): Promise<SubmitResult> {

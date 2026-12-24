@@ -3,7 +3,7 @@ import { mergeFacts } from './mode2-agent.ts'
 import { compactEpochMessages, pruneOldImages, type Message, type Model, type Stats } from './llm.ts'
 import sharp from 'sharp'
 import { evaluateSuccessChecks } from './goal-queue.ts'
-import type { Goal, GoalKind, HighResSnapshot, TelemetryFrame } from './robot-types.ts'
+import type { Goal, GoalKind, HighResSnapshot, SpatialMemoryPatch, SpatialMemoryUpsert, TelemetryFrame } from './robot-types.ts'
 import type { WakeBundle } from './wake-manager.ts'
 
 export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'TASK_DONE' | 'TASK_FAIL'
@@ -11,6 +11,7 @@ export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'TASK
 export type GoalPlan = {
   diagnosis: string
   facts_patch?: string[]
+  spatial_memory_patch?: SpatialMemoryPatch
   queue_op: QueueOperation
   request_recovery: boolean
   fail_reason?: string
@@ -29,6 +30,7 @@ type PendingBrainTurn = { userMessage: Message; compactedMessages?: Message[] }
 export type BrainTurn = {
   plan: GoalPlan
   factsPatch: string[]
+  spatialMemoryPatch?: SpatialMemoryPatch
   rawText: string
   usage?: Stats['usage']
   provider?: string
@@ -223,9 +225,52 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal
   }
 }
 
+function validateSpatialMemoryPatch(value: unknown): SpatialMemoryPatch | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new Error('Invalid Brain response: spatial_memory_patch must be an object.')
+  assertAllowedKeys(value, ['upsert', 'delete'], 'spatial_memory_patch')
+  const patch: SpatialMemoryPatch = {}
+  if (value.delete !== undefined) {
+    patch.delete = stringArray(value.delete, 'spatial_memory_patch.delete', 16, 64)
+  }
+  if (value.upsert !== undefined) {
+    if (!Array.isArray(value.upsert) || value.upsert.length > 16) {
+      throw new Error('Invalid Brain response: spatial_memory_patch.upsert must be an array with at most 16 entries.')
+    }
+    patch.upsert = value.upsert.map((entry, idx): SpatialMemoryUpsert => {
+      if (!isRecord(entry)) throw new Error(`Invalid Brain response: spatial_memory_patch.upsert[${idx}] must be an object.`)
+      assertAllowedKeys(entry, ['id', 'posCm', 'source', 'radiusCm', 'attached', 'notes'], `spatial_memory_patch.upsert[${idx}]`)
+      const id = nonEmptyString(entry.id, `spatial_memory_patch.upsert[${idx}].id`, 64)
+      if (!Array.isArray(entry.posCm) || entry.posCm.length !== 3) {
+        throw new Error(`Invalid Brain response: spatial_memory_patch.upsert[${idx}].posCm must have 3 coordinates.`)
+      }
+      const posCm = entry.posCm.map((c, ci) =>
+        boundedNumber(c, `spatial_memory_patch.upsert[${idx}].posCm[${ci}]`, -100, 100),
+      ) as [number, number, number]
+      const source = optionalString(entry.source, `spatial_memory_patch.upsert[${idx}].source`, 48)
+      const notes = optionalString(entry.notes, `spatial_memory_patch.upsert[${idx}].notes`, 160)
+      const radiusCm = entry.radiusCm === undefined
+        ? undefined
+        : boundedNumber(entry.radiusCm, `spatial_memory_patch.upsert[${idx}].radiusCm`, 0.5, 15)
+      if (entry.attached !== undefined && typeof entry.attached !== 'boolean') {
+        throw new Error(`Invalid Brain response: spatial_memory_patch.upsert[${idx}].attached must be a boolean.`)
+      }
+      return {
+        id,
+        posCm,
+        ...(source && { source }),
+        ...(radiusCm !== undefined && { radiusCm }),
+        ...(entry.attached !== undefined && { attached: entry.attached }),
+        ...(notes && { notes }),
+      }
+    })
+  }
+  return (patch.upsert?.length || patch.delete?.length) ? patch : undefined
+}
+
 function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): GoalPlan {
   if (!isRecord(value)) throw new Error('Invalid Brain response: expected a JSON object.')
-  assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'queue_op', 'request_recovery', 'fail_reason', 'goals'], 'plan')
+  assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'spatial_memory_patch', 'queue_op', 'request_recovery', 'fail_reason', 'goals'], 'plan')
   const diagnosis = nonEmptyString(value.diagnosis, 'diagnosis')
   if (typeof value.queue_op !== 'string' || !queueOperations.has(value.queue_op as QueueOperation)) {
     throw new Error('Invalid Brain response: queue_op is unsupported.')
@@ -235,6 +280,7 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
   }
   const queueOp = value.queue_op as QueueOperation
   const factsPatch = value.facts_patch === undefined ? undefined : stringArray(value.facts_patch, 'facts_patch', 60, 1000)
+  const spatialMemoryPatch = validateSpatialMemoryPatch(value.spatial_memory_patch)
   const failReason = optionalString(value.fail_reason, 'fail_reason', 1000)
   if (queueOp === 'TASK_FAIL' && !failReason) throw new Error('Invalid Brain response: TASK_FAIL requires fail_reason.')
   if (!Array.isArray(value.goals) || value.goals.length > 40) {
@@ -249,6 +295,7 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
   return {
     diagnosis,
     ...(factsPatch && { facts_patch: factsPatch }),
+    ...(spatialMemoryPatch && { spatial_memory_patch: spatialMemoryPatch }),
     queue_op: queueOp,
     request_recovery: value.request_recovery,
     ...(failReason && { fail_reason: failReason }),
@@ -438,6 +485,7 @@ export class Brain {
     return {
       plan: parsed,
       factsPatch,
+      ...(parsed.spatial_memory_patch && { spatialMemoryPatch: parsed.spatial_memory_patch }),
       rawText: response.content,
       usage: response.usage,
       provider: response.provider,
@@ -494,6 +542,7 @@ export class Brain {
         latestSensor: bundle.latestSensor,
         rawSummary: bundle.rawSummary,
         recentCerebellumObservations: bundle.recentCerebellumObservations ?? [],
+        ...(bundle.recentMeasurements?.length ? { recentMeasurements: bundle.recentMeasurements } : {}),
         snapshotError: bundle.snapshotError,
       }),
     ].join('\n')

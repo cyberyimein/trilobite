@@ -439,6 +439,7 @@ def build_telemetry_message(
         snap_contact_stop = False
     if mode != "vision" and snap_contact_stop and "contact_stop" not in signals:
         signals.append("contact_stop")
+    snap_spatial_memory: Any = "unknown" if mode == "vision" else obs_dict.get("_snapshotSpatialMemory", sensor.get("spatialMemory", []))
     sensor.update({
         "holdState": "unknown" if mode == "vision" else hold_state,
         "holdProfile": "unknown" if mode == "vision" else hold_profile,
@@ -446,6 +447,7 @@ def build_telemetry_message(
         "contactForceN": snap_contact_force,
         "contactDir": snap_contact_dir,
         "contactSurface": snap_contact_surface,
+        "spatialMemory": snap_spatial_memory,
         "reflexLocked": locked,
         "lockId": lock_id,
         "forceCalibrationVerified": executor.reflex.force_calibration_verified,
@@ -778,6 +780,15 @@ def create_app(
         observation = await asyncio.to_thread(service.capture_observation)
         return build_telemetry_message(service, observation, message_type="snapshot")
 
+    @app.post("/spatial_memory", dependencies=auth_dependencies)
+    async def spatial_memory_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            service.sync_spatial_memory,
+            str(payload.get("requestId", uuid.uuid4().hex)),
+            str(payload.get("episodeId", service.episode_id or "")),
+            payload.get("patch") if isinstance(payload.get("patch"), dict) else {},
+        )
+
     @app.post("/evaluate", dependencies=auth_dependencies)
     async def evaluate_endpoint() -> dict[str, Any]:
         result = await asyncio.to_thread(service.evaluate)
@@ -884,6 +895,21 @@ def create_app(
                     opcode_tail = task
                     track(task)
                     response = {"type": "request_ack", "requestType": "sync_goal", "requestId": payload.get("requestId", ""), "status": "QUEUED"}
+                elif message_type == "sync_spatial_memory":
+                    previous = opcode_tail
+                    task = asyncio.create_task(publish_executor_call(
+                        "spatial_memory_ack",
+                        service.sync_spatial_memory,
+                        (
+                            payload.get("requestId", ""),
+                            payload.get("episodeId", ""),
+                            payload.get("patch") if isinstance(payload.get("patch"), dict) else {},
+                        ),
+                        previous,
+                    ))
+                    opcode_tail = task
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "sync_spatial_memory", "requestId": payload.get("requestId", ""), "status": "QUEUED"}
                 elif message_type == "opcode":
                     previous = opcode_tail
                     cancel_event = threading.Event()

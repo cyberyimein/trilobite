@@ -60,6 +60,16 @@ export function formatSensorPacket(frame: TelemetryFrame) {
     const deltaStr = Array.isArray(lastAction.deltaCm) && lastAction.deltaCm.length === 3 ? ` delta=(${vector(lastAction.deltaCm)})cm` : ''
     lines.push(`LAST_ACTION: ${lastAction.op}${argsStr} -> ${lastAction.status}${noteStr}${deltaStr}`)
   }
+  const sm = sensor.spatialMemory
+  if (Array.isArray(sm) && sm.length > 0) {
+    const entries = sm.map((e) => {
+      const pos = Array.isArray(e.posCm) && e.posCm.length === 3 ? vector(e.posCm) : UNKNOWN
+      const unc = value(e.uncertaintyCm, 'cm')
+      const note = e.notes ? ` note="${e.notes}"` : ''
+      return `${e.id}: pos=(${pos})cm state=${value(e.state)} src=${value(e.source)} seen=#${value(e.lastSeenObsId)} unc=±${unc}${note}`
+    })
+    lines.push(`SPATIAL_MEMORY: ${entries.join(' ; ')}`)
+  }
   const hm = sensor.localHeightmap
   if (hm && typeof hm === 'object' && Array.isArray(hm.gridCm)) {
     const rows = hm.gridCm.map((row) =>
@@ -182,6 +192,7 @@ export class PerceptionRouter {
         tcpClearanceCm: UNKNOWN,
         localHeightmap: UNKNOWN,
         lastMeasurement: UNKNOWN,
+        spatialMemory: UNKNOWN,
         holdState: 'unknown',
         holdProfile: 'unknown',
         gripWidthCm: UNKNOWN,

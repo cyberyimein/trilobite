@@ -87,6 +87,38 @@ export type LastActionFeedback = {
   note?: string
   deltaCm?: Vec3
 }
+export type SpatialMemoryState = 'VISIBLE' | 'PARTIAL' | 'OCCLUDED' | 'ATTACHED' | 'DISTURBED' | 'LOST'
+export type SpatialMemoryEntry = {
+  id: string
+  posCm: Vec3
+  state: SpatialMemoryState
+  source: string
+  lastSeenObsId: number
+  uncertaintyCm: number
+  radiusCm?: number
+  attached?: boolean
+  notes?: string
+}
+export type SpatialMemoryUpsert = {
+  id: string
+  posCm: Vec3
+  source?: string
+  radiusCm?: number
+  attached?: boolean
+  notes?: string
+}
+export type SpatialMemoryPatch = {
+  upsert?: SpatialMemoryUpsert[]
+  delete?: string[]
+}
+export type SpatialMemoryAck = {
+  type?: 'spatial_memory_ack'
+  requestId?: string
+  episodeId: string
+  ok: boolean
+  reason?: string
+  spatialMemory: SpatialMemoryEntry[]
+}
 export type SensorPacket = {
   eePosCm?: Vec3 | 'unknown'
   eeRpyDeg?: Vec3 | 'unknown'
@@ -99,6 +131,7 @@ export type SensorPacket = {
   localHeightmap?: LocalHeightmap | null | 'unknown'
   lastMeasurement?: PixelMeasurement | 'unknown'
   lastAction?: LastActionFeedback
+  spatialMemory?: SpatialMemoryEntry[] | 'unknown'
   holdState?: HoldState
   holdProfile?: HoldProfile | 'unknown'
   gripWidthCm?: number | 'unknown'

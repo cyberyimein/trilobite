@@ -574,4 +574,54 @@ test('run timeout aborts a hung reset and vision mode filters causalKeyframes', 
   assert.equal(vision.causalKeyframes.length, 1)
   assert.equal(vision.causalKeyframes[0].sensor.holdState, 'unknown')
   assert.equal(vision.causalKeyframes[0].rawSummary, undefined)
+  assert.equal(vision.causalKeyframes[0].sensor.spatialMemory, 'unknown')
+})
+
+test('Brain spatial_memory_patch syncs to environment and appears in Cerebellum SENSOR_PACKET', async () => {
+  const env = new MockRobotEnv()
+  const seenCerebellumPackets: string[] = []
+  const brain = scriptedBrain([
+    JSON.stringify({
+      diagnosis: 'Recording measured green cube anchor and planning alignment.',
+      facts_patch: ['target: green_cube recorded'],
+      spatial_memory_patch: {
+        upsert: [{ id: 'green_cube', posCm: [9.6, 1.6, 4.0], source: 'base_rgbd', radiusCm: 2.0, attached: false }],
+      },
+      queue_op: 'REPLACE_ALL',
+      request_recovery: false,
+      goals: [
+        {
+          goalId: 'G-smem-1',
+          kind: 'INSPECT',
+          objective: 'Confirm shared spatial memory visibility.',
+          visualAnchor: 'green cube',
+          constraints: { maxStepCm: 5, speedScale: 0.5 },
+          successCriteria: 'Target confirmed.',
+          successChecks: [{ field: 'zCm', op: 'gte', value: 5 }],
+          abortConditions: [],
+          timeoutMs: 5000,
+        },
+      ],
+    }),
+    response('TASK_DONE'),
+  ])
+  const cerebellum = {
+    async chatStream(messages: Parameters<Model['chatStream']>[0], { onDelta }: Parameters<Model['chatStream']>[1]) {
+      const last = messages.at(-1)?.content
+      const text = Array.isArray(last) ? last.find((p) => p.type === 'text')?.text ?? '' : String(last ?? '')
+      seenCerebellumPackets.push(text)
+      onDelta('Green cube anchor is available in spatial memory.\ndone\n')
+      return { usage: { prompt_tokens: 50, completion_tokens: 10 } }
+    },
+  }
+  const agent = new RuaAgent({
+    env,
+    brainModel: brain,
+    cerebellumModel: cerebellum,
+    timeoutMs: 5000,
+  })
+  const result = await agent.run('Verify shared spatial memory.', 'StackCube-v1')
+  assert.equal(result.status, 'done')
+  assert.ok(seenCerebellumPackets.length >= 1)
+  assert.match(seenCerebellumPackets[0], /SPATIAL_MEMORY: green_cube: pos=\(9\.6, 1\.6, 4\)cm state=VISIBLE src=base_rgbd/)
 })
