@@ -32,6 +32,7 @@ from .config.timing import (
 )
 from .contact import estimate_contact
 from .depth_geometry import grasp_depth
+from .joint_guard import guarded_move
 from .explore_session import ExploreSessionManager
 from .maniskill_env import MockSimBackend, SimBackend
 from .motion_controller import MotionController, MotionError
@@ -447,9 +448,12 @@ class ActionExecutor:
             )
             started_mono_ms = self.backend.clock.capture_mono_ms()
             prev_tcp_cm = tuple(float(v) for v in self.backend.ee_pos_cm)
+            self.motion.last_feedback = {}
             self.motion.last_path_check = None
             try:
                 result = self._execute(command, observation, cancel_event)
+                if command.get("op") in MOTION_OPERATIONS and self.motion.last_feedback and getattr(self.backend, "observation_mode", None) != "vision":
+                    result["motionFeedback"] = self.motion.last_feedback
                 if "regionMeasurement" in result:
                     result["regionMeasurement"]["actionId"] = command["id"]
                 if self.motion.last_path_check:
@@ -472,6 +476,9 @@ class ActionExecutor:
                     self.last_observation = self._freeze_observation(self.backend.capture_observation())
                 receipt = self._store_receipt(
                     key, signature, command, status, reason,
+                    **({"motionFeedback": self.motion.last_feedback,
+                        "deltaCm": [v-u for v,u in zip(cur_tcp_cm,prev_tcp_cm)]}
+                        if command.get("op") in MOTION_OPERATIONS and getattr(self.backend,"observation_mode",None) != "vision" else {}),
                     **({"pathCheck": self.motion.last_path_check} if self.motion.last_path_check else {}),
                     actionObservationId=command["observationId"],
                     actionCaptureMonoMs=float(observation["captureMonoMs"]),
@@ -718,7 +725,7 @@ class ActionExecutor:
                 calibration_verified = getattr(self.backend, "force_calibration_verified", None)
                 if calibration_verified is not None and not self._force_calibration_explicit:
                     self.reflex.set_force_calibration_verified(bool(calibration_verified))
-                left_force, right_force = self._finger_forces()
+                left_force, right_force = self.reflex.finger_forces(self.backend)
                 state = self.reflex.activate_hold(
                     profile,
                     width,
@@ -758,15 +765,15 @@ class ActionExecutor:
                         state = HoldState.EMPTY
                         break
                     width = float(getattr(self.backend, "grip_width_cm", width))
-                    left_force, right_force = self._finger_forces()
+                    left_force, right_force = self.reflex.finger_forces(self.backend)
                     state = self.reflex.hold_state
                 return {"note": state.value}
             if verb == "release":
                 if len(args) != 1:
                     raise MotionError("invalid_arguments")
-                self.backend.release_object()  # type: ignore[attr-defined]
+                release_note = self.backend.release_object()  # type: ignore[attr-defined]
                 self.reflex.release_hold()
-                return {"note": "OPEN", "_completedAtSeal": bool(self.backend.clock.sealed)}
+                return {"note": release_note or "OPEN", "_completedAtSeal": bool(self.backend.clock.sealed)}
             if verb == "set":
                 if len(args) != 2 or not 0.0 <= float(args[1]) <= 1.0:
                     raise MotionError("invalid_arguments")
@@ -777,50 +784,8 @@ class ActionExecutor:
             raise MotionError("invalid_arguments")
         return self.motion.execute(operation, args, self.backend, self.reflex, observation, cancel_event)  # type: ignore[arg-type]
 
-    def _finger_forces(self) -> tuple[float | None, float | None]:
-        getter = getattr(self.backend, "get_finger_contact_forces", None)
-        if callable(getter):
-            values = getter()
-            if isinstance(values, (tuple, list)) and len(values) >= 2:
-                return (
-                    None if values[0] is None else float(values[0]),
-                    None if values[1] is None else float(values[1]),
-                )
-        left = getattr(self.backend, "left_finger_contact_force_n", None)
-        right = getattr(self.backend, "right_finger_contact_force_n", None)
-        return (
-            None if left is None else float(left),
-            None if right is None else float(right),
-        )
-
     def update_hold_feedback(self) -> HoldState:
-        left_force, right_force = self._finger_forces()
-        if (
-            (
-                not bool(getattr(self.backend, "grasped", False))
-                or (
-                    left_force is not None
-                    and right_force is not None
-                    and left_force + right_force == 0.0
-                    and getattr(self.backend, "_slip_started_ms", None) is None
-                )
-            )
-            and (left_force is None or right_force is None or left_force + right_force < 0.5)
-        ):
-            left_force = None
-            right_force = None
-        state = self.reflex.update_hold_feedback(
-            bool(getattr(self.backend, "grasped", False)),
-            float(getattr(self.backend, "grip_width_cm", 0.0)),
-            self.backend.clock.simulation_time_ms,
-            left_force_n=left_force,
-            right_force_n=right_force,
-            width_contraction_rate_cm_s=float(getattr(self.backend, "width_contraction_rate_cm_s", 0.0)),
-        )
-        setter = getattr(self.backend, "set_squeeze_target_n", None)
-        if self.reflex.force_calibration_verified and callable(setter):
-            setter(self.reflex.commanded_squeeze_target_n)
-        return state
+        return self.reflex.update_from_backend(self.backend)
 
     def preempt(self, episode_id: str, epoch: int, goal_id: str, batch_id: str | None = None) -> bool:
         if not self._is_strict_integer(epoch):
@@ -1013,7 +978,12 @@ class ActionExecutor:
                                 "backoff": True,
                                 "writer": "reflex_engine",
                             }
-                            if not self.backend.move_tcp(safe_target, backoff_control):
+                            try:
+                                if not guarded_move(self.backend, safe_target, backoff_control):
+                                    break
+                            except ValueError as error:
+                                self.reflex.report_motion_refusal(str(error), None)
+                                fresh_obs_ok = False
                                 break
                             contact_force = getattr(self.backend, "contact_force_n", None)
                             recovery_limit = max(
@@ -1375,6 +1345,8 @@ class ActionExecutor:
                 if callable(orig_ori_tcp):
                     self.backend.orient_tcp = _wrap_mock(orig_ori_tcp)  # type: ignore[method-assign]
 
+            self.motion.last_feedback = {}
+            self.motion.last_path_check = None
             try:
                 result = self.motion.execute(op_name, list(args), self.backend, self.reflex, exec_obs)
                 status = "COMPLETED"
@@ -1449,6 +1421,7 @@ class ActionExecutor:
                 "actualYawDeltaDeg": actual_yaw_delta,
                 "observationId": int(new_obs.get("observationId", 0)),
                 "observation": new_obs,
+                **({"motionFeedback": self.motion.last_feedback} if is_motion and getattr(self.backend,"observation_mode",None) != "vision" else {}),
                 **({"pathCheck": self.motion.last_path_check} if is_motion and self.motion.last_path_check else {}),
                 **({"regionMeasurement": region} if region else {}),
                 **({"measurement": measurement, "measurementId": measurement_id} if measurement is not None else {}),

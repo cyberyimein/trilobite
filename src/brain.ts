@@ -235,7 +235,7 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal
     approxTargetCm = value.approxTargetCm.map((coordinate, index) => boundedNumber(coordinate, 'approxTargetCm[' + index + ']', -100, 100)) as Goal['approxTargetCm']
   }
   const checked = validateSuccessChecks(value.successChecks, goalId)
-  if (checked?.length) {
+  if (checked?.length && value.kind === 'GRASP') {
     const checksHold = checked.some((c) => c.field === 'holdState' && c.value === 'HOLDING')
     const checksZ = checked.some((c) => c.field === 'zCm')
     const requiresLift = /\b(?:lift(?:ed|ing)?|raise(?:d|ing)?|elevat(?:e|ed|ing)|clear of the table|off the table|above the table)\b/i.test(
@@ -517,25 +517,30 @@ export class Brain {
     const imageCount = countImageParts(callMessages)
     let response = await this.callModel(callMessages, signal)
     signal.throwIfAborted()
-    let parsed: GoalPlan
-    try {
-      parsed = validatePlan(parseJson(response.content), wakeContext.epoch, new Set(this.committedGoalIds))
-    } catch (firstError) {
-      const repairMessages: Message[] = [
-        ...callMessages,
-        { role: 'assistant', content: response.content },
-        {
-          role: 'user',
-          content:
-            'Your previous JSON failed schema validation: ' +
-            (firstError instanceof Error ? firstError.message : String(firstError)) +
-            ' Return one valid JSON object matching the exact schema (queue_op REPLACE_ALL/APPEND/PREEMPT_INSERT requires at least one goal with a fresh goalId; speedScale must be in [0.2, 1.0]; or use TASK_DONE/TASK_FAIL with goals: []).',
-        },
-      ]
-      response = await this.callModel(repairMessages, signal)
-      signal.throwIfAborted()
-      parsed = validatePlan(parseJson(response.content), wakeContext.epoch, new Set(this.committedGoalIds))
+    let parsed: GoalPlan | undefined
+    let repairMessages: Message[] = [...callMessages]
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        parsed = validatePlan(parseJson(response.content), wakeContext.epoch, new Set(this.committedGoalIds))
+        break
+      } catch (validationError) {
+        if (attempt >= 2) throw validationError
+        repairMessages = [
+          ...repairMessages,
+          { role: 'assistant', content: response.content },
+          {
+            role: 'user',
+            content:
+              'Your previous JSON failed schema validation: ' +
+              (validationError instanceof Error ? validationError.message : String(validationError)) +
+              ' Return one valid JSON object matching the exact schema (queue_op REPLACE_ALL/APPEND/PREEMPT_INSERT requires at least one goal with a fresh goalId; speedScale must be in [0.2, 1.0]; or use TASK_DONE/TASK_FAIL with goals: []).',
+          },
+        ]
+        response = await this.callModel(repairMessages, signal)
+        signal.throwIfAborted()
+      }
     }
+    if (!parsed) throw new Error('Invalid Brain response: failed to produce a valid plan.')
     const factsPatch = [...(parsed.facts_patch ?? [])]
     const pending = this.pendingTurns.get(response.content) ?? []
     pending.push({ userMessage, ...(compactedMessages && { compactedMessages }) })

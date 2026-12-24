@@ -8,10 +8,10 @@ import type { Model } from './llm.ts'
 import { PerceptionRouter } from './perception.ts'
 import { diff, grayscale } from './screen-watch.ts'
 import type { Trace } from './trace.ts'
-import { REGION_MAX_SIDE_PX } from './robot-opcode.ts'
+import { REGION_MAX_SIDE_PX, REGION_MIN_SIDE_PX } from './robot-opcode.ts'
 import type { RobotEnv } from './robot-env.ts'
-import type { EvaluateResult, Goal, PathCheck, PixelMeasurement, RegionMeasurement, ReflexEvent, TelemetryFrame } from './robot-types.ts'
-import { DeterministicDetector, WakeManager, type WakeBundle, type WakeEvent, type WakeExecutionContext } from './wake-manager.ts'
+import type { EvaluateResult, Goal, LastActionFeedback, PathCheck, PixelMeasurement, RegionMeasurement, ReflexEvent, TelemetryFrame } from './robot-types.ts'
+import { DeterministicDetector, translationOps, WakeManager, type WakeBundle, type WakeEvent, type WakeExecutionContext } from './wake-manager.ts'
 
 export type RuaResult = {
   status: 'done' | 'failed'
@@ -58,12 +58,15 @@ export class RuaAgent {
   private resetMetadata: Record<string, unknown> = {}
   private recentCerebellumObservations: string[] = []
   private lastRegion?: RegionMeasurement
+  private lastMotion?: LastActionFeedback
   private lastPathCheck?: PathCheck
   private recentMeasurements: PixelMeasurement[] = []
   private exploreSummaries: Record<string, unknown>[] = []
   private goalTimer?: ReturnType<typeof setTimeout>
   private recoveryRetryTimer?: ReturnType<typeof setTimeout>
   private recoveryDenials = new Map<string, number>()
+  private brainRetryTimer?: ReturnType<typeof setTimeout>
+  private brainValidationFailures = 0
   private lookaheadRequestedForGoalId?: string
   private wakes = 0
   private done = false
@@ -104,6 +107,7 @@ export class RuaAgent {
     this.finalResult = undefined
     this.recentCerebellumObservations = []
     this.lastRegion = undefined
+    this.lastMotion = undefined
     this.lastPathCheck = undefined
     this.recentMeasurements = []
     this.exploreSummaries = []
@@ -111,6 +115,9 @@ export class RuaAgent {
     this.lookaheadRequestedForGoalId = undefined
     if (this.recoveryRetryTimer) clearTimeout(this.recoveryRetryTimer)
     this.recoveryRetryTimer = undefined
+    if (this.brainRetryTimer) clearTimeout(this.brainRetryTimer)
+    this.brainRetryTimer = undefined
+    this.brainValidationFailures = 0
 
     const terminal = new Promise<RuaResult>((resolve) => {
       this.finish = resolve
@@ -179,6 +186,8 @@ export class RuaAgent {
       if (this.goalTimer) clearTimeout(this.goalTimer)
       if (this.recoveryRetryTimer) clearTimeout(this.recoveryRetryTimer)
       this.recoveryRetryTimer = undefined
+      if (this.brainRetryTimer) clearTimeout(this.brainRetryTimer)
+      this.brainRetryTimer = undefined
       this.scheduler?.stop()
       this.unsubscribeTraceTelemetry?.()
       this.unsubscribeTraceTelemetry = undefined
@@ -225,7 +234,7 @@ export class RuaAgent {
 
   private installScheduler() {
     const clock = this.resetMetadata?.clock as { mode?: string } | undefined
-    const actionValidForMs = clock?.mode === 'paused' ? 10_000 : undefined
+    const actionValidForMs = clock?.mode === 'paused' ? 15_000 : undefined
     this.scheduler = new DecisionScheduler({
       goals: this.goals,
       perception: this.perception,
@@ -329,6 +338,12 @@ export class RuaAgent {
           }
         }
         this.recordSensor(after)
+        if (this.perception.mode !== 'vision' && receipt.motionFeedback) {
+          this.lastMotion = { op: action.op, args: action.args, status: receipt.status, note: receipt.note, motionFeedback: receipt.motionFeedback }
+          this.traceEvent('motion_feedback', { actionId: action.id, op: action.op, note: receipt.note, ...receipt.motionFeedback })
+        }
+        this.detector?.recordMotionResult(action.op, receipt.status, receipt.note)
+        if (!translationOps.has(action.op)) return
         const beforePosition = before.sensor.eePosCm
         const afterPosition = after.sensor.eePosCm
         if (!Array.isArray(beforePosition) || !Array.isArray(afterPosition)) return
@@ -367,6 +382,7 @@ export class RuaAgent {
       ? {
           ...latest.sensor,
           ...(lastMeasurement && { lastMeasurement }),
+          ...(this.lastMotion && this.perception.mode !== 'vision' && { lastMotion: this.lastMotion }),
           ...(this.lastPathCheck && this.perception.mode !== 'vision' && { lastPathCheck: this.lastPathCheck }),
           ...(this.lastRegion && this.perception.mode !== 'vision' && { lastRegion: this.lastRegion }),
           ...(activeLockId && { reflexLocked: true, lockId: activeLockId }),
@@ -404,9 +420,38 @@ export class RuaAgent {
       wakeGeneration: context.wakeGeneration,
       events: bundle.events.map((event) => ({ code: event.code, priority: event.priority })),
     })
-    const turn = this.options.trace
-      ? await this.options.trace.inferLayer('brain', () => this.brain.plan(bundle, context.signal))
-      : await this.brain.plan(bundle, context.signal)
+    let turn
+    try {
+      turn = this.options.trace
+        ? await this.options.trace.inferLayer('brain', () => this.brain.plan(bundle, context.signal))
+        : await this.brain.plan(bundle, context.signal)
+    } catch (error) {
+      if (context.signal.aborted || !context.isCurrent() || this.terminalStarted) return
+      const msg = error instanceof Error ? error.message : String(error)
+      if (msg.includes('Invalid Brain response') || msg.includes('JSON')) {
+        this.brainValidationFailures++
+        this.traceEvent('brain_plan_invalid', {
+          wakeGeneration: context.wakeGeneration,
+          attempt: this.brainValidationFailures,
+          error: msg,
+        })
+        if (this.brainValidationFailures < 3) {
+          if (this.brainRetryTimer) clearTimeout(this.brainRetryTimer)
+          this.brainRetryTimer = setTimeout(() => {
+            this.brainRetryTimer = undefined
+            if (this.terminalStarted) return
+            this.requestWake({
+              code: 'BRAIN_REPLAN_RETRY',
+              priority: 'P1',
+              detail: `Previous Brain plan failed validation (${msg}); re-plan cleanly with valid JSON schema.`,
+            })
+          }, 300)
+          return
+        }
+      }
+      throw error
+    }
+    this.brainValidationFailures = 0
     if (!context.isCurrent()) {
       this.brain.discardTurn(turn.rawText)
       return
@@ -604,7 +649,7 @@ export class RuaAgent {
         `Current observationId=${currentObsId}, pose=${JSON.stringify(currentObs?.sensor?.eePosCm)}, rpy=${JSON.stringify(currentObs?.sensor?.eeRpyDeg)}`,
         collectedMeasurements.length ? `Measurements so far: ${JSON.stringify(collectedMeasurements.slice(-6))}` : '',
         collectedActions.length ? `Last action: ${JSON.stringify(collectedActions.at(-1))}` : '',
-        `For a patch use measure_pixel args [camera,u,v,sidePx] with integer side 1..${REGION_MAX_SIDE_PX}. Each surface has its own measurementId. Validate identity before use.`,
+        `For a patch use measure_pixel args [camera,u,v,sidePx] with integer side ${REGION_MIN_SIDE_PX}..${REGION_MAX_SIDE_PX}. Each surface has its own measurementId. Validate identity before use.`,
         'Return ONLY a JSON object: either {"thought":"...","op":"measure_pixel","args":["base"|"wrist",u,v]} (or batch {"actions":[{"op":"measure_pixel","args":[...]}]}), or ONE bounded non-contact motion {"thought":"...","op":"move_delta"|"move_ee"|"move_to"|"orient"|"rotate"|"align_pixel","args":[...]}, or {"thought":"...","end":true,"reason":"..."} to return to start.',
       ].filter(Boolean).join('\n')
       let decision
@@ -636,7 +681,7 @@ export class RuaAgent {
           op: act.op,
           args: act.args,
         })
-        this.traceEvent('explore_action', { sessionId, actionId, op: act.op, status: ack.status, note: ack.note, measurementId: ack.measurementId, pathCheck: ack.pathCheck })
+        this.traceEvent('explore_action', { sessionId, actionId, op: act.op, status: ack.status, note: ack.note, measurementId: ack.measurementId, motionFeedback: ack.motionFeedback, pathCheck: ack.pathCheck })
         if (!isReadOnly) motionExecuted = true
         if (ack.observation) {
           currentObs = ack.observation
@@ -647,7 +692,7 @@ export class RuaAgent {
           this.traceEvent('explore_region', { sessionId, actionId, region: ack.regionMeasurement })
         }
         if (ack.measurement) collectedMeasurements.push(ack.measurement as unknown as Record<string, unknown>)
-        collectedActions.push({ actionId, op: act.op, status: ack.status, note: ack.note, actualDeltaCm: ack.actualDeltaCm, actualYawDeltaDeg: ack.actualYawDeltaDeg, pathCheck: ack.pathCheck, observationId: currentObsId })
+        collectedActions.push({ actionId, op: act.op, status: ack.status, note: ack.note, actualDeltaCm: ack.actualDeltaCm, actualYawDeltaDeg: ack.actualYawDeltaDeg, motionFeedback: ack.motionFeedback, pathCheck: ack.pathCheck, observationId: currentObsId })
         if (ack.status === 'STALE') {
           // Fresh HD observation is now loaded in currentObs/currentObsId; stop batch so Brain re-decides on the fresh frame.
           break
@@ -891,7 +936,7 @@ export class RuaAgent {
       this.detector?.setActiveGoal(undefined)
       return
     }
-    const effectiveTimeoutMs = Math.max(goal.timeoutMs, this.options.minGoalTimeoutMs ?? 90_000)
+    const effectiveTimeoutMs = Math.max(goal.timeoutMs, this.options.minGoalTimeoutMs ?? 0)
     this.detector?.setActiveGoal({ ...goal, timeoutMs: effectiveTimeoutMs })
     this.goalTimer = setTimeout(() => {
       this.detector?.checkGoalTimeout(performance.now())
@@ -964,6 +1009,8 @@ export class RuaAgent {
     this.goalTimer = undefined
     if (this.recoveryRetryTimer) clearTimeout(this.recoveryRetryTimer)
     this.recoveryRetryTimer = undefined
+    if (this.brainRetryTimer) clearTimeout(this.brainRetryTimer)
+    this.brainRetryTimer = undefined
     const freeze = this.scheduler?.freeze('terminal:' + reason)
     this.scheduler?.stop()
     this.wakeManager?.abort('Terminal transition: ' + reason)

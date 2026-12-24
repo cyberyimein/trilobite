@@ -1,0 +1,203 @@
+import unittest
+
+from pc_server.maniskill_env import MockSimBackend, ManiSkillBackend
+from pc_server.motion_controller import MotionController, MotionError
+from pc_server.reflex_engine import ReflexEngine, HoldState
+from pc_server.action_executor import ActionExecutor
+
+
+class MotionReliability(unittest.TestCase):
+    def setUp(self):
+        self.b = MockSimBackend()
+        self.b.reset("test")
+        self.m = MotionController()
+        self.r = ReflexEngine()
+
+    def test_stationary_backend_never_completes_micro_commands(self):
+        b = self.b
+        b.move_tcp = b.rotate_tcp = b.orient_tcp = lambda *args: b.clock.step_control()
+        for op, args in [
+            ("move_delta", [0.07, 0, 0]),
+            ("descend", [-0.1]),
+            ("rotate", [-1]),
+            ("orient", [180, 0, 2]),
+        ]:
+            with self.subTest(op=op), self.assertRaises(MotionError):
+                self.m.execute(op, args, b, ReflexEngine())
+
+    def test_failed_receipt_preserves_actual_rotational_drift(self):
+        e = ActionExecutor(self.b)
+        ep = e.reset("test")["episodeId"]
+        e.sync_goal("sg", ep, 1, 1, "g", {})
+        e.heartbeat()
+
+        def drift(*args):
+            x, y, z = self.b.ee_pos_cm
+            self.b.ee_pos_cm = (x, y, z - 0.01)
+            return self.b.clock.step_control()
+
+        self.b.rotate_tcp = drift
+        receipt = e.submit_opcode(
+            dict(
+                episodeId=ep,
+                epoch=1,
+                goalId="g",
+                batchId="b",
+                id=1,
+                observationId=e.capture_observation()["observationId"],
+                validForMs=1000,
+                dependsOn=[],
+                op="rotate",
+                args=[5],
+            )
+        )
+        self.assertEqual(receipt["status"], "FAILED")
+        self.assertLess(receipt["deltaCm"][2], 0)
+        self.assertEqual(receipt["motionFeedback"]["actualRpyDeltaDeg"][2], 0)
+
+    def near_limit(self):
+        self.b.min_joint_margin_deg = 0.23
+        self.b.joint_margins_deg = [(90, 0.23), (1, 90)]
+        self.b.predict_joint_margins = lambda *args: [(89, 0.6), (0.9, 90)]
+
+    def test_all_axes_and_home_reject_secondary_limit_without_moving(self):
+        self.near_limit()
+        for op, args in [
+            ("rotate", [1]),
+            ("orient", [180, 0, 1]),
+            ("home", []),
+            ("move_delta", [0, 0, 1]),
+        ]:
+            with (
+                self.subTest(op=op),
+                self.assertRaisesRegex(MotionError, "JOINT_LIMIT"),
+            ):
+                self.m.execute(op, args, self.b, self.r)
+            self.assertEqual(self.b.clock.physics_steps, 0)
+            self.assertEqual(self.m.last_feedback["joint"]["joint"], 2)
+
+    def test_horizontal_escape_and_stop_on_actual_regression(self):
+        self.near_limit()
+        b = self.b
+        b.predict_joint_margins = lambda *args: [(89, 0.6), (2, 89)]
+        move = b.move_tcp
+
+        def recover(*args):
+            b.joint_margins_deg = [(89, 0.5), (2, 89)]
+            return move(*args)
+
+        b.move_tcp = recover
+        self.m.execute("move_delta", [-0.1, 0, 0], b, self.r)
+        self.assertAlmostEqual(self.m.last_feedback["joint"]["actualMarginDeg"], 0.5)
+        b.predict_joint_margins = lambda *args: [(89, 0.7), (3, 88)]
+        before = b.clock.control_steps
+        with self.assertRaisesRegex(MotionError, "JOINT_LIMIT"):
+            self.m.execute("move_delta", [0, 0, 0.1, 0.1], b, self.r)
+        self.assertEqual(b.clock.control_steps, before + 1)
+
+    def test_calibrated_force_does_not_override_bad_width_or_negative_contact(self):
+        for w, contact in [(0.1, True), (7.6, True), (4, False)]:
+            r = ReflexEngine(force_calibration_verified=True)
+            self.assertEqual(
+                r.activate_hold("normal", w, contact, left_force_n=4, right_force_n=4),
+                HoldState.EMPTY,
+            )
+
+    def test_small_stalled_commands_trigger_detection(self):
+        self.r.observe_motion(0.1, 0, 0)
+        self.assertEqual(self.r.observe_motion(0.1, 0, 500)["code"], "MOTION_STALL")
+
+    def test_jammed_release_does_not_report_open(self):
+        b = ManiSkillBackend.__new__(ManiSkillBackend)
+        b.clock = self.b.clock
+        b.grip_width_cm = 4
+        b.grasped = True
+        b._step_action = lambda *args: b.clock.step_control()
+        b._refresh_robot_state = lambda: None
+        with self.assertRaisesRegex(RuntimeError, "gripper_not_open"):
+            b.release_object()
+
+    def test_explore_return_does_not_skip_joint_guard(self):
+        from pc_server.simulation_clock import SimulationClock
+
+        b = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=200))
+        e = ActionExecutor(b)
+        ep = e.reset("guard")["episodeId"]
+        e.sync_goal("sg", ep, 1, 1, "g", {})
+        e.heartbeat()
+        start = e.explore_start("start", ep, 1, "g", "inspect", allow_motion=True)
+        sid = start["sessionId"]
+        move = e.explore_action(
+            sid, ep, 1, 1, start["startObservationId"], "move_delta", [1, 0, 0]
+        )
+        self.assertEqual(move["status"], "COMPLETED")
+        b.min_joint_margin_deg = 0.2
+        steps = b.clock.physics_steps
+        self.assertEqual(e.explore_end(sid, "end", "done")["returnResult"], "BLOCKED")
+        self.assertEqual(b.clock.physics_steps, steps)
+
+    def test_rejected_step_suggests_only_a_preflighted_direction(self):
+        self.near_limit()
+        b = self.b
+        x = b.ee_pos_cm[0]
+        b.predict_joint_margins = lambda target, rpy: (
+            [(90, 0.6), (2, 89)] if target[0] < x else [(90, 0.1), (2, 89)]
+        )
+        with self.assertRaisesRegex(MotionError, "JOINT_LIMIT"):
+            self.m.execute("move_delta", [0, 0, 0.1], b, self.r)
+        self.assertAlmostEqual(self.m.last_feedback["recoveryDeltaCm"][0], -0.1)
+        self.assertEqual(self.m.last_feedback["recoveryDeltaCm"][1:], [0, 0])
+        self.assertEqual(b.clock.physics_steps, 0)
+
+    def test_adapter_predicts_without_writing_arm_targets(self):
+        from unittest.mock import MagicMock, patch
+        from types import SimpleNamespace
+        import math
+
+        b = ManiSkillBackend.__new__(ManiSkillBackend)
+        arm = MagicMock()
+        arm.config.use_target = False
+        arm.config.use_delta = True
+        arm.scene.gpu_sim_enabled = False
+        b.env = SimpleNamespace(
+            agent=SimpleNamespace(controller=SimpleNamespace(controllers={"arm": arm}))
+        )
+        b.ee_pos_cm = (0, 0, 10)
+        b.ee_rpy_deg = (180, 0, 0)
+        b.arm_limits = [(-math.pi, math.pi)] * 7
+        b._make_action = lambda *args: [0.0] * 7
+        arm.kinematics.compute_ik.return_value = [[math.pi / 2] * 7]
+        with patch.dict("sys.modules", torch=MagicMock()):
+            pred = b.predict_joint_margins((0, 0, 11), None)
+            self.assertEqual(pred, [(270.0, 90.0)] * 7)
+            arm.kinematics.compute_ik.return_value = None
+            self.assertIsNone(b.predict_joint_margins((0, 0, 11), None))
+        arm.set_action.assert_not_called()
+        arm.set_drive_targets.assert_not_called()
+
+    def test_release_at_termination_requires_measured_separation(self):
+        for force, reason, ok in [
+            (0.0, "terminated", True),
+            (2.0, "terminated", False),
+            (0.0, "truncated", False),
+        ]:
+            b = ManiSkillBackend.__new__(ManiSkillBackend)
+            b.clock = MockSimBackend().clock
+            b.grip_width_cm = 4.0
+            b.grasped = True
+
+            def step(*args):
+                self.assertFalse(b.clock.sealed)
+                b.clock._seal(reason)
+                b.grip_width_cm = 5.8
+                b.grasped = False
+                b.left_finger_contact_force_n = b.right_finger_contact_force_n = force
+                return True
+
+            b._step_action = step
+            b._refresh_robot_state = lambda: None
+            if ok:
+                self.assertEqual(b.release_object(), "RELEASED_AT_TERMINATION")
+            else:
+                with self.assertRaisesRegex(RuntimeError, "episode_sealed"):
+                    b.release_object()

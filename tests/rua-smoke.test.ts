@@ -741,7 +741,7 @@ test('Brain validator rejects lift goal missing zCm successCheck and repairs aut
               successCriteria: 'Peg is held and lifted clear of the table.',
               successChecks: [{ field: 'holdState', op: 'eq', value: 'HOLDING' }],
               abortConditions: [],
-              timeoutMs: 10000,
+              timeoutMs: 300,
             }],
           }),
         }
@@ -774,4 +774,49 @@ test('Brain validator rejects lift goal missing zCm successCheck and repairs aut
   assert.equal(calls, 2, 'validator should trigger repair when lift goal lacks zCm check')
   assert.equal(turn.plan.goals[0].goalId, 'G-lift-ok')
   assert.equal(turn.plan.goals[0].successChecks?.length, 2)
+})
+
+test('non-GRASP hold-preserving lift goal is allowed and Brain validation failure retries instead of aborting', async () => {
+  let calls = 0
+  const env = new MockRobotEnv()
+  const brain = {
+    async chat() {
+      calls++
+      // First 3 calls fail schema validation (initial + 2 repairs) -> should trigger BRAIN_REPLAN_RETRY, not immediate fail
+      if (calls <= 3) {
+        return { content: '{"diagnosis":"bad","queue_op":"REPLACE_ALL","request_recovery":false,"goals":[]}' }
+      }
+      // 4th call returns a TRANSPORT goal mentioning raise/clear with holdState==HOLDING (no zCm required)
+      if (calls === 4) {
+        return {
+          content: JSON.stringify({
+            diagnosis: 'Raise held peg slightly to clear sightline.',
+            queue_op: 'REPLACE_ALL',
+            request_recovery: false,
+            goals: [{
+              goalId: 'G-clear-view',
+              kind: 'TRANSPORT',
+              objective: 'Raise the held peg to clear the box sightline.',
+              visualAnchor: 'box face',
+              constraints: { maxStepCm: 5, speedScale: 0.5, holdProfile: 'normal' },
+              successCriteria: 'Held peg raised clear of sightline.',
+              successChecks: [{ field: 'holdState', op: 'eq', value: 'HOLDING' }],
+              abortConditions: [],
+              timeoutMs: 300,
+            }],
+          }),
+        }
+      }
+      return { content: response('TASK_DONE') }
+    },
+  }
+  const agent = new RuaAgent({
+    env,
+    brainModel: brain,
+    cerebellumModel: deterministicCerebellum(),
+    timeoutMs: 5000,
+  })
+  const result = await agent.run('Retry after invalid Brain JSON.', 'PegInsertionSide-v1')
+  assert.equal(result.status, 'done')
+  assert.ok(calls >= 5)
 })

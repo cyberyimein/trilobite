@@ -8,11 +8,12 @@ from enum import Enum
 from typing import Any, Callable
 
 from .config.motion import DEFAULT_MAX_STEP_CM, HARD_MAX_STEP_CM
+from .config.motion import STALL_PROGRESS_FRACTION, STALL_WINDOW_MS, STALL_WINDOWS_TO_LOCK
+from .config.perception import (GRIP_SIGNAL_FLOOR_N, GRASP_MIN_WIDTH_CM, GRASP_MAX_WIDTH_CM, SEAT_CONTACT_N, SEAT_FREE_N, SLIP_CONTRACTION_CM_S)
 from .config.safety import (
     DEFAULT_FORCE_STOP_N,
     DEFAULT_GRIP_FORCE_CAP_N,
     DEFAULT_TOUCH_STOP_N,
-    MIN_JOINT_MARGIN_DEG,
     RECOVERY_FORCE_FLOOR_N,
     RECOVERY_FORCE_HYSTERESIS_RATIO,
     TABLE_CLEARANCE_FLOOR_CM,
@@ -269,6 +270,52 @@ class ReflexEngine:
             "keepLevel": self.keep_level,
         }
 
+    @staticmethod
+    def finger_forces(backend) -> tuple[float | None, float | None]:
+        getter = getattr(backend, "get_finger_contact_forces", None)
+        if callable(getter):
+            values = getter()
+            if isinstance(values, (tuple, list)) and len(values) >= 2:
+                return (
+                    None if values[0] is None else float(values[0]),
+                    None if values[1] is None else float(values[1]),
+                )
+        left = getattr(backend, "left_finger_contact_force_n", None)
+        right = getattr(backend, "right_finger_contact_force_n", None)
+        return (
+            None if left is None else float(left),
+            None if right is None else float(right),
+        )
+
+    def update_from_backend(self, backend) -> HoldState:
+        left_force, right_force = self.finger_forces(backend)
+        if (
+            (
+                not bool(getattr(backend, "grasped", False))
+                or (
+                    left_force is not None
+                    and right_force is not None
+                    and left_force + right_force == 0.0
+                    and getattr(backend, "_slip_started_ms", None) is None
+                )
+            )
+            and (left_force is None or right_force is None or left_force + right_force < GRIP_SIGNAL_FLOOR_N)
+        ):
+            left_force = None
+            right_force = None
+        state = self.update_hold_feedback(
+            bool(getattr(backend, "grasped", False)),
+            float(getattr(backend, "grip_width_cm", 0.0)),
+            backend.clock.simulation_time_ms,
+            left_force_n=left_force,
+            right_force_n=right_force,
+            width_contraction_rate_cm_s=float(getattr(backend, "width_contraction_rate_cm_s", 0.0)),
+        )
+        setter = getattr(backend, "set_squeeze_target_n", None)
+        if self.force_calibration_verified and callable(setter):
+            setter(self.commanded_squeeze_target_n)
+        return state
+
     def activate_hold(
         self,
         profile: str,
@@ -294,23 +341,23 @@ class ReflexEngine:
         self._last_grip_width_cm = float(grip_width_cm)
         self._last_width_sample_ms = float(simulation_time_ms)
         if not self.force_calibration_verified:
-            self.hold_state = HoldState.HOLDING if contact_confirmed and grip_width_cm >= 0.3 else HoldState.EMPTY
+            self.hold_state = HoldState.HOLDING if contact_confirmed and GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM else HoldState.EMPTY
             return self.hold_state
 
-        if left_force_n is None and right_force_n is None and contact_confirmed and grip_width_cm >= 0.3:
+        if left_force_n is None and right_force_n is None and contact_confirmed and GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM:
             left_force_n = right_force_n = self.hold_bounds["F_target"] / 2.0
         left = max(0.0, float(left_force_n or 0.0))
         right = max(0.0, float(right_force_n or 0.0))
         self.current_grip_force_n = left + right
-        if (left >= 0.6 and right < 0.2) or (right >= 0.6 and left < 0.2):
+        if (left >= SEAT_CONTACT_N and right < SEAT_FREE_N) or (right >= SEAT_CONTACT_N and left < SEAT_FREE_N):
             self.hold_state = HoldState.COMPLIANT_SEAT
             self._emit(
                 "COMPLIANT_SEAT",
                 "MINOR",
-                contactingFinger="left" if left >= 0.6 else "right",
+                contactingFinger="left" if left >= SEAT_CONTACT_N else "right",
                 profile=profile,
             )
-        elif self._bilateral_contact(left, right):
+        elif contact_confirmed and GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM and self._bilateral_contact(left, right):
             self._latch_hold(left + right)
         else:
             self.hold_state = HoldState.EMPTY
@@ -344,12 +391,12 @@ class ReflexEngine:
         right = max(0.0, float(right_force_n))
         self.current_grip_force_n = left + right
         if not self.force_calibration_verified:
-            if grip_width_cm >= 0.3 and self.current_grip_force_n > 0.0:
+            if GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM and self.current_grip_force_n > 0.0:
                 self._latch_hold(self.current_grip_force_n)
             else:
                 self.hold_state = HoldState.EMPTY
             return {"state": self.hold_state.value, "shiftCm": 0.0}
-        if grip_width_cm >= 0.3 and self._bilateral_contact(left, right):
+        if GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM and self._bilateral_contact(left, right):
             self._latch_hold(left + right)
             return {"state": self.hold_state.value, "shiftCm": 0.0}
         if self.seating_steps >= SEAT_STEP_BUDGET:
@@ -359,9 +406,9 @@ class ReflexEngine:
         if self.seat_shift_total_cm + SEAT_MICRO_SHIFT_CM > maximum_shift + 1e-9:
             self.hold_state = HoldState.EMPTY
             return {"state": self.hold_state.value, "shiftCm": 0.0}
-        if left >= 0.6 and right < 0.2:
+        if left >= SEAT_CONTACT_N and right < SEAT_FREE_N:
             shift = SEAT_MICRO_SHIFT_CM
-        elif right >= 0.6 and left < 0.2:
+        elif right >= SEAT_CONTACT_N and left < SEAT_FREE_N:
             shift = -SEAT_MICRO_SHIFT_CM
         else:
             self.seating_steps += 1
@@ -386,7 +433,7 @@ class ReflexEngine:
         if self.hold_state not in {HoldState.HOLDING, HoldState.SLIP_COMPENSATING}:
             return self.hold_state
         if not self.force_calibration_verified:
-            if contact_confirmed and grip_width_cm >= 0.3:
+            if contact_confirmed and GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM:
                 self._hold_loss_since_ms = None
                 return self.hold_state
             if self._hold_loss_since_ms is None:
@@ -398,7 +445,7 @@ class ReflexEngine:
             return self.hold_state
 
         if left_force_n is None and right_force_n is None:
-            if contact_confirmed and grip_width_cm >= 0.3:
+            if contact_confirmed and GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM:
                 self._hold_loss_since_ms = None
                 if self.hold_state == HoldState.SLIP_COMPENSATING:
                     if self._slip_started_ms is None:
@@ -440,8 +487,8 @@ class ReflexEngine:
                 )
         self._last_grip_width_cm = float(grip_width_cm)
         self._last_width_sample_ms = float(simulation_time_ms)
-        abnormal_contraction = measured_contraction_rate > 2.0
-        if grip_width_cm < 0.3:
+        abnormal_contraction = measured_contraction_rate > SLIP_CONTRACTION_CM_S
+        if not GRASP_MIN_WIDTH_CM <= grip_width_cm <= GRASP_MAX_WIDTH_CM:
             self.hold_state = HoldState.LOST
             self.metrics["dropCount"] = int(self.metrics["dropCount"]) + 1
             self._lock("GRIP_LOST", "CRITICAL")
@@ -547,7 +594,7 @@ class ReflexEngine:
         delta = tuple(float(value) for value in delta_cm)
         length = math.sqrt(sum(value * value for value in delta))
         cap = min(self.max_step_cm, HARD_MAX_STEP_CM)
-        if length <= cap or length == 0:
+        if length <= cap + 1e-9 or length == 0:
             return delta, None
         ratio = cap / length
         result = tuple(value * ratio for value in delta)
@@ -557,10 +604,8 @@ class ReflexEngine:
     def mark_step_clamped(self) -> dict[str, Any]:
         return self._emit("STEP_CLAMPED")
 
-    def guard_joint_margin(self, min_joint_margin_deg: float) -> None:
-        if min_joint_margin_deg < MIN_JOINT_MARGIN_DEG:
-            self._emit("IK_UNREACHABLE")
-            raise ValueError("IK_UNREACHABLE")
+    def report_motion_refusal(self, reason, joint):
+        self._emit(reason, "MINOR", joint=joint)
 
     def touch_stop(self, operation: str, contact_force_n: float, threshold_n: float | None = None) -> bool:
         threshold = self.touch_stop_n if threshold_n is None else min(self.touch_stop_n, float(threshold_n))
@@ -592,7 +637,7 @@ class ReflexEngine:
         return self._lock("COLLISION_ESTOP", "CRITICAL", contactForceN=float(contact_force_n), residualDisplacementCm=self.residual_displacement_cm)
 
     def observe_motion(self, commanded_cm: float, actual_cm: float, simulation_time_ms: float) -> dict[str, Any] | None:
-        stalled = abs(commanded_cm) > 2.0 and abs(actual_cm) < 0.2
+        stalled = abs(commanded_cm) > 0 and actual_cm < abs(commanded_cm) * STALL_PROGRESS_FRACTION
         if not stalled:
             self._stall_started_ms = None
             self._stall_count = 0
@@ -600,11 +645,11 @@ class ReflexEngine:
         if self._stall_started_ms is None:
             self._stall_started_ms = simulation_time_ms
             return None
-        if simulation_time_ms - self._stall_started_ms < 500.0:
+        if simulation_time_ms - self._stall_started_ms < STALL_WINDOW_MS:
             return None
         self._stall_started_ms = simulation_time_ms
         self._stall_count += 1
-        if self._stall_count >= 2:
+        if self._stall_count >= STALL_WINDOWS_TO_LOCK:
             self._lock("HARD_STALL", "CRITICAL", commandedCm=commanded_cm, actualCm=actual_cm)
             return self.events[-2]
         return self._emit("MOTION_STALL", "MINOR", commandedCm=commanded_cm, actualCm=actual_cm)

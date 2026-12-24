@@ -118,8 +118,7 @@ class ExploreSessionTests(unittest.TestCase):
         executor.sync_goal("g2", ep, 2, 2, "g2", {"maxStepCm": 8.0})
         self.assertEqual(len(executor.explore.summaries), 1)
 
-        # Obstacle on return -> transitions to RECOVERY_REQUIRED
-        backend.ee_vel_cm_s = (0.0, 0.0, 0.0)
+        # Obstacle on return -> transitions to RECOVERY_REQUIRED (no manual ee_vel_cm_s reset needed!)
         s2 = executor.explore_start("req-c", ep, 2, "g2", "Blocked return test", allow_motion=True)
         self.assertTrue(s2["ok"], f"s2 failed: {s2}")
         a3 = executor.explore_action(s2["sessionId"], ep, 2, 1, s2["startObservationId"], "move_delta", [4.0, 0.0, 0.0])
@@ -160,8 +159,8 @@ class ExploreSessionTests(unittest.TestCase):
         sid = start["sessionId"]
         pinned_id = start["startObservationId"]
 
-        # Simulate 40 background 3Hz telemetry captures evicting backend._observations (cap=30)
-        for _ in range(40):
+        # Simulate background 3Hz telemetry captures evicting backend._observations (> MAX_CACHED_OBSERVATIONS)
+        for _ in range(100):
             executor.capture_observation()
         self.assertIsNone(backend.get_observation(pinned_id))
 
@@ -175,6 +174,51 @@ class ExploreSessionTests(unittest.TestCase):
         self.assertIn("observation", stale)
         self.assertEqual(stale["observation"]["imageSize"], 512)
         self.assertGreater(stale["observationId"], pinned_id)
+
+    def test_explore_start_settles_frozen_paused_velocity_and_rejects_live_motion(self) -> None:
+        backend = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        executor = ActionExecutor(backend)
+        ep = executor.reset("exp-settle", task="StackCube-v1")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 8.0})
+        executor.heartbeat()
+
+        # Simulate frozen residual velocity after a paused-mode motion (e.g. descend / JOINT_LIMIT)
+        backend.ee_vel_cm_s = (8.0, 0.0, 0.0)
+        start = executor.explore_start("req-settle-ok", ep, 1, "g1", "Settle frozen velocity", allow_motion=True)
+        self.assertTrue(start["ok"], f"Expected paused-mode settle to succeed, got: {start}")
+        self.assertEqual(backend.ee_vel_cm_s, (0.0, 0.0, 0.0))
+
+        # Verify failed explore motion does not leak previous motionFeedback
+        a1 = executor.explore_action(start["sessionId"], ep, 1, 1, start["startObservationId"], "move_delta", [1.0, 0.0, 0.0])
+        self.assertEqual(a1["status"], "COMPLETED")
+        self.assertTrue(a1.get("motionFeedback"))
+        a2 = executor.explore_action(start["sessionId"], ep, 1, 2, a1["observationId"], "move_delta", ["bad", 0.0, 0.0])
+        self.assertEqual(a2["status"], "FAILED")
+        self.assertFalse(a2.get("motionFeedback"))
+
+        end_res = executor.explore_end(start["sessionId"], "req-end-settle", "done")
+        self.assertTrue(end_res["ok"])
+        executor.explore_summary({"sessionId": start["sessionId"]})
+
+        # If the arm genuinely keeps moving even during idle steps, reject with arm_not_stationary
+        orig_idle = backend.idle_control_step
+        def _moving_idle(control):
+            ok = orig_idle(control)
+            backend.ee_vel_cm_s = (6.0, 0.0, 0.0)
+            return ok
+        backend.idle_control_step = _moving_idle  # type: ignore[method-assign]
+        backend.ee_vel_cm_s = (6.0, 0.0, 0.0)
+        rej = executor.explore_start("req-still-moving", ep, 1, "g1", "Still moving", allow_motion=True)
+        self.assertFalse(rej["ok"])
+        self.assertEqual(rej["reason"], "arm_not_stationary")
+
+        # Duplicate STEP_CLAMPED should not fire on floating-point cap epsilon
+        executor.reflex.max_step_cm = 8.0
+        before_events = len(executor.reflex.events)
+        _, note = executor.reflex.limit_step((8.0 + 1e-12, 0.0, 0.0))
+        self.assertIsNone(note)
+        self.assertEqual(len(executor.reflex.events), before_events)
 
 
 if __name__ == "__main__":

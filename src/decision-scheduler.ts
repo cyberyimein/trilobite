@@ -453,6 +453,9 @@ export class DecisionScheduler {
               args: this.lastAction.args,
               status: this.lastReceipt.status,
               ...(this.lastReceipt.note ? { note: this.lastReceipt.note } : {}),
+              ...(this.options.perception.mode !== 'vision' && this.lastReceipt.motionFeedback
+                ? { motionFeedback: this.lastReceipt.motionFeedback }
+                : {}),
               ...(this.options.perception.mode !== 'vision' && this.lastReceipt.deltaCm
                 ? { deltaCm: this.lastReceipt.deltaCm }
                 : {}),

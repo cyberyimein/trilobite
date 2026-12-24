@@ -68,7 +68,7 @@ class DepthTests(unittest.TestCase):
         self.assertEqual(r["unknownFraction"], 1)
 
     def test_input_validation_and_vision(self):
-        for side in [0, -2, 2.5, True, 10000]:
+        for side in [0, 1, -2, 2.5, True, 10000]:
             with self.assertRaisesRegex(MotionError, "invalid_arguments"):
                 self.query(scene(lambda u, v: 20), ["wrist", 64, 64, side])
         self.arm.set_observation_mode("vision")

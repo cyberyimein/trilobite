@@ -311,7 +311,16 @@ function distance(first: [number, number, number], second: [number, number, numb
   return Math.hypot(first[0] - second[0], first[1] - second[1], first[2] - second[2])
 }
 
+const MOTION_FAILURE_LIMIT = 3
+const PROGRESS_WINDOW = 4
+const MIN_NET_PROGRESS_RATIO = 0.5
+const OSCILLATION_PATH_CM = 4
+const OSCILLATION_NET_CM = 0.6
+const OSCILLATION_REVERSALS = 2
+export const translationOps = new Set(['move_delta', 'move_to', 'move_ee', 'home', 'descend', 'align_pixel'])
+
 export class DeterministicDetector {
+  private motionFailures = 0
   private activeGoal?: Goal
   private goalStartedAt = 0
   private moves: SpatialMove[] = []
@@ -328,6 +337,7 @@ export class DeterministicDetector {
     this.goalStartedAt = now
     this.moves = []
     this.syntaxFailureStreak = 0
+    this.motionFailures = 0
     this.fired.clear()
   }
 
@@ -338,6 +348,17 @@ export class DeterministicDetector {
     return true
   }
 
+  recordMotionResult(op: string, status: string, reason?: string) {
+    if (!translationOps.has(op) && op !== 'rotate' && op !== 'orient') return
+    if (status === 'COMPLETED') this.motionFailures = 0
+    if (status !== 'FAILED') return
+    this.motionFailures++
+    if (this.motionFailures < MOTION_FAILURE_LIMIT || this.fired.has('MOTION_FAILURES')) return
+    this.fired.add('MOTION_FAILURES')
+    this.onEvent({ code: 'PROGRESS_STALL', priority: 'P1',
+      detail: `${this.motionFailures} consecutive arm movements failed. Last: ${op} ${reason ?? ''}. Replan from actual pose.` })
+  }
+
   recordSpatialMove(from: readonly number[], to: readonly number[], frameChangePercent: number, completed = true) {
     if (!completed || from.length !== 3 || to.length !== 3 ||
       !from.every(Number.isFinite) || !to.every(Number.isFinite) || !Number.isFinite(frameChangePercent)) {
@@ -345,10 +366,10 @@ export class DeterministicDetector {
       return []
     }
     this.moves.push({ from: [from[0], from[1], from[2]], to: [to[0], to[1], to[2]], frameChangePercent })
-    if (this.moves.length > 4) this.moves.shift()
-    if (this.moves.length < 4) return []
+    if (this.moves.length > PROGRESS_WINDOW) this.moves.shift()
+    if (this.moves.length < PROGRESS_WINDOW) return []
     const first = this.moves[0]
-    const last = this.moves[3]
+    const last = this.moves[PROGRESS_WINDOW - 1]
     const pathLength = this.moves.reduce((sum, move) => sum + distance(move.from, move.to), 0)
     const netDisplacement = distance(first.from, last.to)
     let directionReversals = 0
@@ -364,14 +385,14 @@ export class DeterministicDetector {
     if (
       !this.fired.has('PROGRESS_STALL') &&
       this.moves.every((move) => move.frameChangePercent < this.frameChangeThresholdPercent) &&
-      netDisplacement < 1
+      netDisplacement <= pathLength * MIN_NET_PROGRESS_RATIO
     ) {
-      const event = { code: 'PROGRESS_STALL', priority: 'P1' as const, detail: 'Four spatial moves made less than one centimeter of net progress.' }
+      const event = { code: 'PROGRESS_STALL', priority: 'P1' as const, detail: 'Little net progress relative to the distance travelled.' }
       this.fired.add(event.code)
       this.onEvent(event)
       emitted.push(event)
     }
-    if (!this.fired.has('OSCILLATION_LOOP') && pathLength > 4 && netDisplacement < 0.6 && directionReversals >= 2) {
+    if (!this.fired.has('OSCILLATION_LOOP') && pathLength > OSCILLATION_PATH_CM && netDisplacement < OSCILLATION_NET_CM && directionReversals >= OSCILLATION_REVERSALS) {
       const event = { code: 'OSCILLATION_LOOP', priority: 'P1' as const, detail: 'The end-effector path oscillated with little net displacement.' }
       this.fired.add(event.code)
       this.onEvent(event)

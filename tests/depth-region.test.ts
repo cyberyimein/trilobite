@@ -7,6 +7,8 @@ test('depth diagnostics keep the original frame id and disappear in vision mode'
   const frame: TelemetryFrame = {
     episodeId: 'ep', observationId: 9, captureMonoMs: 20, epoch: 1, goalId: 'g',
     sensor: {
+      lastAction: { op: 'rotate', status: 'FAILED', note: 'JOINT_LIMIT',
+        motionFeedback: { executed: false, joint: { joint: 7, side: 'upper', marginDeg: .23, trend: 'worsening' } } },
       graspDepth: { observationId: 9, leftClearanceCm: null, rightClearanceCm: 2, centerSurfaceZCm: 4 },
       lastRegion: { episodeId: 'ep', observationId: 7, camera: 'base', status: 'UNKNOWN',
         imageSize: [256, 256], windowXYWH: [0, 0, 20, 20], surfaces: [],
@@ -14,10 +16,11 @@ test('depth diagnostics keep the original frame id and disappear in vision mode'
     },
   }
   const text = formatSensorPacket(frame)
+  assert.match(text, /MOTION_FEEDBACK.*worsening/)
   assert.match(text, /LAST_REGION #7/)
   assert.match(text, /GRASP_DEPTH.*left=unknown/)
   const filtered = new PerceptionRouter('vision').route(frame)!
-  assert.doesNotMatch(formatSensorPacket(filtered), /LAST_REGION|GRASP_DEPTH/)
+  assert.doesNotMatch(formatSensorPacket(filtered), /LAST_REGION|GRASP_DEPTH|MOTION_FEEDBACK/)
 })
 
 import { MockRobotEnv } from '../src/robot-env.ts'

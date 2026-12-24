@@ -61,6 +61,7 @@ export function formatSensorPacket(frame: TelemetryFrame) {
   }
   const lastAction = sensor.lastAction
   if (lastAction && typeof lastAction === 'object') {
+    if (lastAction.motionFeedback) lines.push(`MOTION_FEEDBACK: ${JSON.stringify(lastAction.motionFeedback)}`)
     const argsStr = Array.isArray(lastAction.args) && lastAction.args.length ? ' ' + lastAction.args.join(' ') : ''
     const noteStr = lastAction.note ? ` (${lastAction.note})` : ''
     const deltaStr = Array.isArray(lastAction.deltaCm) && lastAction.deltaCm.length === 3 ? ` delta=(${vector(lastAction.deltaCm)})cm` : ''

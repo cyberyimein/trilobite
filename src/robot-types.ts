@@ -129,7 +129,27 @@ export type LocalHeightmap = {
   originBaseCm: [number, number]
   gridCm: (number | null)[][]
 }
+export type MotionFeedback = {
+  executed?: boolean
+  recoveryDeltaCm?: Vec3
+  requestedDeltaCm?: Vec3
+  boundedDeltaCm?: Vec3
+  actualDeltaCm?: Vec3
+  actualRpyDeltaDeg?: Vec3
+  requestedRpyDeltaDeg?: Vec3
+  remainingCm?: number
+  remainingDeg?: Vec3
+  joint?: {
+    joint?: number
+    side?: 'lower' | 'upper'
+    marginDeg: number
+    predictedMarginDeg?: number
+    actualMarginDeg?: number
+    trend: string
+  }
+}
 export type LastActionFeedback = {
+  motionFeedback?: MotionFeedback
   op: string
   args?: (number | string)[]
   status: string
@@ -206,6 +226,7 @@ export type ExploreActionAck = {
   observationId?: number
   observation?: TelemetryFrame
   regionMeasurement?: RegionMeasurement
+  motionFeedback?: MotionFeedback
   pathCheck?: PathCheck
   measurement?: PixelMeasurement & { measurementId?: number }
   measurementId?: number
@@ -315,6 +336,7 @@ export type ActionReceipt = {
   deltaCm?: Vec3
   elapsedMs?: number
   regionMeasurement?: RegionMeasurement
+  motionFeedback?: MotionFeedback
   pathCheck?: PathCheck
   measurement?: PixelMeasurement
   actionObservationId?: number

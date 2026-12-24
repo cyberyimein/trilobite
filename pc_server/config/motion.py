@@ -28,3 +28,18 @@ PD_POS_GAIN: float = 2.8
 PD_ROT_GAIN: float = 2.6
 PD_LOW_DESCENT_Z_CM: float = 7.0
 PD_LOW_DESCENT_GAIN: float = 1.0
+
+# Relative error ceiling for commands smaller than absolute tolerances.
+# Initial simulation policy: require at least 75% of requested progress.
+MAX_REMAINING_FRACTION = 0.25
+STALL_PROGRESS_FRACTION = 0.1
+STALL_WINDOW_MS = 500.0
+STALL_WINDOWS_TO_LOCK = 2
+# Gripper convergence and bounded control budget, pending hardware calibration.
+GRIP_SETTLE_CM = 0.02
+GRIP_STABLE_SAMPLES = 2
+GRIP_CONTROL_BUDGET = 12
+
+# Nominal yaw tracking budget at the simulation control rate (degrees per step).
+YAW_TRACK_DEG_PER_STEP = 2.0
+LEVEL_RAMP_STEPS = 3

@@ -26,8 +26,8 @@ GRASP_MAX_WIDTH_CM: float = 7.5
 GRASP_MIN_FINGER_FORCE_N: float = 1.0
 OPPOSING_SQUEEZE_COS_MAX: float = 0.5
 
-# Observation cache retention
-MAX_CACHED_OBSERVATIONS: int = 30
+# Observation cache retention (covers > 25s at 3 Hz, exceeding PAUSED_MIN_VALIDITY_MS=15s)
+MAX_CACHED_OBSERVATIONS: int = 90
 
 # Dynamic Spatial Memory parameters (cm)
 SPATIAL_DEPTH_MATCH_TOL_CM: float = 1.5
@@ -61,3 +61,9 @@ GRASP_LEVEL_TOL_DEG = 5.0
 DEPTH_MATCH_CM = 0.2
 DEPTH_PATH_MARGIN_CM = 0.25
 DEPTH_RAY_STEP_CM = 0.5
+
+# Calibrated finger contact and loss-of-signal thresholds (N, cm/s).
+SEAT_CONTACT_N = 0.6
+SEAT_FREE_N = 0.2
+GRIP_SIGNAL_FLOOR_N = 0.5
+SLIP_CONTRACTION_CM_S = 2.0

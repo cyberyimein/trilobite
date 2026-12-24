@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from .joint_guard import guarded_move
+from .config.motion import POSITION_SETTLE_TOL_CM, ROTATION_SETTLE_TOL_DEG
 from .config.explore import (
     EXPLORE_FINAL_GRIP_DIFF_CM,
     EXPLORE_FINAL_JOINT_ERR_DEG,
@@ -26,6 +28,7 @@ from .config.explore import (
     EXPLORE_RETURN_SETTLE_STEPS,
     EXPLORE_RETURN_STEP_MARGIN,
     EXPLORE_RETURN_STEP_MULTIPLIER,
+    EXPLORE_START_SETTLE_STEPS,
 )
 
 
@@ -143,6 +146,23 @@ class ExploreSessionManager:
                     return (q7, qv7)
         return None
 
+    @staticmethod
+    def _ee_speed_cm_s(backend: Any) -> float:
+        vel = getattr(backend, "ee_vel_cm_s", (0.0, 0.0, 0.0))
+        if isinstance(vel, (list, tuple)) and len(vel) >= 3:
+            return math.sqrt(sum(float(v) * float(v) for v in vel[:3]))
+        return 0.0
+
+    @classmethod
+    def _is_stationary(cls, backend: Any) -> tuple[bool, bool, tuple[tuple[float, ...], tuple[float, ...]] | None]:
+        speed_ok = cls._ee_speed_cm_s(backend) <= EXPLORE_MAX_START_SPEED_CM_S
+        joint_state = cls._read_joint_state(backend)
+        if joint_state is None:
+            return (speed_ok, False, None)
+        _, qvel7 = joint_state
+        joints_ok = max(abs(v) for v in qvel7) <= EXPLORE_MAX_START_JOINT_VEL_RAD_S
+        return (speed_ok, joints_ok, joint_state)
+
     def start_session(
         self,
         *,
@@ -186,18 +206,51 @@ class ExploreSessionManager:
         grip_w = float(getattr(backend, "grip_width_cm", 0.0))
         if grip_w < EXPLORE_MIN_OPEN_GRIP_WIDTH_CM:
             return reject("gripper_not_open")
-        vel = getattr(backend, "ee_vel_cm_s", (0.0, 0.0, 0.0))
-        speed = math.sqrt(sum(float(v) * float(v) for v in vel[:3])) if isinstance(vel, (list, tuple)) and len(vel) >= 3 else 0.0
-        if speed > EXPLORE_MAX_START_SPEED_CM_S:
-            return reject("arm_not_stationary")
         contact_force = getattr(backend, "contact_force_n", 0.0)
+        if contact_force is not None and float(contact_force) >= reflex.force_stop_n:
+            return reject("unexpected_contact")
+        speed_ok, joints_ok, joint_state = self._is_stationary(backend)
+        if joint_state is None:
+            return reject("joint_feedback_unavailable")
+        clock = getattr(backend, "clock", None)
+        idle_step = getattr(backend, "idle_control_step", None)
+        if (
+            (not speed_ok or not joints_ok)
+            and clock is not None
+            and getattr(clock, "mode", None) == "paused"
+            and callable(idle_step)
+        ):
+            for _ in range(EXPLORE_START_SETTLE_STEPS):
+                if clock.sealed or reflex.locked:
+                    break
+                cf_now = getattr(backend, "contact_force_n", 0.0)
+                if cf_now is not None and float(cf_now) > EXPLORE_MAX_START_CONTACT_N:
+                    break
+                if not clock.step_control():
+                    break
+                if not idle_step(reflex.compose_control(None)):
+                    break
+                speed_ok, joints_ok, joint_state = self._is_stationary(backend)
+                if speed_ok and joints_ok:
+                    break
+            if clock.sealed:
+                return reject("episode_sealed")
+            if reflex.locked:
+                return reject("reflex_locked")
+            if reflex.hold_state.value != "OPEN" or bool(getattr(backend, "grasped", False)):
+                return reject("gripper_not_empty")
+            grip_w = float(getattr(backend, "grip_width_cm", 0.0))
+            if grip_w < EXPLORE_MIN_OPEN_GRIP_WIDTH_CM:
+                return reject("gripper_not_open")
+            contact_force = getattr(backend, "contact_force_n", 0.0)
+        if not speed_ok:
+            return reject("arm_not_stationary")
         if contact_force is not None and float(contact_force) > EXPLORE_MAX_START_CONTACT_N:
             return reject("unexpected_contact")
-        joint_state = self._read_joint_state(backend)
         if joint_state is None:
             return reject("joint_feedback_unavailable")
         q7, qvel7 = joint_state
-        if max(abs(v) for v in qvel7) > EXPLORE_MAX_START_JOINT_VEL_RAD_S:
+        if not joints_ok:
             return reject("joints_not_stationary")
 
         self.state = "ACQUIRING"
@@ -367,7 +420,12 @@ class ExploreSessionManager:
                     blocked_segment = idx
                     break
                 wp = session.trajectory[idx]
-                ok = backend.move_tcp(wp.tcp_pos_cm, {"rpyDeg": wp.tcp_rpy_deg, "gripper": "open"})
+                try:
+                    ok = guarded_move(backend, wp.tcp_pos_cm, {"rpyDeg": wp.tcp_rpy_deg, "gripper": "open"})
+                except ValueError as error:
+                    return_blocked_reason = str(error)
+                    blocked_segment = idx
+                    break
                 if not ok:
                     return_blocked_reason = "budget_exhausted"
                     blocked_segment = idx
@@ -404,9 +462,15 @@ class ExploreSessionManager:
                         break
                     pos_err = math.dist(backend.ee_pos_cm, start.tcp_pos_cm)
                     rot_err = rotation_error_deg(tuple(float(v) for v in backend.ee_rpy_deg[:3]), start.tcp_rpy_deg)
-                    if pos_err <= 0.15 and rot_err <= 0.8:
+                    speed_ok, joints_ok, _ = self._is_stationary(backend)
+                    if pos_err <= POSITION_SETTLE_TOL_CM and rot_err <= ROTATION_SETTLE_TOL_DEG and speed_ok and joints_ok:
                         break
-                    if not backend.move_tcp(start.tcp_pos_cm, {"rpyDeg": start.tcp_rpy_deg, "gripper": "open"}):
+                    try:
+                        if not guarded_move(backend, start.tcp_pos_cm, {"rpyDeg": start.tcp_rpy_deg, "gripper": "open"}):
+                            return_blocked_reason = "budget_exhausted"
+                            break
+                    except ValueError as error:
+                        return_blocked_reason = str(error)
                         break
                     cf = getattr(backend, "contact_force_n", 0.0)
                     if cf is not None and float(cf) >= reflex.touch_stop_n:

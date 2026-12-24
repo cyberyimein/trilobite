@@ -236,3 +236,19 @@ test('P1 wake immediately aborts an in-flight P2 lookahead wake', async () => {
   assert.equal(p1Res.stale, false)
   assert.deepEqual(seenCodes, ['LOOKAHEAD_REQUEST', 'ALERT_SOFT'])
 })
+
+test('motion refusals wake once per goal and fine forward progress is not a stall', () => {
+  const events: string[] = []
+  const detector = new DeterministicDetector(e => events.push(e.code))
+  detector.setActiveGoal(goal('fine'))
+  for (let i=0; i<5; i++) detector.recordSpatialMove([i/10,0,0],[(i+1)/10,0,0],0)
+  assert.deepEqual(events, [])
+  for (let i=0; i<5; i++) {
+    detector.recordMotionResult('move_delta','FAILED','JOINT_LIMIT')
+    detector.recordMotionResult('measure_pixel','COMPLETED')
+  }
+  assert.deepEqual(events, ['PROGRESS_STALL'])
+  detector.setActiveGoal(goal('next'))
+  detector.recordMotionResult('rotate','FAILED')
+  assert.equal(events.length, 1)
+})

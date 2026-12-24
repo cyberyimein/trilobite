@@ -13,8 +13,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 from .reflex_engine import HOLD_PROFILE_BOUNDS
+from .joint_guard import margins_deg
 from .config.explore import EXPLORE_IMAGE_SIZE, NORMAL_IMAGE_SIZE
 from .config.motion import (
+    GRIP_CONTROL_BUDGET, GRIP_STABLE_SAMPLES, GRIP_SETTLE_CM,
     PD_ACTION_POS_SCALE_CM,
     PD_ACTION_ROT_SCALE_RAD,
     PD_LOW_DESCENT_GAIN,
@@ -24,6 +26,7 @@ from .config.motion import (
 )
 from .config.perception import (
     CLOSED_GRIPPER_WIDTH_CM,
+    GRIP_MAX_OPEN_CM, GRIP_SIGNAL_FLOOR_N,
     GRASP_MAX_WIDTH_CM,
     GRASP_MIN_FINGER_FORCE_N,
     GRASP_MIN_WIDTH_CM,
@@ -748,7 +751,7 @@ class MockSimBackend:
         self.grip_width_cm = 8.0 * float(open_fraction)
 
     def _estimated_grasped(self) -> bool:
-        return 0.3 <= self.grip_width_cm < 7.5 and self.grip_force_total_n >= 0.5
+        return GRASP_MIN_WIDTH_CM <= self.grip_width_cm <= GRASP_MAX_WIDTH_CM and self.grip_force_total_n >= GRIP_SIGNAL_FLOOR_N
 
     def idle_control_step(self, control: dict[str, Any]) -> bool:
         if self.clock.sealed:
@@ -759,6 +762,7 @@ class MockSimBackend:
         if force_target is not None:
             self.set_squeeze_target_n(float(force_target))
         self.contact_force_n = 0.0 if self.grasped else self.contact_force_at(self.ee_pos_cm[2])
+        self.ee_vel_cm_s = (0.0, 0.0, 0.0)
         self._update_slip_state()
         return True
 
@@ -1042,6 +1046,8 @@ class ManiSkillBackend:
                 self.ee_rpy_deg = self._quaternion_to_rpy(list(quaternion))
             except (TypeError, ValueError, OverflowError):
                 pass
+        self.joint_margins_deg = None
+        self.min_joint_margin_deg = None
         robot = getattr(agent, "robot", None)
         get_qpos = getattr(robot, "get_qpos", None)
         if callable(get_qpos):
@@ -1054,13 +1060,12 @@ class ManiSkillBackend:
                 get_qlimits = getattr(robot, "get_qlimits", None)
                 if callable(get_qlimits):
                     limits = self._unbatch(get_qlimits())
-                    arm_count = min(7, len(qpos), len(limits)) if isinstance(limits, list) else 0
-                    margins = []
-                    for index in range(arm_count):
-                        if isinstance(limits[index], list) and len(limits[index]) >= 2:
-                            margins.append(min(float(qpos[index]) - float(limits[index][0]), float(limits[index][1]) - float(qpos[index])))
-                    if margins:
-                        self.min_joint_margin_deg = min(margins) * 180.0 / math.pi
+                    # Panda qpos ends in two prismatic finger joints, excluded from angular margins.
+                    count = len(qpos) - 2
+                    if count and isinstance(limits, list) and len(limits) >= count:
+                        self.arm_limits = limits[:count]
+                        self.joint_margins_deg = margins_deg(qpos[:count], self.arm_limits)
+                        self.min_joint_margin_deg = min(map(min, self.joint_margins_deg))
         extra = (self._last_obs or {}).get("extra", {}) if isinstance(self._last_obs, dict) else {}
         force = extra.get("contact_force_n") if isinstance(extra, dict) else None
         robot_links = getattr(robot, "links_map", None)
@@ -1639,6 +1644,33 @@ class ManiSkillBackend:
             raise RuntimeError("numpy is required by the ManiSkill action adapter") from error
         return np.asarray(values, dtype=np.float32)
 
+    requires_joint_prediction = True
+
+    def predict_joint_margins(self, target, rpy):
+        """Mirror ManiSkill 3.0.1 PDEEPosController.set_action without setting drives or stepping."""
+        try:
+            import torch
+            env = getattr(self.env, "unwrapped", self.env)
+            arm = env.agent.controller.controllers["arm"]
+            delta = tuple(t - p for t, p in zip(target, self.ee_pos_cm))
+            rotation = self._base_rot_delta_deg(self.ee_rpy_deg, rpy) if rpy is not None else (0., 0., 0.)
+            raw = self._make_action(delta, 0., rotation)[:6]
+            action = arm._preprocess_action(torch.as_tensor(raw, device=arm.device).reshape(1, -1))
+            current = arm.ee_pose_at_base
+            via_pose = arm.config.use_target or not arm.scene.gpu_sim_enabled
+            origin = arm._target_pose if arm.config.use_target else current
+            pose = arm.compute_target_pose(origin, action) if via_pose else action
+            predicted = arm.kinematics.compute_ik(
+                pose=pose, q0=arm.articulation.get_qpos().clone(),
+                is_delta_pose=not via_pose and arm.config.use_delta,
+                current_pose=current, solver_config=arm.config.delta_solver_config,
+            )
+            if predicted is None:
+                return None
+            return margins_deg(self._unbatch(predicted), self.arm_limits)
+        except (ImportError, AttributeError, KeyError, TypeError, RuntimeError, ValueError) as error:
+            raise ValueError("joint_prediction_unavailable") from error
+
     def _step_action(
         self,
         delta_cm: tuple[float, float, float],
@@ -1719,9 +1751,7 @@ class ManiSkillBackend:
     def hold_object(self, profile: str) -> tuple[float, bool]:
         if self.clock.sealed:
             return self.grip_width_cm, self.grasped
-        for _ in range(3):
-            if not self._step_action((0.0, 0.0, 0.0), -1.0):
-                break
+        self._settle_gripper(opening=False)
         grasped = self._is_grasping()
         self.grasped = grasped
         self.grip_width_cm = self._read_grip_width_cm()
@@ -1756,14 +1786,35 @@ class ManiSkillBackend:
         self._refresh_robot_state()
         return self.grip_width_cm if math.isfinite(self.grip_width_cm) else before
 
-    def release_object(self) -> None:
+    def _settle_gripper(self, *, opening):
+        initial_width = self.grip_width_cm
+        stable = 0
+        for _ in range(GRIP_CONTROL_BUDGET):
+            previous = self.grip_width_cm
+            if not self._step_action((0.0, 0.0, 0.0), 1.0 if opening else -1.0):
+                raise RuntimeError("budget_exhausted")
+            width = self.grip_width_cm
+            if not math.isfinite(width):
+                raise RuntimeError("invalid_feedback")
+            if self.clock.sealed:
+                # A successful release can end the simulation before full extension.
+                forces = (self.left_finger_contact_force_n, self.right_finger_contact_force_n)
+                if (opening and self.clock.termination_reason == "terminated"
+                        and width > initial_width + GRIP_SETTLE_CM and not self.grasped
+                        and all(f is not None and 0 <= f < GRASP_MIN_FINGER_FORCE_N for f in forces)):
+                    return "RELEASED_AT_TERMINATION"
+                raise RuntimeError("episode_sealed")
+            if opening and width >= GRIP_MAX_OPEN_CM - GRIP_SETTLE_CM and not self.grasped:
+                return "OPEN"
+            stable = stable + 1 if abs(previous - width) <= GRIP_SETTLE_CM else 0
+            if not opening and stable >= GRIP_STABLE_SAMPLES:
+                return
+        raise RuntimeError("gripper_not_open" if opening else "gripper_not_settled")
+
+    def release_object(self) -> str:
         if self.clock.sealed:
-            return
-        for _ in range(5):
-            if not self._step_action((0.0, 0.0, 0.0), 1.0):
-                break
-        self.grasped = False
-        self._refresh_robot_state()
+            raise RuntimeError("episode_sealed")
+        return self._settle_gripper(opening=True)
 
     def set_gripper(self, open_fraction: float) -> None:
         if self.clock.sealed:

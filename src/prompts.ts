@@ -1,4 +1,4 @@
-import { REGION_MAX_SIDE_PX } from './robot-opcode.ts'
+import { REGION_MAX_SIDE_PX, REGION_MIN_SIDE_PX } from './robot-opcode.ts'
 
 /**
  * Runtime System Prompts for Rua / RobotUse (English runtime contract).
@@ -21,6 +21,7 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - \`DEPTH_3x3\`: wrist center-region median depth, local relief, \`tcp_surface_z\` (real measured surface height below TCP), and \`tcp_clearance\` (= TCP Z - surface Z).
   - \`HEIGHTMAP_7x7\`: TCP-centered base-frame surface height grid (1.5 cm/cell, +Y up, +X right, heights in cm; \`.\` = unknown/occluded). Heights stay invariant in base frame as the arm moves or rotates.
   - \`LAST_MEASURE\`: most recent 3D deprojection result from \`measure_pixel\` or \`align_pixel\` (\`camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence\`).
+  - MOTION_FEEDBACK describes the last motion. FAILED can include partial movement. Recheck actual pose before replanning. JOINT_LIMIT means a joint would approach its limit or failed to recover. recoveryDeltaCm is an optional IK-only candidate, not collision clearance. Recheck current obstacles. Neither upward motion nor home guarantees recovery. Never repeat a refused move unchanged.
   - GRASP_DEPTH reports sampled left/right finger clearances and center surface Z in cm. LAST_PATH_CHECK describes the previous bounded empty-gripper descent only. Finger readings cannot establish clearance for a held object. Both are advisory; UNKNOWN means insufficient evidence. Recheck after moving.
   - LAST_REGION gives separate measured patches, base XYZ in cm and optional major axis in base XY degrees from +X modulo 180. A patch may be clipped. Its representative point is not necessarily the object's center. Do not reuse pixels after a move.
   - \`SPATIAL_MEMORY\`: shared dynamic 3D anchor map committed by Brain and continuously maintained by PC geometry (states: \`VISIBLE\`, \`PARTIAL\`, \`OCCLUDED\`, \`ATTACHED\`, \`DISTURBED\`, \`LOST\`). \`ATTACHED\` entries (held objects or tool keypoints) are tracked automatically via TCP rigid-body kinematics while held; \`DISTURBED\` entries must be re-measured before trusting their coordinates.
@@ -28,7 +29,7 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - Any \`unknown\`, \`?\`, or \`.\` field means unmeasured—never assume it is zero.`
 
 const SHARED_OPCODE_REFERENCE = `Executable L1 Robot Opcodes (one per line, exact syntax, no markdown fences, no quotes around commands):
-measure_pixel <wrist|base> <u> <v> <sidePx> # Read-only square region, integer side 1..${REGION_MAX_SIDE_PX}. Use near edges or if a point lands on the wrong surface.
+measure_pixel <wrist|base> <u> <v> <sidePx> # Read-only square region, integer side ${REGION_MIN_SIDE_PX}..${REGION_MAX_SIDE_PX}. Use near edges or if a point lands on the wrong surface.
 align_pixel [wrist|base] <u> <v>       # Pixel (0..255, default wrist); horizontal alignment in base frame using that camera's RGB-D depth, also returns measured surfaceZCm
 measure_pixel [wrist|base] <u> <v>     # Read-only 3D depth query (default wrist, u,v in 0..255); returns (camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence) with 0 motion steps
 move_delta <dx> <dy> <dz> [speed]      # Base-frame relative move in cm (+X forward, +Y left, +Z up), clamped to goal maxStepCm

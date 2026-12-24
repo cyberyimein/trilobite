@@ -135,7 +135,10 @@ class FakeManiSkillEnvironment:
                     q=FakeTorchTensor([[math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]]),
                 )
             ),
-            robot=SimpleNamespace(get_qpos=lambda: FakeTorchTensor([[0.0] * 7 + [0.04, 0.04]])),
+            robot=SimpleNamespace(
+                get_qpos=lambda: FakeTorchTensor([[0.0] * 7 + [0.04, 0.04]]),
+                get_qlimits=lambda: FakeTorchTensor([[[-2., 2.]] * 7 + [[0., .04]] * 2]),
+            ),
         ))
         identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
         intrinsic = [[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]]
@@ -170,6 +173,7 @@ class ManiSkillBackendAdapterTests(unittest.TestCase):
         backend._env_options = {}
         backend._gym = None
         backend.env = FakeManiSkillEnvironment()
+        backend.predict_joint_margins = lambda target, rpy: backend.joint_margins_deg
         backend.observation_mode = "sensors"
         backend._episode_id = ""
         backend._observations = {}
@@ -510,8 +514,9 @@ class ReflexEngineTests(unittest.TestCase):
         delta, event = reflex.limit_step((12, 0, 0))
         self.assertEqual(event, "STEP_CLAMPED")
         self.assertAlmostEqual(math.sqrt(sum(value * value for value in delta)), 8.0)
-        with self.assertRaisesRegex(ValueError, "IK_UNREACHABLE"):
-            reflex.guard_joint_margin(2.9)
+        from pc_server.joint_guard import check_margins
+        with self.assertRaisesRegex(ValueError, "JOINT_LIMIT"):
+            check_margins([(60, 3.1)], [(60.2, 2.9)], {})
         self.assertTrue(reflex.touch_stop("descend", 2.5))
         lock1 = reflex.collision_estop(15.0, residual_displacement=(0.2, 0.0, 0.0))
         self.assertEqual(reflex.residual_displacement_cm, (0.2, 0.0, 0.0))
@@ -1216,7 +1221,7 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertEqual(ee_rcpt["status"], "COMPLETED")
         self.assertAlmostEqual(backend.ee_pos_cm[2], z_before - 1.0, places=3)
 
-        # Joint-margin retreat escape: margin=1.9 blocks lateral move but allows upward retreat
+        # Without a predictive model no direction proves escape from a low margin.
         backend.min_joint_margin_deg = 1.9
         lat_rcpt = executor.submit_opcode({
             "episodeId": episode_id, "epoch": 2, "goalId": "g2", "batchId": "b3", "id": 13,
@@ -1224,13 +1229,14 @@ class GatewayBufferTests(unittest.TestCase):
             "dependsOn": [], "op": "move_delta", "args": [2, 0, 0],
         })
         self.assertEqual(lat_rcpt["status"], "FAILED")
-        self.assertEqual(lat_rcpt["note"], "IK_UNREACHABLE")
+        self.assertEqual(lat_rcpt["note"], "JOINT_LIMIT")
         up_rcpt = executor.submit_opcode({
             "episodeId": episode_id, "epoch": 2, "goalId": "g2", "batchId": "b4", "id": 14,
             "observationId": executor.last_observation["observationId"], "validForMs": 5000,
             "dependsOn": [], "op": "move_delta", "args": [0, 0, 2],
         })
-        self.assertEqual(up_rcpt["status"], "COMPLETED")
+        self.assertEqual(up_rcpt["status"], "FAILED")
+        self.assertEqual(up_rcpt["note"], "JOINT_LIMIT")
 
     def test_bilateral_net_external_force_cancels_squeeze_but_detects_held_object_bump(self):
         class FingerForceRobot:
