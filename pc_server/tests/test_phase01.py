@@ -1295,5 +1295,70 @@ class GatewayBufferTests(unittest.TestCase):
         executor.reset(task="StackCube-v1")
         self.assertEqual(backend.task, "StackCube-v1")
 
+    def test_crosshair_ray_depth_matches_align_pixel_inverse(self):
+        from pc_server.server import _project_tcp_crosshair
+
+        # Offset wrist camera looking straight down from (0, -4, 14.7) while TCP is at (0, 0, 7.8)
+        # directly above a 4cm-tall cube top (z=4.0cm), while image center sees the tabletop (z=0cm).
+        t_base_cam = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, -1.0, 0.0, -4.0),
+            (0.0, 0.0, -1.0, 14.7),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        # At (0, 0, 4.0), camera coords are (0, -4.0, 10.7) -> pixel (128, 128 - 200*4/10.7) = (128, 53.2)
+        # Depth map returns 10.7cm on the cube top (near y <= 90) and 14.7cm on the tabletop.
+        def depth_sampler(u: float, v: float) -> float:
+            return 10.7 if v <= 80.0 else 14.7
+
+        cal = CameraCalibration(
+            fx=200.0, fy=200.0, cx=128.0, cy=128.0, width=256, height=256,
+            T_base_cam=t_base_cam, depth_sampler=depth_sampler,
+        )
+        sensor = {"eePosCm": [0.0, 0.0, 7.8], "centerDepthCm": 14.7}
+        raw_obs = {"calibration": cal, "captureMonoMs": 1000.0, "sensor": sensor}
+        px, py = _project_tcp_crosshair(raw_obs, sensor, 256, 256)
+        # Must hit cube top (z=4.0 -> py ~ 53), NOT tabletop (z=0.0 -> py ~ 74).
+        self.assertLess(py, 60)
+        controller = MotionController(clock_ms=lambda: 1000.0)
+        delta = controller.align_pixel(px, py, raw_obs, current_tcp_cm=(0.0, 0.0, 7.8))
+        self.assertLess(abs(delta[0]), 0.3)
+        self.assertLess(abs(delta[1]), 0.3)
+
+    def test_collision_estop_compliant_backoff_unblocks_recovery(self):
+        class PinContactBackend(MockSimBackend):
+            def move_tcp(self, target_cm, control=None):
+                ok = super().move_tcp(target_cm, control)
+                if self.ee_pos_cm[2] <= 2.2:
+                    self.contact_force_n = 20.0
+                    self.contact_force_vector_n = (0.0, 0.0, 20.0)
+                else:
+                    self.contact_force_n = 0.0
+                    self.contact_force_vector_n = (0.0, 0.0, 0.0)
+                return ok
+
+        backend = PinContactBackend()
+        executor = ActionExecutor(backend)
+        episode_id = executor.reset("backoff-test")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 3.0)
+        executor.sync_goal("sg1", episode_id, 1, 1, "g1", {"maxStepCm": 5.0})
+        executor.heartbeat()
+        obs_id = executor.last_observation["observationId"]
+        receipt = executor.submit_opcode({
+            "episodeId": episode_id, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 1,
+            "observationId": obs_id, "validForMs": 5000, "dependsOn": [], "op": "move_delta", "args": [0, 0, -1.5],
+        })
+        self.assertEqual(receipt["status"], "FAILED")
+        self.assertEqual(receipt["note"], "COLLISION_ESTOP")
+        self.assertTrue(executor.reflex.locked)
+        # Impact stops immediately while pinned; requesting recovery triggers L0 backoff and unlocks.
+        self.assertGreaterEqual(backend.contact_force_n, executor.reflex.force_stop_n)
+        executor.heartbeat()
+        ack = executor.request_recovery(episode_id, "rec-1", executor.reflex.lock_id)
+        self.assertTrue(ack["approved"])
+        self.assertFalse(executor.reflex.locked)
+        self.assertGreater(backend.ee_pos_cm[2], 2.2)
+        self.assertLess(backend.contact_force_n, executor.reflex.force_stop_n * 0.5)
+
 if __name__ == "__main__":
     unittest.main()

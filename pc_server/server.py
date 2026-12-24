@@ -174,7 +174,7 @@ def _project_tcp_crosshair(
     tile_w: int,
     tile_h: int,
 ) -> tuple[int, int]:
-    """Project the TCP drop point at object/table height into the wrist camera tile."""
+    """Project the TCP drop point at the actual surface under TCP into the wrist camera tile."""
     default_xy = (tile_w // 2, tile_h // 2)
     if not isinstance(raw_observation, dict) or not isinstance(sensor, dict):
         return default_xy
@@ -185,21 +185,47 @@ def _project_tcp_crosshair(
         return default_xy
     try:
         ee_x, ee_y, ee_z = float(ee_pos[0]), float(ee_pos[1]), float(ee_pos[2])
-        if ee_z <= 6.0:
+        cal_w = float(getattr(calibration, "width", tile_w) or tile_w)
+        cal_h = float(getattr(calibration, "height", tile_h) or tile_h)
+        t_base_cam = getattr(calibration, "T_base_cam", None)
+        depth_at = getattr(calibration, "depth_at", None)
+
+        z_plane: float | None = None
+        if ee_z <= 5.0:
             # At grasping height, project the actual TCP midpoint directly between the fingers.
             z_plane = ee_z
-        else:
-            # Above the tabletop, project TCP straight down onto the surface estimated from camera depth.
-            t_base_cam = getattr(calibration, "T_base_cam", None)
+        elif callable(depth_at) and t_base_cam is not None and len(t_base_cam) >= 3:
+            # Ray-march straight down the TCP plumb line (ee_x, ee_y, z) to find the first surface
+            # intersection in the depth map so the crosshair is geometrically inverse to align_pixel.
+            tx, ty, tz = float(t_base_cam[0][3]), float(t_base_cam[1][3]), float(t_base_cam[2][3])
+            r02, r12, r22 = float(t_base_cam[0][2]), float(t_base_cam[1][2]), float(t_base_cam[2][2])
+            steps = max(1, int(round(ee_z / 0.5)))
+            for idx in range(steps + 1):
+                z_cand = max(0.0, ee_z - 0.5 * idx)
+                cam_z_cand = r02 * (ee_x - tx) + r12 * (ee_y - ty) + r22 * (z_cand - tz)
+                if cam_z_cand <= 0.5:
+                    continue
+                try:
+                    u_cand, v_cand = project((ee_x, ee_y, z_cand))
+                except (TypeError, ValueError):
+                    continue
+                if not (0.0 <= float(u_cand) < cal_w and 0.0 <= float(v_cand) < cal_h):
+                    continue
+                d_img = depth_at(float(u_cand), float(v_cand))
+                if isinstance(d_img, (int, float)) and d_img > 0.5 and cam_z_cand >= float(d_img) - 0.3:
+                    z_plane = z_cand
+                    break
+
+        if z_plane is None:
+            # Fallback when depth map is unavailable or ray misses: estimate from centerDepthCm.
             cam_z = float(t_base_cam[2][3]) if t_base_cam is not None and len(t_base_cam) >= 3 else ee_z + 6.9
             center_depth = sensor.get("centerDepthCm")
             if isinstance(center_depth, (int, float)) and center_depth > 1.0:
                 z_plane = max(0.0, min(ee_z - 1.0, cam_z - float(center_depth)))
             else:
                 z_plane = min(2.0, max(0.0, ee_z - 1.0))
+
         u, v = project((ee_x, ee_y, z_plane))
-        cal_w = float(getattr(calibration, "width", tile_w) or tile_w)
-        cal_h = float(getattr(calibration, "height", tile_h) or tile_h)
         px = int(round(float(u) * tile_w / cal_w))
         py = int(round(float(v) * tile_h / cal_h))
         if 8 <= px <= tile_w - 8 and 8 <= py <= tile_h - 8:

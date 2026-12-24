@@ -897,6 +897,55 @@ class ActionExecutor:
                     or (self._active_action_context is not None and str(self._active_action_context[0]) == self._episode_id)
                 )
                 contact_force = getattr(self.backend, "contact_force_n", None)
+                # When the Brain explicitly requests recovery from a static COLLISION_ESTOP
+                # press/pin and all safety preconditions are met, attempt a short L0 compliant
+                # backoff along the contact reaction normal so static contact force can drop
+                # below the release hysteresis; persistent external hazards still fail the check.
+                if (
+                    self.reflex.locked
+                    and lock_id == self.reflex.lock_id
+                    and fresh_obs_ok
+                    and comms_ok
+                    and not pending_motion
+                    and not self.backend.clock.sealed
+                    and "COLLISION_ESTOP" in self.reflex.active_lock_causes
+                    and contact_force is not None
+                    and float(contact_force) >= self.reflex.force_stop_n * 0.5
+                ):
+                    force_vec = getattr(self.backend, "contact_force_vector_n", None)
+                    backoff_dir: tuple[float, float, float] | None = None
+                    if isinstance(force_vec, (tuple, list)) and len(force_vec) >= 3:
+                        fx, fy, fz = float(force_vec[0]), float(force_vec[1]), float(force_vec[2])
+                        mag = math.sqrt(fx * fx + fy * fy + fz * fz)
+                        if mag > 1e-6:
+                            backoff_dir = (fx / mag, fy / mag, fz / mag)
+                    if backoff_dir is None:
+                        residual = getattr(self.reflex, "residual_displacement_cm", (0.0, 0.0, 0.0))
+                        if isinstance(residual, (tuple, list)) and len(residual) >= 3:
+                            rx, ry, rz = -float(residual[0]), -float(residual[1]), -float(residual[2])
+                            rmag = math.sqrt(rx * rx + ry * ry + rz * rz)
+                            if rmag > 1e-6:
+                                backoff_dir = (rx / rmag, ry / rmag, rz / rmag)
+                    if backoff_dir is not None:
+                        for _ in range(2):
+                            if self.backend.clock.sealed:
+                                break
+                            cur_pos = tuple(float(value) for value in self.backend.ee_pos_cm)
+                            raw_target = tuple(cur_pos[axis] + backoff_dir[axis] * 1.5 for axis in range(3))
+                            low_z = max(self.reflex.workspace[2][0], self.reflex.z_table_cm + 0.5)
+                            limits = (self.reflex.workspace[0], self.reflex.workspace[1], (low_z, self.reflex.workspace[2][1]))
+                            safe_target = tuple(
+                                min(max(raw_target[axis], limits[axis][0]), limits[axis][1])
+                                for axis in range(3)
+                            )
+                            backoff_control = self.reflex.compose_control({"targetCm": list(safe_target), "backoff": True})
+                            if not self.backend.move_tcp(safe_target, backoff_control):
+                                break
+                            contact_force = getattr(self.backend, "contact_force_n", None)
+                            if contact_force is None or float(contact_force) < self.reflex.force_stop_n * 0.5:
+                                break
+                        self.last_observation = self.backend.capture_observation()
+                        contact_force = getattr(self.backend, "contact_force_n", None)
                 result = self.reflex.evaluate_recovery(
                     lock_id,
                     fresh_obs_ok,
