@@ -472,7 +472,7 @@ class ActionExecutor:
                 validForMs=min(valid_for_ms, self._max_validity_for_op(str(command.get("op", "")))),
                 completionObservationId=self.last_observation["observationId"],
                 observationId=self.last_observation["observationId"],
-                **{key: value for key, value in result.items() if key not in {"note", "_completedAtSeal"}},
+                **{key: value for key, value in result.items() if key not in {"note", "_completedAtSeal", "_readOnly"}},
             )
 
     def _cancel_queued_dependents(self, failed_action_id: int) -> None:
@@ -636,6 +636,10 @@ class ActionExecutor:
         args = command.get("args", [])
         if not isinstance(args, list):
             raise MotionError("invalid_arguments")
+        if operation == "measure_pixel":
+            if getattr(self.backend, "observation_mode", "sensors") == "vision":
+                raise MotionError("vision_mode_disabled")
+            return self.motion.execute(operation, args, self.backend, self.reflex, observation, cancel_event)
         if operation == "grip":
             if len(args) < 1:
                 raise MotionError("invalid_arguments")

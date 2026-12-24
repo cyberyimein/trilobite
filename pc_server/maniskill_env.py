@@ -79,6 +79,39 @@ class CameraCalibration:
         full_v = self.fy * camera[1] / camera[2] + self.cy
         return (full_u - self.crop_x) * self.scale_x, (full_v - self.crop_y) * self.scale_y
 
+    def measure_tcp_clearance(self, ee_pos_cm: tuple[float, float, float] | list[float]) -> tuple[float | None, float | None]:
+        """Strictly measure (surfaceZCm, clearanceCm) directly below TCP from the depth map.
+
+        Returns (None, None) whenever depth measurement fails or misses; never fabricates estimates.
+        """
+        if self.T_base_cam is None or self.depth_sampler is None:
+            return (None, None)
+        try:
+            ee_x, ee_y, ee_z = float(ee_pos_cm[0]), float(ee_pos_cm[1]), float(ee_pos_cm[2])
+            if not (math.isfinite(ee_x) and math.isfinite(ee_y) and math.isfinite(ee_z)) or ee_z <= 0.5:
+                return (None, None)
+            tx, ty, tz = float(self.T_base_cam[0][3]), float(self.T_base_cam[1][3]), float(self.T_base_cam[2][3])
+            r02, r12, r22 = float(self.T_base_cam[0][2]), float(self.T_base_cam[1][2]), float(self.T_base_cam[2][2])
+            steps = max(1, int(round(ee_z / 0.5)))
+            for idx in range(steps + 1):
+                z_cand = max(0.0, ee_z - 0.5 * idx)
+                cam_z_cand = r02 * (ee_x - tx) + r12 * (ee_y - ty) + r22 * (z_cand - tz)
+                if cam_z_cand <= 0.5:
+                    continue
+                try:
+                    u_cand, v_cand = self.project_base_point((ee_x, ee_y, z_cand))
+                except ValueError:
+                    continue
+                if not (0.0 <= u_cand < self.width and 0.0 <= v_cand < self.height):
+                    continue
+                d_img = self.depth_at(u_cand, v_cand)
+                if d_img is not None and math.isfinite(float(d_img)) and float(d_img) > 0.5:
+                    if cam_z_cand >= float(d_img) - 0.3:
+                        return (round(z_cand, 2), round(max(0.0, ee_z - z_cand), 2))
+        except (TypeError, ValueError, IndexError):
+            pass
+        return (None, None)
+
 
 class SimBackend(Protocol):
     clock: SimulationClock
@@ -1087,6 +1120,8 @@ class ManiSkillBackend:
             "depthGridCm": [None] * 9,
             "centerDepthCm": None,
             "objReliefCm": None,
+            "tcpSurfaceZCm": None,
+            "tcpClearanceCm": None,
             "holdState": "HOLDING" if self.grasped else "OPEN",
             "holdStateSource": "oracle" if self.observation_mode == "oracle" else "estimated",
             "holdProfile": "normal" if self.grasped else "off",
@@ -1096,6 +1131,10 @@ class ManiSkillBackend:
             "contactSurface": "none",
             "minJointMarginDeg": self.min_joint_margin_deg,
         }
+        if camera_calibration is not None and self.observation_mode != "vision":
+            surf_z, clearance = camera_calibration.measure_tcp_clearance(position_cm)
+            sensor["tcpSurfaceZCm"] = surf_z
+            sensor["tcpClearanceCm"] = clearance
         grid, center_depth, obj_relief = self._compute_depth_grid_and_relief(selected_depth_list, selected_depth_dtype)
         if any(value is not None for value in grid):
             sensor["depthGridCm"] = grid

@@ -333,11 +333,11 @@ def _mosaic_jpeg_b64(
                 hud = ImageDraw.Draw(canvas)
                 ee_pos = sensor.get("eePosCm")
                 z_str = f"{ee_pos[2]:.1f}" if isinstance(ee_pos, (list, tuple)) and len(ee_pos) >= 3 and isinstance(ee_pos[2], (int, float)) else "?"
-                depth = sensor.get("centerDepthCm")
-                d_str = f"{depth:.1f}" if isinstance(depth, (int, float)) else "?"
+                clr = sensor.get("tcpClearanceCm")
+                clr_str = f"{clr:.1f}" if isinstance(clr, (int, float)) else "?"
                 grip = str(sensor.get("holdState") or "?")
                 hud.line((0, tile_h, canvas.width, tile_h), fill=(70, 82, 96), width=1)
-                hud.text((6, tile_h + 6), f"WRIST | Z:{z_str}cm D:{d_str}cm", fill=(235, 245, 255))
+                hud.text((6, tile_h + 6), f"WRIST | Z:{z_str}cm CLR:{clr_str}cm", fill=(235, 245, 255))
                 hud.text((6, tile_h + 24), f"GRIP:{grip}  (u,v in 0..255)", fill=(190, 210, 230))
                 if view_extrinsics and view_extrinsics[0] is not None:
                     _draw_base_axes_hud(hud, view_extrinsics[0], (tile_w - 26, tile_h + hud_h // 2), axis_len=13)

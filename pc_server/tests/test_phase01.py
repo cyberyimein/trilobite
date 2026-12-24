@@ -1392,5 +1392,77 @@ class GatewayBufferTests(unittest.TestCase):
         # +Y line goes straight left: (220, 220) -> (200, 220)
         self.assertEqual(draw.lines[1][0], (220, 220, 200, 220))
 
+    def test_measure_pixel_align_measurement_and_strict_tcp_clearance(self):
+        # 1) Strict TCP clearance: returns real depth hit or (None, None) when missing (never fabricates).
+        t_base_cam = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, -1.0, 0.0, -4.0),
+            (0.0, 0.0, -1.0, 14.7),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        cal_ok = CameraCalibration(
+            fx=200.0, fy=200.0, cx=128.0, cy=128.0, width=256, height=256,
+            T_base_cam=t_base_cam, depth_sampler=lambda u, v: 10.7 if v <= 80.0 else 14.7,
+        )
+        surf_z, clr = cal_ok.measure_tcp_clearance((0.0, 0.0, 7.8))
+        self.assertIsNotNone(surf_z)
+        self.assertIsNotNone(clr)
+        self.assertAlmostEqual(surf_z, 3.8, delta=0.6)
+        self.assertAlmostEqual(clr, 7.8 - surf_z, delta=0.05)
+
+        cal_no_depth = CameraCalibration(
+            fx=200.0, fy=200.0, cx=128.0, cy=128.0, width=256, height=256,
+            T_base_cam=t_base_cam, depth_sampler=None,
+        )
+        self.assertEqual(cal_no_depth.measure_tcp_clearance((0.0, 0.0, 7.8)), (None, None))
+
+        # 2) Read-only measure_pixel consumes 0 control steps and returns measurement; align_pixel also attaches measurement.
+        backend = MockSimBackend()
+        executor = ActionExecutor(backend)
+        episode_id = executor.reset("measure-test")["episodeId"]
+        executor.sync_goal("sg1", episode_id, 1, 1, "g1", {"maxStepCm": 5.0})
+        executor.heartbeat()
+        obs_id = executor.last_observation["observationId"]
+        steps_before = backend.clock.control_steps
+        m_rcpt = executor.submit_opcode({
+            "episodeId": episode_id, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 1,
+            "observationId": obs_id, "validForMs": 5000, "dependsOn": [], "op": "measure_pixel", "args": [128, 128],
+        })
+        self.assertEqual(m_rcpt["status"], "COMPLETED")
+        self.assertEqual(m_rcpt["note"], "MEASURED")
+        self.assertEqual(backend.clock.control_steps, steps_before)
+        self.assertIn("measurement", m_rcpt)
+        self.assertIn(m_rcpt["measurement"]["confidence"], {"high", "medium"})
+        self.assertIsNotNone(m_rcpt["measurement"]["surfaceZCm"])
+        flat_rcpt = executor.submit_opcode({
+            "episodeId": episode_id, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 10,
+            "observationId": executor.last_observation["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "measure_pixel", "args": [20, 20],
+        })
+        self.assertEqual(flat_rcpt["measurement"]["confidence"], "high")
+
+        a_rcpt = executor.submit_opcode({
+            "episodeId": episode_id, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 2,
+            "observationId": executor.last_observation["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "align_pixel", "args": [132, 128],
+        })
+        self.assertEqual(a_rcpt["status"], "COMPLETED")
+        self.assertIn("measurement", a_rcpt)
+        self.assertIsNotNone(a_rcpt["measurement"]["surfaceZCm"])
+
+        # 3) Vision mode disables measure_pixel.
+        vision_backend = MockSimBackend(observation_mode="vision")
+        vision_exec = ActionExecutor(vision_backend)
+        v_ep = vision_exec.reset("measure-vision")["episodeId"]
+        vision_exec.sync_goal("sgv", v_ep, 1, 1, "g1", {"maxStepCm": 5.0})
+        vision_exec.heartbeat()
+        v_rcpt = vision_exec.submit_opcode({
+            "episodeId": v_ep, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 1,
+            "observationId": vision_exec.last_observation["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "measure_pixel", "args": [128, 128],
+        })
+        self.assertEqual(v_rcpt["status"], "FAILED")
+        self.assertEqual(v_rcpt["note"], "vision_mode_disabled")
+
 if __name__ == "__main__":
     unittest.main()

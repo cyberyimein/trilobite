@@ -118,3 +118,17 @@ test('prefixed negated observation blocks streaming opcode exposure before flush
   assert.ok(parser.ambiguityError)
 })
 
+test('measure_pixel opcode validates 0..255 bounds and parses cleanly', () => {
+  const ok = new StreamingRobotOpcodeParser()
+  ok.feed('Checking the cube height before descending.\nmeasure_pixel 148 103\n')
+  ok.flush()
+  assert.equal(ok.errors.length, 0)
+  assert.deepEqual(ok.actions, [{ op: 'measure_pixel', args: [148, 103] }])
+
+  const bad = new StreamingRobotOpcodeParser()
+  bad.feed('measure_pixel 300 103\n')
+  bad.flush()
+  assert.equal(bad.actions.length, 0)
+  assert.equal(bad.errors.length, 1)
+})
+

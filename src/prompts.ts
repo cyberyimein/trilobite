@@ -4,7 +4,8 @@
  */
 
 const SHARED_OPCODE_REFERENCE = `Allowed opcodes (one per line, exact syntax, no markdown fences, no quotes around commands):
-align_pixel <u> <v>                    # Wrist sub-image pixel (origin top-left, u right, v down); horizontal alignment only
+align_pixel <u> <v>                    # Wrist sub-image pixel (0..255, origin top-left, u right, v down); horizontal alignment only, also returns measured target surfaceZCm
+measure_pixel <u> <v>                  # Read-only 3D depth query at wrist pixel (0..255); returns (xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence) with 0 motion steps
 move_delta <dx> <dy> <dz> [speed]      # Base-frame relative move in cm (+X forward, +Y left, +Z up), clamped to goal maxStepCm
 move_ee <dx> <dy> <dz> [speed]         # End-effector tool-frame relative move in cm
 move_to <x> <y> <z> [speed]            # Base-frame absolute move in cm within workspace geofence
@@ -21,7 +22,7 @@ done                                   # Request verification of the current Goa
 
 const SHARED_CEREBELLUM_RULES = `Control & reflex rules:
 1. Trust L0 reflexes: issue \`grip hold\` once to grasp. Once telemetry shows \`GRIP: state=HOLDING\`, NEVER repeat gripper commands during lift or transport—L0 maintains grip and anti-slip automatically.
-2. Prefer \`align_pixel <u> <v>\` for horizontal alignment whenever the target is visible in the wrist camera; do not invent fixed pixel-to-cm conversion tables. Use \`descend\` for final vertical approach to contact.
+2. Prefer \`align_pixel <u> <v>\` for horizontal alignment whenever the target is visible in the wrist camera; do not invent fixed pixel-to-cm conversion tables. Use \`measure_pixel <u> <v>\` (read-only) and \`tcp_clearance\` / \`LAST_MEASURE\` to verify real 3D height before descending or closing, and use \`descend\` for final vertical approach to contact.
 3. Respect the active Goal's constraints (\`maxStepCm\`, \`speedScale\`, \`holdProfile\`, \`keepLevel\`).
 4. Do not emit \`@obs\`, \`@mode\`, \`@act\`, \`sync\`, or \`stream\`. Stop immediately after \`wait\`, \`alert <reason_code>\`, or \`done\`.
 5. Keep action batches short (1 to 3 lines) and never write explanatory prose between or after opcodes.`

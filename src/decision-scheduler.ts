@@ -2,7 +2,7 @@ import { GoalQueue, evaluateSuccessChecks } from './goal-queue.ts'
 import type { Cerebellum, CerebellumTurn } from './cerebellum.ts'
 import type { PerceptionRouter } from './perception.ts'
 import type { RobotEnv } from './robot-env.ts'
-import type { ActionReceipt, Goal, PreemptAck, PreemptRequest, ReflexEvent, RobotAction, TelemetryFrame } from './robot-types.ts'
+import type { ActionReceipt, Goal, PixelMeasurement, PreemptAck, PreemptRequest, ReflexEvent, RobotAction, TelemetryFrame } from './robot-types.ts'
 
 type SchedulerOptions = {
   goals: GoalQueue
@@ -38,6 +38,7 @@ export class DecisionScheduler {
   private activeBatchId?: string
   private pendingVisualDone = false
   private pendingVisualGoalId?: string
+  private lastMeasurement?: PixelMeasurement
   private lastVisualVerificationObservationId?: number
   private reflexFrozen = false
   private dispatchGeneration = 0
@@ -95,6 +96,10 @@ export class DecisionScheduler {
     } finally {
       this.flight = undefined
     }
+  }
+
+  get latestMeasurement() {
+    return this.lastMeasurement
   }
 
   async idle() {
@@ -389,6 +394,9 @@ export class DecisionScheduler {
       this.lastAction = action
       this.lastActionFrame = actionFrame
       this.lastActionObservationId = action.observationId
+      if (result.receipt.measurement && this.options.perception.mode !== 'vision') {
+        this.lastMeasurement = result.receipt.measurement
+      }
       this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry)
       previousId = action.id
       this.coalesced = this.newerOf(this.coalesced, this.options.perception.route(result.telemetry))
@@ -412,15 +420,19 @@ export class DecisionScheduler {
 
     let turn: CerebellumTurn
     try {
+      const cerebellumFrame: TelemetryFrame =
+        this.lastMeasurement && this.options.perception.mode !== 'vision'
+          ? { ...frame, sensor: { ...frame.sensor, lastMeasurement: this.lastMeasurement } }
+          : frame
       const request = () =>
-        this.options.cerebellum.run(goal, frame, abortController.signal, {
+        this.options.cerebellum.run(goal, cerebellumFrame, abortController.signal, {
           onAction: (parsed) => {
             streamedCount++
             streamChain = streamChain.then(() => executeOne(parsed))
           },
         })
       turn = this.options.inferCerebellum
-        ? await this.options.inferCerebellum(request, frame)
+        ? await this.options.inferCerebellum(request, cerebellumFrame)
         : await request()
     } catch (error) {
       await streamChain

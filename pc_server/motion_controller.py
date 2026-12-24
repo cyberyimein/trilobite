@@ -29,17 +29,63 @@ class MotionController:
         self.max_observation_age_ms = float(max_observation_age_ms)
         self.grasp_offset_cm = tuple(float(value) for value in grasp_offset_cm)
         self.last_step_was_clamped = False
+        self.last_measurement: dict[str, Any] | None = None
 
-    def align_pixel(
+    @staticmethod
+    def measure_tcp_clearance(
+        calibration: Any,
+        ee_pos_cm: tuple[float, float, float] | list[float],
+    ) -> tuple[float | None, float | None]:
+        """Strictly measure (surfaceZCm, clearanceCm) directly beneath TCP using the depth map.
+
+        Returns (None, None) whenever depth measurement is unavailable or misses; never fabricates
+        fallback estimates.
+        """
+        if not isinstance(calibration, CameraCalibration) or calibration.T_base_cam is None:
+            return (None, None)
+        depth_at = getattr(calibration, "depth_at", None)
+        project = getattr(calibration, "project_base_point", None)
+        if not callable(depth_at) or not callable(project):
+            return (None, None)
+        try:
+            ee_x, ee_y, ee_z = float(ee_pos_cm[0]), float(ee_pos_cm[1]), float(ee_pos_cm[2])
+            if not (math.isfinite(ee_x) and math.isfinite(ee_y) and math.isfinite(ee_z)) or ee_z <= 0.5:
+                return (None, None)
+            t_base_cam = calibration.T_base_cam
+            tx, ty, tz = float(t_base_cam[0][3]), float(t_base_cam[1][3]), float(t_base_cam[2][3])
+            r02, r12, r22 = float(t_base_cam[0][2]), float(t_base_cam[1][2]), float(t_base_cam[2][2])
+            cal_w = float(calibration.width)
+            cal_h = float(calibration.height)
+            steps = max(1, int(round(ee_z / 0.5)))
+            for idx in range(steps + 1):
+                z_cand = max(0.0, ee_z - 0.5 * idx)
+                cam_z_cand = r02 * (ee_x - tx) + r12 * (ee_y - ty) + r22 * (z_cand - tz)
+                if cam_z_cand <= 0.5:
+                    continue
+                try:
+                    u_cand, v_cand = project((ee_x, ee_y, z_cand))
+                except (TypeError, ValueError):
+                    continue
+                if not (0.0 <= float(u_cand) < cal_w and 0.0 <= float(v_cand) < cal_h):
+                    continue
+                d_img = depth_at(float(u_cand), float(v_cand))
+                if isinstance(d_img, (int, float)) and math.isfinite(float(d_img)) and float(d_img) > 0.5:
+                    if cam_z_cand >= float(d_img) - 0.3:
+                        surface_z = round(z_cand, 2)
+                        clearance = round(max(0.0, ee_z - z_cand), 2)
+                        return (surface_z, clearance)
+        except (TypeError, ValueError, IndexError):
+            pass
+        return (None, None)
+
+    def deproject_pixel(
         self,
         u: float,
         v: float,
         observation: dict[str, Any],
         current_tcp_cm: tuple[float, float, float] | None = None,
-        grasp_offset_cm: tuple[float, float, float] | None = None,
         max_observation_age_ms: float | None = None,
-    ) -> tuple[float, float, float]:
-        self.last_step_was_clamped = False
+    ) -> dict[str, Any]:
         calibration = observation.get("calibration")
         if not isinstance(calibration, CameraCalibration):
             raise MotionError("calibration_missing")
@@ -57,6 +103,23 @@ class MotionController:
         if depth is None or not math.isfinite(float(depth)) or float(depth) <= 0:
             raise MotionError("depth_invalid")
 
+        # Assess local 3x3 depth consistency to distinguish flat surfaces from object edges.
+        neighbors: list[float] = []
+        for du in (-1.0, 0.0, 1.0):
+            for dv in (-1.0, 0.0, 1.0):
+                nu, nv = float(u) + du, float(v) + dv
+                if 0 <= nu < calibration.width and 0 <= nv < calibration.height:
+                    nd = calibration.depth_at(nu, nv)
+                    if nd is not None and math.isfinite(float(nd)) and float(nd) > 0:
+                        neighbors.append(float(nd))
+        spread = (max(neighbors) - min(neighbors)) if neighbors else float("inf")
+        if len(neighbors) >= 7 and spread <= 1.0:
+            confidence = "high"
+        elif len(neighbors) >= 4 and spread <= 3.0:
+            confidence = "medium"
+        else:
+            confidence = "low"
+
         full_u = float(u) / calibration.scale_x + calibration.crop_x
         full_v = float(v) / calibration.scale_y + calibration.crop_y
         camera_point = (
@@ -72,8 +135,47 @@ class MotionController:
         if current_tcp_cm is None:
             sensor = observation.get("sensor", {})
             current_tcp_cm = tuple(float(value) for value in sensor.get("eePosCm", (0.0, 0.0, 0.0)))
+        tcp_z = float(current_tcp_cm[2])
+        surface_z = float(base_point[2])
+        return {
+            "u": round(float(u), 1),
+            "v": round(float(v), 1),
+            "xCm": round(float(base_point[0]), 2),
+            "yCm": round(float(base_point[1]), 2),
+            "surfaceZCm": round(surface_z, 2),
+            "tcpZCm": round(tcp_z, 2),
+            "verticalGapCm": round(tcp_z - surface_z, 2),
+            "confidence": confidence,
+        }
+
+    def align_pixel(
+        self,
+        u: float,
+        v: float,
+        observation: dict[str, Any],
+        current_tcp_cm: tuple[float, float, float] | None = None,
+        grasp_offset_cm: tuple[float, float, float] | None = None,
+        max_observation_age_ms: float | None = None,
+    ) -> tuple[float, float, float]:
+        self.last_step_was_clamped = False
+        self.last_measurement = None
+        measurement = self.deproject_pixel(
+            u,
+            v,
+            observation,
+            current_tcp_cm=current_tcp_cm,
+            max_observation_age_ms=max_observation_age_ms,
+        )
+        self.last_measurement = measurement
+        if current_tcp_cm is None:
+            sensor = observation.get("sensor", {})
+            current_tcp_cm = tuple(float(value) for value in sensor.get("eePosCm", (0.0, 0.0, 0.0)))
         offset = self.grasp_offset_cm if grasp_offset_cm is None else tuple(float(value) for value in grasp_offset_cm)
-        delta = (base_point[0] - current_tcp_cm[0] + offset[0], base_point[1] - current_tcp_cm[1] + offset[1], 0.0)
+        delta = (
+            float(measurement["xCm"]) - current_tcp_cm[0] + offset[0],
+            float(measurement["yCm"]) - current_tcp_cm[1] + offset[1],
+            0.0,
+        )
         distance = math.hypot(delta[0], delta[1])
         if distance > self.max_step_cm:
             ratio = self.max_step_cm / distance
@@ -201,11 +303,45 @@ class MotionController:
                 if reflex.hold_state.value != "SLIP_COMPENSATING":
                     break
 
+        if operation == "measure_pixel":
+            if observation is None or len(args) != 2:
+                raise MotionError("invalid_arguments")
+            pixel_values = validate_numbers(args[:2])
+            max_age = max(self.max_observation_age_ms, 15000.0) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
+            try:
+                measurement = self.deproject_pixel(
+                    pixel_values[0],
+                    pixel_values[1],
+                    observation,
+                    current_tcp_cm=current,
+                    max_observation_age_ms=max_age,
+                )
+                return {"note": "MEASURED", "measurement": measurement, "_readOnly": True}
+            except MotionError as error:
+                if error.reason == "depth_invalid":
+                    return {
+                        "note": "UNKNOWN",
+                        "measurement": {
+                            "u": round(pixel_values[0], 1),
+                            "v": round(pixel_values[1], 1),
+                            "xCm": None,
+                            "yCm": None,
+                            "surfaceZCm": None,
+                            "tcpZCm": round(float(current[2]), 2),
+                            "verticalGapCm": None,
+                            "confidence": "unknown",
+                        },
+                        "_readOnly": True,
+                    }
+                raise
+
+        measurement_payload: dict[str, Any] | None = None
         if operation == "align_pixel":
             if observation is None or len(args) != 2:
                 raise MotionError("calibration_missing")
             max_age = max(self.max_observation_age_ms, 15000.0) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
             delta = self.align_pixel(float(args[0]), float(args[1]), observation, current, max_observation_age_ms=max_age)
+            measurement_payload = dict(self.last_measurement) if self.last_measurement is not None else None
             if self.last_step_was_clamped:
                 reflex.mark_step_clamped()
                 note = "STEP_CLAMPED"
@@ -385,4 +521,11 @@ class MotionController:
                 break
         maintain_grip_after_motion()
         actual_delta = tuple(final_position[index] - current[index] for index in range(3))
-        return {"note": note or "COMPLETED", "deltaCm": list(actual_delta), "_completedAtSeal": bool(backend.clock.sealed)}
+        output: dict[str, Any] = {
+            "note": note or "COMPLETED",
+            "deltaCm": list(actual_delta),
+            "_completedAtSeal": bool(backend.clock.sealed),
+        }
+        if measurement_payload is not None:
+            output["measurement"] = measurement_payload
+        return output

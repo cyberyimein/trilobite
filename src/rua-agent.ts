@@ -342,10 +342,13 @@ export class RuaAgent {
     }
     const latest = this.perception.latest(this.episodeId) ?? this.options.env.latestTelemetry ?? this.scheduler?.latestFrame
     const activeLockId = this.wakeManager?.activeLockId
+    const lastMeasurement = this.perception.mode !== 'vision' ? this.scheduler?.latestMeasurement : undefined
     const latestSensor = latest?.sensor
-      ? (activeLockId
-          ? { ...latest.sensor, reflexLocked: true, lockId: activeLockId }
-          : latest.sensor)
+      ? {
+          ...latest.sensor,
+          ...(lastMeasurement && { lastMeasurement }),
+          ...(activeLockId && { reflexLocked: true, lockId: activeLockId }),
+        }
       : (activeLockId ? { reflexLocked: true, lockId: activeLockId } : undefined)
     const causalKeyframes = this.perception.causalKeyframes.slice(-4)
     const latestCausal = causalKeyframes.at(-1)

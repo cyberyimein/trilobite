@@ -36,16 +36,23 @@ export function formatSensorPacket(frame: TelemetryFrame) {
   const margin = value(sensor.minJointMargin)
   const warning = value(sensor.wsWarn)
   const signals = Array.isArray(sensor.signals) ? sensor.signals.join(', ') || 'none' : UNKNOWN
-  return [
+  const lines = [
     `[SENSOR_PACKET #${frame.observationId} t=${time} epoch=${frame.epoch} goal=${frame.goalId} state=${value(sensor.motionState)}]`,
     `POSE: pos=(${position})cm rpy=(${rpy})deg vel=(${velocity})cm/s`,
-    `DEPTH_3x3(cm): ${depth} (center=${value(sensor.centerDepthCm, 'cm')}, relief=${value(sensor.objReliefCm, 'cm')})`,
+    `DEPTH_3x3(cm): ${depth} (center=${value(sensor.centerDepthCm, 'cm')}, relief=${value(sensor.objReliefCm, 'cm')}, tcp_surface_z=${value(sensor.tcpSurfaceZCm, 'cm')}, tcp_clearance=${value(sensor.tcpClearanceCm, 'cm')})`,
     `GRIP: state=${gripState} profile=${gripProfile} width=${width}`,
     `CONTACT: state=${contact} dir=${direction} surface=${surface}`,
     `REFLEX: active=[${reflexes}] locked=${locked}`,
     `LIMITS: min_joint_margin=${margin} ws_warn=${warning}`,
     `SIGNALS: ${signals}`,
-  ].join('\n')
+  ]
+  const m = sensor.lastMeasurement
+  if (m && typeof m === 'object') {
+    lines.push(
+      `LAST_MEASURE: pixel=(${value(m.u)},${value(m.v)}) pos=(${value(m.xCm)},${value(m.yCm)})cm surface_z=${value(m.surfaceZCm, 'cm')} tcp_z=${value(m.tcpZCm, 'cm')} vertical_gap=${value(m.verticalGapCm, 'cm')} conf=${value(m.confidence)}`,
+    )
+  }
+  return lines.join('\n')
 }
 
 export class PerceptionRouter {
@@ -154,6 +161,9 @@ export class PerceptionRouter {
         depthGridCm: UNKNOWN,
         centerDepthCm: UNKNOWN,
         objReliefCm: UNKNOWN,
+        tcpSurfaceZCm: UNKNOWN,
+        tcpClearanceCm: UNKNOWN,
+        lastMeasurement: UNKNOWN,
         holdState: 'unknown',
         holdProfile: 'unknown',
         gripWidthCm: UNKNOWN,

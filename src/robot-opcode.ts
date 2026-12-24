@@ -3,6 +3,7 @@ export type RobotControl = 'wait' | 'alert' | 'done'
 
 const opcodeNames = new Set([
   'align_pixel',
+  'measure_pixel',
   'move_delta',
   'move_ee',
   'move_to',
@@ -22,19 +23,19 @@ function bounded(value: number | undefined, min: number, max: number) {
   return value !== undefined && value >= min && value <= max
 }
 function commandIn(text: string) {
-  return /\b(?:align_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
+  return /\b(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
     text,
   )
 }
 function isAmbiguousObservation(text: string) {
   return (
-    /\b(?:do\s+not|don['’]t|never)\s+(?:(?:execute|run|call|issue|send|use)\s+)?(?:the\s+)?(?:opcode\s+)?(?:align_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
+    /\b(?:do\s+not|don['’]t|never)\s+(?:(?:execute|run|call|issue|send|use)\s+)?(?:the\s+)?(?:opcode\s+)?(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
       text,
     ) ||
-    /\b(?:example|for example|e\.g\.)\s*[:\-]?\s*(?:the\s+)?(?:opcode\s+)?(?:align_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
+    /\b(?:example|for example|e\.g\.)\s*[:\-]?\s*(?:the\s+)?(?:opcode\s+)?(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
       text,
     ) ||
-    /["'`][^\n]*\b(?:align_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b[^\n]*["'`]/i.test(
+    /["'`][^\n]*\b(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b[^\n]*["'`]/i.test(
       text,
     )
   )
@@ -45,7 +46,7 @@ function parseAction(line: string): RobotOpcode | undefined {
   const name = parts[0]
   const a = parts.slice(1)
   const nums = () => a.map(numberArg)
-  if (name === 'align_pixel' && a.length === 2) {
+  if ((name === 'align_pixel' || name === 'measure_pixel') && a.length === 2) {
     const values = nums()
     if (bounded(values[0], 0, 255) && bounded(values[1], 0, 255)) {
       return { op: name, args: values as number[] }

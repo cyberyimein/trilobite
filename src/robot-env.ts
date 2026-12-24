@@ -668,11 +668,36 @@ export class MockRobotEnv implements RobotEnv {
     const actionFrameCaptureMonoMs = this.currentFrame?.captureMonoMs ?? 0
     this.actionPayloads.set(action.id, JSON.stringify(action))
     const [first, second, third] = action.args
-    if (action.op === 'align_pixel') {
+    let measurement: ActionReceipt['measurement']
+    if (action.op === 'measure_pixel') {
+      const position = this.position()
+      const surfaceZ = 2.0
+      measurement = {
+        u: Number(first),
+        v: Number(second),
+        xCm: Number((position[0] + (Number(first) - 128) / 100).toFixed(2)),
+        yCm: Number((position[1] + (128 - Number(second)) / 100).toFixed(2)),
+        surfaceZCm: surfaceZ,
+        tcpZCm: Number(position[2].toFixed(2)),
+        verticalGapCm: Number((position[2] - surfaceZ).toFixed(2)),
+        confidence: 'high',
+      }
+    } else if (action.op === 'align_pixel') {
       const position = this.position()
       position[0] += (Number(first) - 128) / 100
       position[1] += (128 - Number(second)) / 100
       this.sensor.eePosCm = position
+      const surfaceZ = 2.0
+      measurement = {
+        u: Number(first),
+        v: Number(second),
+        xCm: Number(position[0].toFixed(2)),
+        yCm: Number(position[1].toFixed(2)),
+        surfaceZCm: surfaceZ,
+        tcpZCm: Number(position[2].toFixed(2)),
+        verticalGapCm: Number((position[2] - surfaceZ).toFixed(2)),
+        confidence: 'high',
+      }
     } else if (action.op === 'move_delta' || action.op === 'move_ee') {
       const position = this.position()
       position[0] += Number(first)
@@ -731,6 +756,7 @@ export class MockRobotEnv implements RobotEnv {
       completedMonoMs: telemetry.captureMonoMs,
       observationId: telemetry.observationId,
       validForMs: action.validForMs,
+      ...(measurement && { measurement }),
     }
     this.receipts.set(action.id, receipt)
     return { receipt, telemetry }

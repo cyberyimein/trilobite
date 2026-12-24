@@ -63,6 +63,16 @@ export type RobotAction = {
 }
 
 export type Vec3 = [number, number, number]
+export type PixelMeasurement = {
+  u: number
+  v: number
+  xCm: number | null
+  yCm: number | null
+  surfaceZCm: number | null
+  tcpZCm: number
+  verticalGapCm: number | null
+  confidence: 'high' | 'medium' | 'low' | 'unknown'
+}
 export type SensorPacket = {
   eePosCm?: Vec3 | 'unknown'
   eeRpyDeg?: Vec3 | 'unknown'
@@ -70,6 +80,9 @@ export type SensorPacket = {
   depthGridCm?: (number | 'unknown')[] | 'unknown'
   centerDepthCm?: number | 'unknown'
   objReliefCm?: number | 'unknown'
+  tcpSurfaceZCm?: number | null | 'unknown'
+  tcpClearanceCm?: number | null | 'unknown'
+  lastMeasurement?: PixelMeasurement | 'unknown'
   holdState?: HoldState
   holdProfile?: HoldProfile | 'unknown'
   gripWidthCm?: number | 'unknown'
@@ -118,6 +131,7 @@ export type ActionReceipt = {
   status: 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'STALE'
   note?: string
   elapsedMs?: number
+  measurement?: PixelMeasurement
   actionObservationId?: number
   completionObservationId?: number
   actionCaptureMonoMs?: number
