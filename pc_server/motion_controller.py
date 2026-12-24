@@ -6,6 +6,9 @@ import math
 import time
 from typing import Any
 
+from .config.perception import REGION_MAX_SIDE_PX
+from .depth_region import measure_region, point_at
+from .depth_geometry import finger_mask, path_check
 from .config.motion import (
     DEFAULT_MAX_STEP_CM,
     DESCEND_MAX_STEP_CM,
@@ -53,6 +56,7 @@ class MotionController:
         self.max_observation_age_ms = float(max_observation_age_ms)
         self.grasp_offset_cm = tuple(float(value) for value in grasp_offset_cm)
         self.last_step_was_clamped = False
+        self.last_path_check: dict[str, Any] | None = None
         self.last_measurement: dict[str, Any] | None = None
 
     @staticmethod
@@ -85,6 +89,20 @@ class MotionController:
                 return cal
         raise MotionError("calibration_missing")
 
+    def _checked_camera(self, observation, camera, u, v, max_age):
+        calibration = self._resolve_calibration(observation, camera)
+        if not calibration.valid_geometry():
+            raise MotionError("calibration_missing")
+        if not (0 <= u < calibration.width and 0 <= v < calibration.height):
+            raise MotionError("pixel_out_of_bounds")
+        capture_ms = observation.get("captureMonoMs")
+        if capture_ms is None:
+            raise MotionError("observation_timestamp_missing")
+        age = self.clock_ms() - float(capture_ms)
+        if not math.isfinite(age) or age > (self.max_observation_age_ms if max_age is None else max_age):
+            raise MotionError("observation_stale")
+        return calibration
+
     def deproject_pixel(
         self,
         u: float,
@@ -95,17 +113,7 @@ class MotionController:
         camera: str = "wrist",
     ) -> dict[str, Any]:
         cam = str(camera).lower()
-        calibration = self._resolve_calibration(observation, cam)
-        if not calibration.valid_geometry():
-            raise MotionError("calibration_missing")
-        if not (0 <= float(u) < calibration.width and 0 <= float(v) < calibration.height):
-            raise MotionError("pixel_out_of_bounds")
-        capture_ms = observation.get("captureMonoMs")
-        if capture_ms is None:
-            raise MotionError("observation_timestamp_missing")
-        max_age = self.max_observation_age_ms if max_observation_age_ms is None else float(max_observation_age_ms)
-        if self.clock_ms() - float(capture_ms) > max_age:
-            raise MotionError("observation_stale")
+        calibration = self._checked_camera(observation, cam, u, v, max_observation_age_ms)
         depth = calibration.depth_at(float(u), float(v))
         if depth is None or not math.isfinite(float(depth)) or float(depth) <= 0:
             raise MotionError("depth_invalid")
@@ -127,18 +135,7 @@ class MotionController:
         else:
             confidence = "low"
 
-        full_u = float(u) / calibration.scale_x + calibration.crop_x
-        full_v = float(v) / calibration.scale_y + calibration.crop_y
-        camera_point = (
-            (full_u - calibration.cx) * float(depth) / calibration.fx,
-            (full_v - calibration.cy) * float(depth) / calibration.fy,
-            float(depth),
-            1.0,
-        )
-        base_point = tuple(
-            sum(calibration.T_base_cam[row][column] * camera_point[column] for column in range(4))
-            for row in range(3)
-        )
+        base_point = point_at(calibration, u, v, depth)
         if current_tcp_cm is None:
             sensor = observation.get("sensor", {})
             current_tcp_cm = tuple(float(value) for value in sensor.get("eePosCm", (0.0, 0.0, 0.0)))
@@ -228,6 +225,7 @@ class MotionController:
         cancel_event: Any = None,
         control_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self.last_path_check = None
         args = list(arguments)
         current = tuple(float(value) for value in backend.ee_pos_cm)
         def check_feedback() -> None:
@@ -350,8 +348,21 @@ class MotionController:
         if operation == "measure_pixel":
             if observation is None:
                 raise MotionError("invalid_arguments")
-            cam_name, u_val, v_val = parse_camera_and_pixel(args)
+            if getattr(backend, "observation_mode", None) == "vision":
+                raise MotionError("vision_mode_disabled")
+            region = len(args) == 4
+            cam_name, u_val, v_val = parse_camera_and_pixel(args[:3] if region else args)
             max_age = max(self.max_observation_age_ms, PAUSED_MIN_VALIDITY_MS) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
+            if region:
+                side = args[3]
+                if (not isinstance(side, (int, float)) or isinstance(side, bool)
+                        or not 1 <= side <= REGION_MAX_SIDE_PX or not float(side).is_integer()
+                        or not u_val.is_integer() or not v_val.is_integer()):
+                    raise MotionError("invalid_arguments")
+                cal = self._checked_camera(observation, cam_name, u_val, v_val, max_age)
+                data = measure_region(observation, cal, cam_name, int(u_val), int(v_val),
+                                      int(side), finger_mask(observation))
+                return {"note": data["status"], "regionMeasurement": data, "_readOnly": True}
             try:
                 measurement = self.deproject_pixel(
                     u_val,
@@ -518,6 +529,19 @@ class MotionController:
                 note = limit_note
         except ValueError as error:
             raise MotionError(str(error)) from error
+
+        if (observation and bounded_delta[2] < 0 and reflex.hold_state.value == "OPEN"
+                and operation in {"descend", "move_to", "move_delta", "move_ee"}
+                and getattr(backend, "observation_mode", None) != "vision"):
+            sensor = observation.get("sensor", {})
+            grasp = sensor.get("graspDepth") or {}
+            if (math.hypot(*bounded_delta[:2]) > 1e-6
+                    or observation.get("physicsStep") != backend.clock.physics_steps
+                    or sensor.get("holdState") != "OPEN"
+                    or observation.get("_snapshotHoldState") != "OPEN"
+                    or grasp.get("observationId") != observation.get("observationId")):
+                grasp = {}
+            self.last_path_check = path_check(grasp, delta[2], bounded_delta[2])
 
         if operation == "descend":
             # Check the current reading before commanding any further travel.

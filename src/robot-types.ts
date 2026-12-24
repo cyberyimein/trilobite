@@ -63,6 +63,55 @@ export type RobotAction = {
 }
 
 export type Vec3 = [number, number, number]
+export type RegionMeasurement = {
+  actionId?: number
+  episodeId: string
+  observationId: number
+  captureMonoMs?: number
+  calibrationVersion?: string
+  camera: 'wrist' | 'base'
+  imageSize: [number, number]
+  windowXYWH: [number, number, number, number]
+  clippedFraction: number
+  unknownFraction: number
+  status: 'SINGLE' | 'MULTIPLE' | 'UNKNOWN'
+  centerSurfaceId: string | null
+  centerDepthCm?: number | null
+  omittedSurfaces?: number
+  surfaces: Array<{
+    id: string
+    measurementId?: number
+    sampleUV: [number, number]
+    posCm: Vec3
+    cameraDepthCm: number
+    coverage: number
+    axisDeg: number | null
+    normalBase: Vec3 | null
+    planeResidualCm: number | null
+    touchesBoundary: boolean
+  }>
+}
+export type GraspDepth = {
+  observationId: number
+  leftClearanceCm: number | null
+  rightClearanceCm: number | null
+  centerSurfaceZCm: number | null
+  leftObservedMinCm?: number
+  rightObservedMinCm?: number
+  leftCoverage?: number
+  rightCoverage?: number
+  reason?: string
+}
+type PathStatus = 'BLOCKED' | 'UNKNOWN' | 'CLEAR'
+export type PathCheck = {
+  observationId: number | null
+  advisory: boolean
+  requestedDzCm: number
+  boundedDzCm: number
+  left: PathStatus
+  right: PathStatus
+  result: PathStatus
+}
 export type PixelMeasurement = {
   camera?: 'wrist' | 'base'
   u: number
@@ -156,6 +205,8 @@ export type ExploreActionAck = {
   actualYawDeltaDeg?: number
   observationId?: number
   observation?: TelemetryFrame
+  regionMeasurement?: RegionMeasurement
+  pathCheck?: PathCheck
   measurement?: PixelMeasurement & { measurementId?: number }
   measurementId?: number
 }
@@ -181,7 +232,7 @@ export type ExploreSummaryPayload = {
   episodeId?: string
   readiness?: 'COMPLETE' | 'INCOMPLETE'
   unresolved?: string[]
-  observations?: Array<{ object: string; measurementId: number; posCm?: Vec3; frame?: string }>
+  observations?: Array<{ object: string; measurementId: number; surfaceId?: string; posCm?: Vec3; frame?: string }>
   viewpoints?: Array<{ observationId: number; actionId?: number; actualYawDeltaDeg?: number; purpose: string }>
   inferences?: string[]
   experience?: string[]
@@ -206,6 +257,9 @@ export type SensorPacket = {
   tcpSurfaceZCm?: number | null | 'unknown'
   tcpClearanceCm?: number | null | 'unknown'
   localHeightmap?: LocalHeightmap | null | 'unknown'
+  graspDepth?: GraspDepth
+  lastRegion?: RegionMeasurement
+  lastPathCheck?: PathCheck
   lastMeasurement?: PixelMeasurement | 'unknown'
   lastAction?: LastActionFeedback
   spatialMemory?: SpatialMemoryEntry[] | 'unknown'
@@ -260,6 +314,8 @@ export type ActionReceipt = {
   note?: string
   deltaCm?: Vec3
   elapsedMs?: number
+  regionMeasurement?: RegionMeasurement
+  pathCheck?: PathCheck
   measurement?: PixelMeasurement
   actionObservationId?: number
   completionObservationId?: number

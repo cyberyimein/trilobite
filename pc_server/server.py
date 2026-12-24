@@ -414,6 +414,7 @@ def build_telemetry_message(
     # backend force or mutable executor thresholds when formatting a historical observation.
     obs_dict = observation if isinstance(observation, dict) else {}
     if mode == "vision":
+        sensor.pop("graspDepth", None)
         snap_contact_state = "unknown"
         snap_contact_force: Any = "unknown"
         snap_contact_dir = "unknown"

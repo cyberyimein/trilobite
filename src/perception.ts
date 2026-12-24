@@ -47,6 +47,12 @@ export function formatSensorPacket(frame: TelemetryFrame) {
     `LIMITS: min_joint_margin=${margin} ws_warn=${warning}`,
     `SIGNALS: ${signals}`,
   ]
+  const g = sensor.graspDepth
+  if (g) {
+    lines.push(`GRASP_DEPTH #${g.observationId}: left=${value(g.leftClearanceCm, 'cm')} center_z=${value(g.centerSurfaceZCm, 'cm')} right=${value(g.rightClearanceCm, 'cm')}`)
+  }
+  if (sensor.lastPathCheck) lines.push(`LAST_PATH_CHECK: ${JSON.stringify(sensor.lastPathCheck)}`)
+  if (sensor.lastRegion) lines.push(`LAST_REGION #${sensor.lastRegion.observationId}: ${JSON.stringify(sensor.lastRegion)}`)
   const m = sensor.lastMeasurement
   if (m && typeof m === 'object') {
     lines.push(

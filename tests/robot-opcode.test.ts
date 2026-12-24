@@ -147,3 +147,16 @@ test('measure_pixel opcode validates 0..255 bounds and parses cleanly', () => {
   assert.equal(badCam.errors.length, 1)
 })
 
+
+test('region size is explicit and read-only, without changing point alignment', () => {
+  const parser = new StreamingRobotOpcodeParser()
+  parser.feed('measure_pixel wrist 185 211 32\n')
+  parser.flush()
+  assert.deepEqual(parser.actions, [{ op: 'measure_pixel', args: ['wrist', 185, 211, 32] }])
+  for (const line of ['align_pixel wrist 185 211 32', 'measure_pixel 185 211 32', 'measure_pixel base 1 2 -1', 'measure_pixel base 1 2 2.5']) {
+    const invalid = new StreamingRobotOpcodeParser()
+    invalid.feed(line + '\n')
+    invalid.flush()
+    assert.equal(invalid.actions.length, 0)
+  }
+})

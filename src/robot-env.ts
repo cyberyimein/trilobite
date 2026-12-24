@@ -14,6 +14,7 @@ import type {
   PreemptRequest,
   ReflexEvent,
   RecoveryAck,
+  RegionMeasurement,
   ResetResponse,
   RobotAction,
   SensorPacket,
@@ -614,6 +615,23 @@ export class ManiSkillRobotEnv implements RobotEnv {
 }
 
 type MockOptions = { graspSucceeds?: boolean; recoveryApproved?: boolean }
+// The protocol mock has no depth image to segment.
+function unknownRegion(episodeId: string, observationId: number, actionId: number,
+  args: (string | number)[], size: number): RegionMeasurement {
+  const [camera, u, v, side] = args
+  const left = Number(u) - Math.floor(Number(side) / 2)
+  const top = Number(v) - Math.floor(Number(side) / 2)
+  const x = Math.max(0, left)
+  const y = Math.max(0, top)
+  const w = Math.min(size, left + Number(side)) - x
+  const h = Math.min(size, top + Number(side)) - y
+  return {
+    episodeId, observationId, actionId, camera: camera === 'base' ? 'base' : 'wrist',
+    imageSize: [size, size], windowXYWH: [x, y, w, h], surfaces: [],
+    status: 'UNKNOWN', centerSurfaceId: null, unknownFraction: 1, clippedFraction: 1 - w * h / Number(side) ** 2,
+  }
+}
+
 export class MockRobotEnv implements RobotEnv {
   private static nextEpisode = 1
   readonly submittedActions: RobotAction[] = []
@@ -808,6 +826,14 @@ export class MockRobotEnv implements RobotEnv {
     const cur = this.position()
     const obs = { ...this.makeTelemetry(), imageSize: 512 }
     if (req.op === 'measure_pixel') {
+      if (req.args.length === 4) {
+        return {
+          type: 'explore_action_ack', sessionId: req.sessionId, actionId: req.actionId,
+          op: req.op, status: 'COMPLETED', note: 'UNKNOWN', state: 'EXPLORING',
+          observationId: obs.observationId, observation: obs,
+          regionMeasurement: unknownRegion(req.episodeId, req.observationId, req.actionId, req.args, obs.imageSize),
+        }
+      }
       const cam = req.args.length === 3 ? String(req.args[0]) : 'wrist'
       const u = Number(req.args.length === 3 ? req.args[1] : req.args[0])
       const v = Number(req.args.length === 3 ? req.args[2] : req.args[1])
@@ -948,14 +974,19 @@ export class MockRobotEnv implements RobotEnv {
     this.actionPayloads.set(action.id, JSON.stringify(action))
     const [first, second, third] = action.args
     let measurement: ActionReceipt['measurement']
-    if (action.op === 'measure_pixel') {
+    let regionMeasurement: RegionMeasurement | undefined
+    const camera = first === 'base' ? 'base' : 'wrist'
+    const u = Number(action.args.length === 3 ? second : first)
+    const v = Number(action.args.length === 3 ? third : second)
+    if (action.op === 'measure_pixel' && action.args.length === 4) {
+      regionMeasurement = unknownRegion(action.episodeId, action.observationId, action.id, action.args, 256)
+    } else if (action.op === 'measure_pixel') {
       const position = this.position()
       const surfaceZ = 2.0
       measurement = {
-        u: Number(first),
-        v: Number(second),
-        xCm: Number((position[0] + (Number(first) - 128) / 100).toFixed(2)),
-        yCm: Number((position[1] + (128 - Number(second)) / 100).toFixed(2)),
+        camera, u, v,
+        xCm: Number((position[0] + (u - 128) / 100).toFixed(2)),
+        yCm: Number((position[1] + (128 - v) / 100).toFixed(2)),
         surfaceZCm: surfaceZ,
         tcpZCm: Number(position[2].toFixed(2)),
         verticalGapCm: Number((position[2] - surfaceZ).toFixed(2)),
@@ -963,13 +994,12 @@ export class MockRobotEnv implements RobotEnv {
       }
     } else if (action.op === 'align_pixel') {
       const position = this.position()
-      position[0] += (Number(first) - 128) / 100
-      position[1] += (128 - Number(second)) / 100
+      position[0] += (u - 128) / 100
+      position[1] += (128 - v) / 100
       this.sensor.eePosCm = position
       const surfaceZ = 2.0
       measurement = {
-        u: Number(first),
-        v: Number(second),
+        camera, u, v,
         xCm: Number(position[0].toFixed(2)),
         yCm: Number(position[1].toFixed(2)),
         surfaceZCm: surfaceZ,
@@ -1036,6 +1066,7 @@ export class MockRobotEnv implements RobotEnv {
       observationId: telemetry.observationId,
       validForMs: action.validForMs,
       ...(measurement && { measurement }),
+      ...(regionMeasurement && { regionMeasurement }),
     }
     this.receipts.set(action.id, receipt)
     return { receipt, telemetry }

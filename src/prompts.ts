@@ -1,3 +1,5 @@
+import { REGION_MAX_SIDE_PX } from './robot-opcode.ts'
+
 /**
  * Runtime System Prompts for Rua / RobotUse (English runtime contract).
  * Authored and maintained by the project coordinator per docs/RUA_DESIGN.md.
@@ -19,11 +21,14 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - \`DEPTH_3x3\`: wrist center-region median depth, local relief, \`tcp_surface_z\` (real measured surface height below TCP), and \`tcp_clearance\` (= TCP Z - surface Z).
   - \`HEIGHTMAP_7x7\`: TCP-centered base-frame surface height grid (1.5 cm/cell, +Y up, +X right, heights in cm; \`.\` = unknown/occluded). Heights stay invariant in base frame as the arm moves or rotates.
   - \`LAST_MEASURE\`: most recent 3D deprojection result from \`measure_pixel\` or \`align_pixel\` (\`camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence\`).
+  - GRASP_DEPTH reports sampled left/right finger clearances and center surface Z in cm. LAST_PATH_CHECK describes the previous bounded empty-gripper descent only. Finger readings cannot establish clearance for a held object. Both are advisory; UNKNOWN means insufficient evidence. Recheck after moving.
+  - LAST_REGION gives separate measured patches, base XYZ in cm and optional major axis in base XY degrees from +X modulo 180. A patch may be clipped. Its representative point is not necessarily the object's center. Do not reuse pixels after a move.
   - \`SPATIAL_MEMORY\`: shared dynamic 3D anchor map committed by Brain and continuously maintained by PC geometry (states: \`VISIBLE\`, \`PARTIAL\`, \`OCCLUDED\`, \`ATTACHED\`, \`DISTURBED\`, \`LOST\`). \`ATTACHED\` entries (held objects or tool keypoints) are tracked automatically via TCP rigid-body kinematics while held; \`DISTURBED\` entries must be re-measured before trusting their coordinates.
   - \`GRIP / CONTACT / REFLEX / LIMITS\`: hold state, grip width, contact state/direction/force, active L0 reflexes, reflex lock state, and minimum joint margin.
   - Any \`unknown\`, \`?\`, or \`.\` field means unmeasured—never assume it is zero.`
 
 const SHARED_OPCODE_REFERENCE = `Executable L1 Robot Opcodes (one per line, exact syntax, no markdown fences, no quotes around commands):
+measure_pixel <wrist|base> <u> <v> <sidePx> # Read-only square region, integer side 1..${REGION_MAX_SIDE_PX}. Use near edges or if a point lands on the wrong surface.
 align_pixel [wrist|base] <u> <v>       # Pixel (0..255, default wrist); horizontal alignment in base frame using that camera's RGB-D depth, also returns measured surfaceZCm
 measure_pixel [wrist|base] <u> <v>     # Read-only 3D depth query (default wrist, u,v in 0..255); returns (camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence) with 0 motion steps
 move_delta <dx> <dy> <dz> [speed]      # Base-frame relative move in cm (+X forward, +Y left, +Z up), clamped to goal maxStepCm
@@ -43,7 +48,7 @@ done                                   # Request verification of the current Goa
 const SHARED_CEREBELLUM_RULES = `Control & reflex rules:
 1. Trust L0 reflexes: issue \`grip hold\` once to grasp. Once telemetry shows \`GRIP: state=HOLDING\`, NEVER repeat gripper commands during lift or transport—L0 maintains grip and anti-slip automatically.
 2. Prefer \`align_pixel [wrist|base] <u> <v>\` for horizontal alignment whenever the target is visible in either camera (use \`base\` when the wrist view is occluded by a held object); do not invent fixed pixel-to-cm conversion tables. Use \`measure_pixel [wrist|base] <u> <v>\` (read-only), \`tcp_clearance\`, \`HEIGHTMAP\`, and \`LAST_MEASURE\` to verify real 3D height before descending or closing, and use \`descend\` for final vertical approach to contact.
-3. Check gripper jaw orientation before grasping elongated or asymmetric objects: the jaws open/close horizontally across the wrist crosshair brackets \`[ + ]\`, so use \`rotate <dyaw>\` when needed to orient the jaws perpendicular to the narrow graspable edge.
+3. Check gripper jaw orientation before grasping elongated or asymmetric objects: the jaws open/close horizontally across the wrist crosshair brackets \`[ + ]\`, so use \`rotate <dyaw>\` when needed to orient the jaw closing axis perpendicular to the long axis. Verify both finger paths before descending; centering alone is insufficient.
 4. Respect the active Goal's constraints (\`maxStepCm\`, \`speedScale\`, \`holdProfile\`, \`keepLevel\`).
 5. Do not emit \`@obs\`, \`@mode\`, \`@act\`, \`sync\`, or \`stream\`. Stop immediately after \`wait\`, \`alert <reason_code>\`, or \`done\`.
 6. Keep action batches short (1 to 3 lines) and never write explanatory prose between or after opcodes.`

@@ -467,6 +467,9 @@ export class DecisionScheduler {
                 ...(this.lastMeasurement && this.options.perception.mode !== 'vision'
                   ? { lastMeasurement: this.lastMeasurement }
                   : {}),
+                ...(lastActionFeedback && this.options.perception.mode !== 'vision'
+                  ? { lastRegion: this.lastReceipt?.regionMeasurement, lastPathCheck: this.lastReceipt?.pathCheck }
+                  : {}),
                 ...(lastActionFeedback ? { lastAction: lastActionFeedback } : {}),
               },
             }

@@ -1,3 +1,4 @@
+export const REGION_MAX_SIDE_PX = 128
 export type RobotOpcode = { op: string; args: (number | string)[] }
 export type RobotControl = 'wait' | 'alert' | 'done'
 
@@ -47,6 +48,12 @@ function parseAction(line: string): RobotOpcode | undefined {
   const a = parts.slice(1)
   const nums = () => a.map(numberArg)
   if (name === 'align_pixel' || name === 'measure_pixel') {
+    if (name === 'measure_pixel' && a.length === 4 && (a[0] === 'wrist' || a[0] === 'base')) {
+      const [u, v, side] = a.slice(1).map(numberArg)
+      if ([u, v, side].every(Number.isInteger) && bounded(u, 0, 255) && bounded(v, 0, 255) && bounded(side, 1, REGION_MAX_SIDE_PX)) {
+        return { op: name, args: [a[0], u!, v!, side!] }
+      }
+    }
     if (a.length === 2) {
       const values = nums()
       if (bounded(values[0], 0, 255) && bounded(values[1], 0, 255)) {

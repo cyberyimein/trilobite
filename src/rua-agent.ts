@@ -8,8 +8,9 @@ import type { Model } from './llm.ts'
 import { PerceptionRouter } from './perception.ts'
 import { diff, grayscale } from './screen-watch.ts'
 import type { Trace } from './trace.ts'
+import { REGION_MAX_SIDE_PX } from './robot-opcode.ts'
 import type { RobotEnv } from './robot-env.ts'
-import type { EvaluateResult, Goal, PixelMeasurement, ReflexEvent, TelemetryFrame } from './robot-types.ts'
+import type { EvaluateResult, Goal, PathCheck, PixelMeasurement, RegionMeasurement, ReflexEvent, TelemetryFrame } from './robot-types.ts'
 import { DeterministicDetector, WakeManager, type WakeBundle, type WakeEvent, type WakeExecutionContext } from './wake-manager.ts'
 
 export type RuaResult = {
@@ -56,6 +57,8 @@ export class RuaAgent {
   private episodeId = ''
   private resetMetadata: Record<string, unknown> = {}
   private recentCerebellumObservations: string[] = []
+  private lastRegion?: RegionMeasurement
+  private lastPathCheck?: PathCheck
   private recentMeasurements: PixelMeasurement[] = []
   private exploreSummaries: Record<string, unknown>[] = []
   private goalTimer?: ReturnType<typeof setTimeout>
@@ -100,6 +103,8 @@ export class RuaAgent {
     this.runAbortController = new AbortController()
     this.finalResult = undefined
     this.recentCerebellumObservations = []
+    this.lastRegion = undefined
+    this.lastPathCheck = undefined
     this.recentMeasurements = []
     this.exploreSummaries = []
     this.recoveryDenials.clear()
@@ -316,6 +321,13 @@ export class RuaAgent {
           this.recentMeasurements.push(receipt.measurement)
           if (this.recentMeasurements.length > 6) this.recentMeasurements.shift()
         }
+        if (this.perception.mode !== 'vision') {
+          this.lastPathCheck = receipt.pathCheck
+          this.lastRegion = receipt.status === 'COMPLETED' ? receipt.regionMeasurement : undefined
+          if (receipt.regionMeasurement || receipt.pathCheck) {
+            this.traceEvent('depth_feedback', { actionId: action.id, region: receipt.regionMeasurement, pathCheck: receipt.pathCheck })
+          }
+        }
         this.recordSensor(after)
         const beforePosition = before.sensor.eePosCm
         const afterPosition = after.sensor.eePosCm
@@ -355,6 +367,8 @@ export class RuaAgent {
       ? {
           ...latest.sensor,
           ...(lastMeasurement && { lastMeasurement }),
+          ...(this.lastPathCheck && this.perception.mode !== 'vision' && { lastPathCheck: this.lastPathCheck }),
+          ...(this.lastRegion && this.perception.mode !== 'vision' && { lastRegion: this.lastRegion }),
           ...(activeLockId && { reflexLocked: true, lockId: activeLockId }),
         }
       : (activeLockId ? { reflexLocked: true, lockId: activeLockId } : undefined)
@@ -590,6 +604,7 @@ export class RuaAgent {
         `Current observationId=${currentObsId}, pose=${JSON.stringify(currentObs?.sensor?.eePosCm)}, rpy=${JSON.stringify(currentObs?.sensor?.eeRpyDeg)}`,
         collectedMeasurements.length ? `Measurements so far: ${JSON.stringify(collectedMeasurements.slice(-6))}` : '',
         collectedActions.length ? `Last action: ${JSON.stringify(collectedActions.at(-1))}` : '',
+        `For a patch use measure_pixel args [camera,u,v,sidePx] with integer side 1..${REGION_MAX_SIDE_PX}. Each surface has its own measurementId. Validate identity before use.`,
         'Return ONLY a JSON object: either {"thought":"...","op":"measure_pixel","args":["base"|"wrist",u,v]} (or batch {"actions":[{"op":"measure_pixel","args":[...]}]}), or ONE bounded non-contact motion {"thought":"...","op":"move_delta"|"move_ee"|"move_to"|"orient"|"rotate"|"align_pixel","args":[...]}, or {"thought":"...","end":true,"reason":"..."} to return to start.',
       ].filter(Boolean).join('\n')
       let decision
@@ -621,14 +636,18 @@ export class RuaAgent {
           op: act.op,
           args: act.args,
         })
-        this.traceEvent('explore_action', { sessionId, actionId, op: act.op, status: ack.status, note: ack.note, measurementId: ack.measurementId })
+        this.traceEvent('explore_action', { sessionId, actionId, op: act.op, status: ack.status, note: ack.note, measurementId: ack.measurementId, pathCheck: ack.pathCheck })
         if (!isReadOnly) motionExecuted = true
         if (ack.observation) {
           currentObs = ack.observation
           currentObsId = ack.observationId ?? ack.observation.observationId
         }
+        if (ack.regionMeasurement && this.perception.mode !== 'vision') {
+          collectedMeasurements.push({ ...ack.regionMeasurement })
+          this.traceEvent('explore_region', { sessionId, actionId, region: ack.regionMeasurement })
+        }
         if (ack.measurement) collectedMeasurements.push(ack.measurement as unknown as Record<string, unknown>)
-        collectedActions.push({ actionId, op: act.op, status: ack.status, note: ack.note, actualDeltaCm: ack.actualDeltaCm, actualYawDeltaDeg: ack.actualYawDeltaDeg, observationId: currentObsId })
+        collectedActions.push({ actionId, op: act.op, status: ack.status, note: ack.note, actualDeltaCm: ack.actualDeltaCm, actualYawDeltaDeg: ack.actualYawDeltaDeg, pathCheck: ack.pathCheck, observationId: currentObsId })
         if (ack.status === 'STALE') {
           // Fresh HD observation is now loaded in currentObs/currentObsId; stop batch so Brain re-decides on the fresh frame.
           break

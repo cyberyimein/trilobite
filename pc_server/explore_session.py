@@ -516,6 +516,7 @@ class ExploreSessionManager:
                 "measurementId": int(mid),
                 "frame": "base",
                 "camera": ref.get("camera", "wrist"),
+                **({"surfaceId": ref["surfaceId"]} if "surfaceId" in ref else {}),
                 "posCm": [ref["xCm"], ref["yCm"], ref["surfaceZCm"]],
                 "confidence": ref.get("confidence", "unknown"),
                 "observationId": ref.get("observationId"),

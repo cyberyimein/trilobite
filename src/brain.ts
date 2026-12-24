@@ -421,6 +421,9 @@ function compactKeyframeSensor(sensor: TelemetryFrame['sensor'] | undefined) {
     reflexState: _rs,
     reflexMetrics: _rm,
     depthGridCm: _dg,
+    lastRegion: _region,
+    graspDepth: _grasp,
+    lastPathCheck: _path,
     ...compact
   } = sensor
   return compact

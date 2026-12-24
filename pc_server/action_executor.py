@@ -31,6 +31,7 @@ from .config.timing import (
     RECOVERY_OBS_MAX_AGE_MS,
 )
 from .contact import estimate_contact
+from .depth_geometry import grasp_depth
 from .explore_session import ExploreSessionManager
 from .maniskill_env import MockSimBackend, SimBackend
 from .motion_controller import MotionController, MotionError
@@ -165,6 +166,9 @@ class ActionExecutor:
             self.reflex.heartbeat(self.backend.clock.capture_mono_ms())
             self.motion.max_step_cm = self.reflex.max_step_cm
             self.last_observation = result.get("observation")
+            # Reset precedes goal synchronization. Leave its epoch and reflex metadata live.
+            if self.last_observation and getattr(self.backend, "observation_mode", None) != "vision":
+                self.last_observation["sensor"]["graspDepth"] = grasp_depth(self.last_observation)
             self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
             self._last_client_heartbeat_ms = None
             self._heartbeat_after_lock_id = None
@@ -443,8 +447,13 @@ class ActionExecutor:
             )
             started_mono_ms = self.backend.clock.capture_mono_ms()
             prev_tcp_cm = tuple(float(v) for v in self.backend.ee_pos_cm)
+            self.motion.last_path_check = None
             try:
                 result = self._execute(command, observation, cancel_event)
+                if "regionMeasurement" in result:
+                    result["regionMeasurement"]["actionId"] = command["id"]
+                if self.motion.last_path_check:
+                    result["pathCheck"] = self.motion.last_path_check
             except (MotionError, ValueError, RuntimeError, TypeError) as error:
                 reason = error.reason if isinstance(error, MotionError) else str(error)
                 status = "CANCELLED" if reason == "preempted" else "FAILED"
@@ -463,6 +472,7 @@ class ActionExecutor:
                     self.last_observation = self._freeze_observation(self.backend.capture_observation())
                 receipt = self._store_receipt(
                     key, signature, command, status, reason,
+                    **({"pathCheck": self.motion.last_path_check} if self.motion.last_path_check else {}),
                     actionObservationId=command["observationId"],
                     actionCaptureMonoMs=float(observation["captureMonoMs"]),
                     startedMonoMs=started_mono_ms,
@@ -1012,7 +1022,7 @@ class ActionExecutor:
                             )
                             if contact_force is None or float(contact_force) < recovery_limit:
                                 break
-                        self.last_observation = self.backend.capture_observation()
+                        self.last_observation = self._freeze_observation(self.backend.capture_observation())
                         contact_force = getattr(self.backend, "contact_force_n", None)
                 if self.backend.clock.sealed:
                     result = {"approved": False, "locked": self.reflex.locked, "reason": "episode_sealed"}
@@ -1168,6 +1178,8 @@ class ActionExecutor:
                 contact_state="COLLISION" if self.reflex.locked else contact["contactState"],
             )
             observation["_snapshotSpatialMemory"] = spatial_snapshot
+            if holding or self.reflex.hold_state == HoldState.OPEN:
+                sensor["graspDepth"] = grasp_depth(observation)
         else:
             observation["_snapshotSpatialMemory"] = None
         if isinstance(observation.get("sensor"), dict):
@@ -1396,8 +1408,19 @@ class ActionExecutor:
             measurement = result.get("measurement")
             measurement_id: int | None = None
             if isinstance(measurement, dict):
-                measurement_id = self.explore.register_measurement(measurement, int(new_obs.get("observationId", 0)))
+                measurement_id = self.explore.register_measurement(measurement, observation_id)
                 measurement = {**measurement, "measurementId": measurement_id}
+
+            region = result.get("regionMeasurement")
+            if region:
+                region["captureMonoMs"] = obs["captureMonoMs"]
+                region["actionId"] = int(action_id)
+                for surface in region["surfaces"]:
+                    x, y, z = surface["posCm"]
+                    surface["measurementId"] = self.explore.register_measurement({
+                        "camera": region["camera"], "surfaceId": surface["id"],
+                        "xCm": x, "yCm": y, "surfaceZCm": z,
+                    }, observation_id)
 
             actual_delta = [round(cur_pos[i] - prev_pos[i], 3) for i in range(3)]
             actual_yaw_delta = round(((cur_yaw - prev_yaw + 180.0) % 360.0) - 180.0, 2)
@@ -1426,6 +1449,8 @@ class ActionExecutor:
                 "actualYawDeltaDeg": actual_yaw_delta,
                 "observationId": int(new_obs.get("observationId", 0)),
                 "observation": new_obs,
+                **({"pathCheck": self.motion.last_path_check} if is_motion and self.motion.last_path_check else {}),
+                **({"regionMeasurement": region} if region else {}),
                 **({"measurement": measurement, "measurementId": measurement_id} if measurement is not None else {}),
             }
             session.action_receipts[int(action_id)] = dict(ack)
