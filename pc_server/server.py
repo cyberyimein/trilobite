@@ -22,6 +22,7 @@ except ImportError:
     _FastAPIWebSocket = Any  # type: ignore[misc,assignment]
 
 from .action_executor import ActionExecutor, TERMINAL_STATUSES
+from .config.explore import NORMAL_IMAGE_SIZE
 from .config.timing import DEFAULT_FAST_FPS, MANISKILL_WATCHDOG_TIMEOUT_MS, WS_IDLE_TIMEOUT_S
 from .contact import estimate_contact
 from .maniskill_env import ManiSkillBackend, MockSimBackend
@@ -273,7 +274,9 @@ def _mosaic_jpeg_b64(
         images = []
         view_extrinsics: list[Any] = []
         ordered = sorted(views.items(), key=lambda item: ("wrist" not in item[0].lower() and "hand" not in item[0].lower(), item[0]))
-        tile_w, tile_h = 256, 256
+        raw_img_size = raw_observation.get("imageSize") if isinstance(raw_observation, dict) else None
+        tile_w = int(raw_img_size) if isinstance(raw_img_size, int) and raw_img_size in (256, 512) else NORMAL_IMAGE_SIZE
+        tile_h = tile_w
         for view_index, (view_name, view) in enumerate(ordered[:2]):
             pixels = view.get("rgb") if isinstance(view, dict) else None
             if pixels is None:
@@ -322,14 +325,15 @@ def _mosaic_jpeg_b64(
                 clr = sensor.get("tcpClearanceCm")
                 clr_str = f"{clr:.1f}" if isinstance(clr, (int, float)) else "?"
                 grip = str(sensor.get("holdState") or "?")
+                max_px = tile_w - 1
                 hud.line((0, tile_h, canvas.width, tile_h), fill=(70, 82, 96), width=1)
                 hud.text((6, tile_h + 6), f"WRIST | Z:{z_str}cm CLR:{clr_str}cm", fill=(235, 245, 255))
-                hud.text((6, tile_h + 24), f"GRIP:{grip}  (u,v in 0..255)", fill=(190, 210, 230))
+                hud.text((6, tile_h + 24), f"GRIP:{grip}  (u,v in 0..{max_px})", fill=(190, 210, 230))
                 if view_extrinsics and view_extrinsics[0] is not None:
                     _draw_base_axes_hud(hud, view_extrinsics[0], (tile_w - 26, tile_h + hud_h // 2), axis_len=13)
                 if len(images) >= 2:
                     hud.line((tile_w, tile_h, tile_w, tile_h + hud_h), fill=(70, 82, 96), width=1)
-                    hud.text((tile_w + 6, tile_h + 6), "BASE | (u,v in 0..255)", fill=(235, 245, 255))
+                    hud.text((tile_w + 6, tile_h + 6), f"BASE | (u,v in 0..{max_px})", fill=(235, 245, 255))
                     hud.text((tile_w + 6, tile_h + 24), "Base axes: +X:R +Y:G +Z:B", fill=(190, 210, 230))
                     if len(view_extrinsics) >= 2 and view_extrinsics[1] is not None:
                         _draw_base_axes_hud(hud, view_extrinsics[1], (tile_w * 2 - 26, tile_h + hud_h // 2), axis_len=13)
@@ -780,6 +784,54 @@ def create_app(
         observation = await asyncio.to_thread(service.capture_observation)
         return build_telemetry_message(service, observation, message_type="snapshot")
 
+    def _format_explore_response(res: dict[str, Any]) -> dict[str, Any]:
+        out = dict(res)
+        obs = out.get("observation")
+        if isinstance(obs, dict):
+            out["observation"] = build_telemetry_message(service, obs, message_type="snapshot")
+        return out
+
+    @app.post("/explore/start", dependencies=auth_dependencies)
+    async def explore_start_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            service.explore_start,
+            str(payload.get("requestId", uuid.uuid4().hex)),
+            str(payload.get("episodeId", service.episode_id or "")),
+            int(payload.get("epoch", service.active_epoch)),
+            str(payload.get("goalId", service.active_goal_id or "")),
+            str(payload.get("objective", "")),
+            bool(payload.get("allowMotion", True)),
+        )
+        return _format_explore_response(res)
+
+    @app.post("/explore/action", dependencies=auth_dependencies)
+    async def explore_action_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            service.explore_action,
+            str(payload.get("sessionId", "")),
+            str(payload.get("episodeId", service.episode_id or "")),
+            int(payload.get("epoch", service.active_epoch)),
+            int(payload.get("actionId", 0)),
+            int(payload.get("observationId", 0)),
+            str(payload.get("op", "")),
+            list(payload.get("args") or []),
+        )
+        return _format_explore_response(res)
+
+    @app.post("/explore/end", dependencies=auth_dependencies)
+    async def explore_end_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            service.explore_end,
+            str(payload.get("sessionId", "")),
+            str(payload.get("requestId", uuid.uuid4().hex)),
+            str(payload.get("reason", "evidence_collected")),
+        )
+        return _format_explore_response(res)
+
+    @app.post("/explore/summary", dependencies=auth_dependencies)
+    async def explore_summary_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(service.explore_summary, payload)
+
     @app.post("/spatial_memory", dependencies=auth_dependencies)
     async def spatial_memory_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(
@@ -895,6 +947,69 @@ def create_app(
                     opcode_tail = task
                     track(task)
                     response = {"type": "request_ack", "requestType": "sync_goal", "requestId": payload.get("requestId", ""), "status": "QUEUED"}
+                elif message_type == "explore_start":
+                    previous = opcode_tail
+                    task = asyncio.create_task(publish_executor_call(
+                        "explore_start_ack",
+                        lambda *a: _format_explore_response(service.explore_start(*a)),
+                        (
+                            payload.get("requestId", ""),
+                            payload.get("episodeId", ""),
+                            payload.get("epoch", -1),
+                            payload.get("goalId", ""),
+                            payload.get("objective", ""),
+                            bool(payload.get("allowMotion", True)),
+                        ),
+                        previous,
+                    ))
+                    opcode_tail = task
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "explore_start", "requestId": payload.get("requestId", ""), "status": "QUEUED"}
+                elif message_type == "explore_action":
+                    previous = opcode_tail
+                    task = asyncio.create_task(publish_executor_call(
+                        "explore_action_ack",
+                        lambda *a: _format_explore_response(service.explore_action(*a)),
+                        (
+                            payload.get("sessionId", ""),
+                            payload.get("episodeId", ""),
+                            payload.get("epoch", -1),
+                            payload.get("actionId", 0),
+                            payload.get("observationId", 0),
+                            payload.get("op", ""),
+                            list(payload.get("args") or []),
+                        ),
+                        previous,
+                    ))
+                    opcode_tail = task
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "explore_action", "status": "QUEUED"}
+                elif message_type == "explore_end":
+                    previous = opcode_tail
+                    task = asyncio.create_task(publish_executor_call(
+                        "explore_result",
+                        lambda *a: _format_explore_response(service.explore_end(*a)),
+                        (
+                            payload.get("sessionId", ""),
+                            payload.get("requestId", ""),
+                            payload.get("reason", "evidence_collected"),
+                        ),
+                        previous,
+                    ))
+                    opcode_tail = task
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "explore_end", "requestId": payload.get("requestId", ""), "status": "QUEUED"}
+                elif message_type == "explore_summary":
+                    previous = opcode_tail
+                    task = asyncio.create_task(publish_executor_call(
+                        "explore_summary_ack",
+                        service.explore_summary,
+                        (payload,),
+                        previous,
+                    ))
+                    opcode_tail = task
+                    track(task)
+                    response = {"type": "request_ack", "requestType": "explore_summary", "status": "QUEUED"}
                 elif message_type == "sync_spatial_memory":
                     previous = opcode_tail
                     task = asyncio.create_task(publish_executor_call(

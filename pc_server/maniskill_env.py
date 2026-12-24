@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 from .reflex_engine import HOLD_PROFILE_BOUNDS
+from .config.explore import EXPLORE_IMAGE_SIZE, NORMAL_IMAGE_SIZE
 from .config.motion import (
     PD_ACTION_POS_SCALE_CM,
     PD_ACTION_ROT_SCALE_RAD,
@@ -379,15 +380,16 @@ class MockSimBackend:
         # Camera rotation is orthonormal, so its inverse is its transpose.
         return tuple(tuple(matrix[column][row] for column in range(3)) for row in range(3))
 
-    def _make_calibration_for_matrix(self, matrix: Matrix4, version: str) -> CameraCalibration:
-        center = (128.0, 128.0)
+    def _make_calibration_for_matrix(self, matrix: Matrix4, version: str, image_size: int = NORMAL_IMAGE_SIZE) -> CameraCalibration:
+        scale = float(image_size) / float(NORMAL_IMAGE_SIZE)
+        center = (128.0 * scale, 128.0 * scale)
         calibration = CameraCalibration(
-            fx=200.0,
-            fy=200.0,
+            fx=200.0 * scale,
+            fy=200.0 * scale,
             cx=center[0],
             cy=center[1],
-            width=256,
-            height=256,
+            width=int(image_size),
+            height=int(image_size),
             T_base_cam=matrix,
             calibration_version=version,
         )
@@ -445,10 +447,10 @@ class MockSimBackend:
         calibration.depth_sampler = sample_depth
         return calibration
 
-    def _make_calibration(self) -> CameraCalibration:
-        return self._make_calibration_for_matrix(self._camera_matrix(), "mock-wrist-v1")
+    def _make_calibration(self, image_size: int = NORMAL_IMAGE_SIZE) -> CameraCalibration:
+        return self._make_calibration_for_matrix(self._camera_matrix(), f"mock-wrist-{image_size}-v1", image_size=image_size)
 
-    def _make_base_calibration(self) -> CameraCalibration:
+    def _make_base_calibration(self, image_size: int = NORMAL_IMAGE_SIZE) -> CameraCalibration:
         # Fixed oblique 3rd-person camera at (40, 0, 40) cm looking down at (0, 0, 0) cm.
         # Camera +Z = forward toward origin = (-s, 0, -s); +X = right = (0, 1, 0); +Y = down = (s, 0, -s)
         # Wait: check det(R) = +1: x_cam=(0,1,0), y_cam=(s,0,-s), z_cam=(-s,0,-s) => x cross y = (-s,0,-s) = z!
@@ -459,12 +461,25 @@ class MockSimBackend:
             (0.0, -s, -s, 40.0),
             (0.0, 0.0, 0.0, 1.0),
         )
-        return self._make_calibration_for_matrix(base_matrix, "mock-base-v1")
+        return self._make_calibration_for_matrix(base_matrix, f"mock-base-{image_size}-v1", image_size=image_size)
 
-    def capture_observation(self) -> dict[str, Any]:
+    def read_joint_state(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        q7 = (
+            self.ee_pos_cm[0] * 0.02,
+            self.ee_pos_cm[1] * 0.02,
+            self.ee_pos_cm[2] * 0.02,
+            -1.5,
+            0.0,
+            1.5,
+            math.radians(self.ee_rpy_deg[2]),
+        )
+        qv7 = (self.ee_vel_cm_s[0] * 0.02, self.ee_vel_cm_s[1] * 0.02, self.ee_vel_cm_s[2] * 0.02, 0.0, 0.0, 0.0, 0.0)
+        return (q7, qv7)
+
+    def capture_observation(self, image_size: int = NORMAL_IMAGE_SIZE) -> dict[str, Any]:
         self._next_observation_id += 1
-        calibration = self._make_calibration()
-        base_calibration = self._make_base_calibration()
+        calibration = self._make_calibration(image_size=image_size)
+        base_calibration = self._make_base_calibration(image_size=image_size)
         center_depth = calibration.depth_at(calibration.cx, calibration.cy)
         grid = []
         for row in (-1, 0, 1):
@@ -502,6 +517,7 @@ class MockSimBackend:
             "physicsStep": self.clock.physics_steps,
             "calibration": calibration,
             "calibrations": {"wrist": calibration, "base": base_calibration},
+            "imageSize": int(image_size),
             "sensor": sensor,
             "rawSummary": {
                 "contactForceN": self.contact_force_n,
@@ -824,7 +840,7 @@ class ManiSkillBackend:
             raise RuntimeError("ManiSkillBackend requires gymnasium and mani_skill in the PC environment") from error
         self.task = task
         self._env_options = dict(env_options)
-        self._env_options.setdefault("sensor_configs", {"width": 256, "height": 256})
+        self._env_options.setdefault("sensor_configs", {"width": EXPLORE_IMAGE_SIZE, "height": EXPLORE_IMAGE_SIZE})
         self._env_options.setdefault("max_episode_steps", 200)
         self._gym = gym
         self.env = gym.make(task, obs_mode="rgbd", control_mode="pd_ee_delta_pose", **self._env_options)
@@ -1281,7 +1297,26 @@ class ManiSkillBackend:
                     pass
         return result
 
-    def capture_observation(self) -> dict[str, Any]:
+    def read_joint_state(self) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+        robot = getattr(getattr(getattr(self.env, "unwrapped", self.env), "agent", None), "robot", None)
+        if robot is None:
+            return None
+        try:
+            q_raw = self._plain(robot.get_qpos())
+            while isinstance(q_raw, list) and len(q_raw) == 1 and isinstance(q_raw[0], list):
+                q_raw = q_raw[0]
+            qv_raw = self._plain(robot.get_qvel()) if hasattr(robot, "get_qvel") else [0.0] * 7
+            while isinstance(qv_raw, list) and len(qv_raw) == 1 and isinstance(qv_raw[0], list):
+                qv_raw = qv_raw[0]
+            if isinstance(q_raw, list) and len(q_raw) >= 7:
+                q7 = tuple(float(v) for v in q_raw[:7])
+                qv7 = tuple(float(v) for v in qv_raw[:7]) if isinstance(qv_raw, list) and len(qv_raw) >= 7 else (0.0,) * 7
+                return (q7, qv7)
+        except Exception:
+            pass
+        return None
+
+    def capture_observation(self, image_size: int = NORMAL_IMAGE_SIZE) -> dict[str, Any]:
         self._next_observation_id += 1
         self._refresh_robot_state()
         position_cm = list(self.ee_pos_cm)
@@ -1321,35 +1356,57 @@ class ManiSkillBackend:
             if not (isinstance(v_intr, list) and len(v_intr) >= 3 and v_ext is not None):
                 return None
             v_depth_map = view_data.get("depth")
+            if v_depth_map is None:
+                return None
             v_depth_dtype = str(getattr(v_depth_map, "dtype", ""))
-            v_depth_list = self._unbatch(v_depth_map)
-            v_height = len(v_depth_list) if isinstance(v_depth_list, list) else 0
-            v_width = len(v_depth_list[0]) if v_height and isinstance(v_depth_list[0], list) else 0
+            # Zero-copy numpy view (0.01ms vs 221ms for .tolist() at 512x512!)
+            v_depth_arr: Any = None
+            try:
+                import numpy as np
+                raw_np = v_depth_map.detach().cpu().numpy() if hasattr(v_depth_map, "detach") else np.asarray(v_depth_map)
+                while raw_np.ndim > 3 and raw_np.shape[0] == 1:
+                    raw_np = raw_np[0]
+                if raw_np.ndim == 3 and raw_np.shape[-1] == 1:
+                    raw_np = raw_np[..., 0]
+                if raw_np.ndim == 2:
+                    v_depth_arr = raw_np
+            except Exception:
+                v_depth_arr = None
+
+            if v_depth_arr is not None:
+                v_height, v_width = int(v_depth_arr.shape[0]), int(v_depth_arr.shape[1])
+            else:
+                v_depth_list = self._unbatch(v_depth_map)
+                v_height = len(v_depth_list) if isinstance(v_depth_list, list) else 0
+                v_width = len(v_depth_list[0]) if v_height and isinstance(v_depth_list[0], list) else 0
+                v_depth_arr = v_depth_list
             if not (v_height and v_width):
                 return None
             v_fx, v_fy = float(v_intr[0][0]), float(v_intr[1][1])
             v_cx, v_cy = float(v_intr[0][2]), float(v_intr[1][2])
-            v_sub_w, v_sub_h = 256, 256
+            v_sub_w, v_sub_h = int(image_size), int(image_size)
             v_sx = float(v_sub_w) / float(v_width)
             v_sy = float(v_sub_h) / float(v_height)
 
             def _view_depth_sampler(
                 u: float,
                 v: float,
-                values: Any = v_depth_list,
+                values: Any = v_depth_arr,
+                h: int = v_height,
+                w: int = v_width,
                 sx: float = v_sx,
                 sy: float = v_sy,
                 dtype_str: str = v_depth_dtype,
             ) -> float | None:
                 column, row = int(round(u / sx)), int(round(v / sy))
-                if not (0 <= row < len(values) and 0 <= column < len(values[row])):
+                if not (0 <= row < h and 0 <= column < w):
                     return None
-                pixel = values[row][column]
+                pixel = values[row, column] if hasattr(values, "shape") else values[row][column]
                 if isinstance(pixel, list):
                     pixel = pixel[0] if pixel else None
                 if pixel is None:
                     return None
-                return depth_pixel_to_cm(pixel, dtype_str)
+                return depth_pixel_to_cm(float(pixel), dtype_str)
 
             return CameraCalibration(
                 fx=v_fx,
@@ -1362,7 +1419,7 @@ class ManiSkillBackend:
                 scale_y=v_sy,
                 T_base_cam=v_ext,
                 depth_sampler=_view_depth_sampler,
-                calibration_version=f"{self.task}:{view_name}",
+                calibration_version=f"{self.task}:{view_name}:{v_sub_w}",
             )
 
         for view_name, view_data in camera_data.items() if isinstance(camera_data, dict) else []:
@@ -1396,12 +1453,13 @@ class ManiSkillBackend:
                 selected_camera_data = {key: value for key, value in data.items() if key in allowed_camera_fields}
             depth_map = data.get("depth") if isinstance(data, dict) else None
             selected_depth_dtype = str(getattr(depth_map, "dtype", ""))
-            selected_depth_list = self._unbatch(depth_map)
             camera_calibration = calibrations.get("wrist")
             if camera_calibration is None and self.observation_mode != "vision":
                 camera_calibration = _build_view_calibration(camera_name, params, data)
                 if camera_calibration is not None:
                     calibrations["wrist"] = camera_calibration
+            if camera_calibration is None:
+                selected_depth_list = self._unbatch(depth_map)
         contact_info = estimate_contact(
             self.contact_force_n,
             self.contact_force_vector_n,
@@ -1456,6 +1514,7 @@ class ManiSkillBackend:
             "physicsStep": self.clock.physics_steps,
             "calibration": camera_calibration,
             "calibrations": calibrations,
+            "imageSize": int(image_size),
             "sensor": sensor,
             "cameraName": camera_name,
             "cameraData": selected_camera_data,

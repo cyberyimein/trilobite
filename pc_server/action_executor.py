@@ -8,6 +8,13 @@ import uuid
 import threading
 from typing import Any
 
+from .config.explore import (
+    EXPLORE_FORBIDDEN_OPS,
+    EXPLORE_IMAGE_SIZE,
+    EXPLORE_MOTION_OPS,
+    EXPLORE_READONLY_OPS,
+    NORMAL_IMAGE_SIZE,
+)
 from .config.safety import (
     BACKOFF_LOW_Z_CM,
     BACKOFF_MAX_STEPS,
@@ -24,6 +31,7 @@ from .config.timing import (
     RECOVERY_OBS_MAX_AGE_MS,
 )
 from .contact import estimate_contact
+from .explore_session import ExploreSessionManager
 from .maniskill_env import MockSimBackend, SimBackend
 from .motion_controller import MotionController, MotionError
 from .reflex_engine import HoldState, ReflexEngine
@@ -75,6 +83,7 @@ class ActionExecutor:
         self.last_touch_threshold_n: float | None = None
         self.last_contact_stop_active = False
         self.spatial_memory = DynamicSpatialMemory()
+        self.explore = ExploreSessionManager()
         self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
         self._last_client_heartbeat_ms: float | None = None
         self._heartbeat_after_lock_id: str | None = None
@@ -147,6 +156,7 @@ class ActionExecutor:
             self.last_touch_threshold_n = None
             self.last_contact_stop_active = False
             self.spatial_memory.reset()
+            self.explore.reset()
             self._published_event_cursor = 0
             self.reflex.reset_episode()
             calibration_verified = getattr(self.backend, "force_calibration_verified", None)
@@ -251,7 +261,6 @@ class ActionExecutor:
             self.idle_ready = False
             self.last_touch_threshold_n = None
             self.last_contact_stop_active = False
-            self.spatial_memory.reset()
             ack = {
                 "type": "goal_ack",
                 "requestId": request_id,
@@ -414,6 +423,9 @@ class ActionExecutor:
                 is_release = str(command.get("op", "")) == "grip" and bool(command.get("args")) and str(command["args"][0]) == "release"
                 if is_release and dependency.get("note") in {"STEP_CLAMPED", "WORKSPACE_CLAMPED", "CONTACT_STOP"}:
                     return self._store_receipt(key, signature, command, "CANCELLED", "dependency_clipped")
+
+            if self.explore.active:
+                return self._store_receipt(key, signature, command, "FAILED", "explore_session_active")
 
             if self.reflex.locked:
                 return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self.reflex.lock_id)
@@ -597,6 +609,8 @@ class ActionExecutor:
                 return self._receipt(command, "QUEUED")
             if epoch != self.active_epoch or str(command.get("goalId")) != self.active_goal_id:
                 return self._store_receipt(key, signature, command, "STALE", "goal_version_mismatch")
+            if self.explore.active:
+                return self._store_receipt(key, signature, command, "FAILED", "explore_session_active")
             if self.reflex.locked:
                 return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self.reflex.lock_id)
             fresh, reason, _observation = self._validate_freshness(command)
@@ -1017,6 +1031,7 @@ class ActionExecutor:
                 self.reflex.heartbeat(self.backend.clock.capture_mono_ms())
                 self._post_lock_id = None
                 self._post_lock_observation_id = None
+                self.explore.clear_recovery()
                 ack["idleReady"] = True
             self._recovery_requests[str(request_id)] = (signature, ack)
             return dict(ack)
@@ -1180,6 +1195,242 @@ class ActionExecutor:
 
             return self.backend.clock.advance_wall_time(elapsed_ms, on_control_step=step_reflex, update_wall=update_wall)
 
+    def _capture_with_size(self, image_size: int) -> dict[str, Any]:
+        try:
+            raw = self.backend.capture_observation(image_size=image_size)  # type: ignore[call-arg]
+        except TypeError:
+            raw = self.backend.capture_observation()
+        obs = self._freeze_observation(raw)
+        self.last_observation = obs
+        return obs
+
+    def explore_start(
+        self,
+        request_id: str,
+        episode_id: str,
+        epoch: int,
+        goal_id: str,
+        objective: str = "",
+        allow_motion: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if str(episode_id) != self._episode_id:
+                return {
+                    "type": "explore_start_ack",
+                    "requestId": str(request_id),
+                    "episodeId": str(episode_id),
+                    "ok": False,
+                    "state": self.explore.state,
+                    "reason": "episode_mismatch",
+                }
+            return self.explore.start_session(
+                request_id=request_id,
+                episode_id=episode_id,
+                epoch=epoch,
+                goal_id=goal_id,
+                objective=objective,
+                allow_motion=allow_motion,
+                backend=self.backend,
+                reflex=self.reflex,
+                active_action=self._active_action_context is not None,
+                queued_actions=len(self._queued_actions),
+                capture_hd_obs=lambda: self._capture_with_size(EXPLORE_IMAGE_SIZE),
+            )
+
+    def explore_action(
+        self,
+        session_id: str,
+        episode_id: str,
+        epoch: int,
+        action_id: int,
+        observation_id: int,
+        op: str,
+        args: list[Any],
+    ) -> dict[str, Any]:
+        with self._lock:
+            session = self.explore.session
+            if session is None or str(session_id) != session.session_id:
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "FAILED",
+                    "note": "session_mismatch",
+                }
+            if int(action_id) in session.action_receipts:
+                return dict(session.action_receipts[int(action_id)])
+            if self.explore.state != "EXPLORING":
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "FAILED",
+                    "note": f"invalid_state_{self.explore.state.lower()}",
+                }
+            if str(episode_id) != session.episode_id or int(epoch) != session.epoch:
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "STALE",
+                    "note": "session_version_mismatch",
+                }
+            op_name = str(op)
+            if op_name in EXPLORE_FORBIDDEN_OPS or op_name not in (EXPLORE_READONLY_OPS | EXPLORE_MOTION_OPS):
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "FAILED",
+                    "note": "opcode_forbidden_in_explore",
+                }
+            if int(observation_id) < session.start_obs_id:
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "STALE",
+                    "note": "pre_explore_observation_rejected",
+                }
+            obs = self.backend.get_observation(int(observation_id))
+            if obs is None and self.last_observation is not None and self.last_observation.get("observationId") == int(observation_id):
+                obs = self.last_observation
+            if obs is None:
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "STALE",
+                    "note": "observation_unknown",
+                }
+
+            is_motion = op_name in EXPLORE_MOTION_OPS
+            if is_motion:
+                affordable, budget_reason = self.explore.can_afford_motion(self.backend)
+                if not affordable:
+                    return {
+                        "type": "explore_action_ack",
+                        "sessionId": str(session_id),
+                        "actionId": action_id,
+                        "status": "FAILED",
+                        "note": budget_reason or "explore_budget_exhausted",
+                    }
+
+            prev_pos = tuple(float(v) for v in self.backend.ee_pos_cm[:3])
+            prev_yaw = float(self.backend.ee_rpy_deg[2])
+            orig_env_step = getattr(self.backend, "_env_step_action", None)
+            orig_move_tcp = getattr(self.backend, "move_tcp", None)
+            orig_rot_tcp = getattr(self.backend, "rotate_tcp", None)
+            orig_ori_tcp = getattr(self.backend, "orient_tcp", None)
+            used_env_step_hook = False
+            if is_motion and callable(orig_env_step):
+                used_env_step_hook = True
+                def _rec_env_step(*s_args: Any, **s_kwargs: Any) -> bool:
+                    ok = orig_env_step(*s_args, **s_kwargs)
+                    if ok:
+                        self.explore.record_point(self.backend, int(action_id))
+                    return ok
+                self.backend._env_step_action = _rec_env_step  # type: ignore[method-assign]
+            elif is_motion:
+                def _wrap_mock(fn: Any) -> Any:
+                    def _wrapped(*m_args: Any, **m_kwargs: Any) -> Any:
+                        res = fn(*m_args, **m_kwargs)
+                        self.explore.record_point(self.backend, int(action_id))
+                        return res
+                    return _wrapped
+                if callable(orig_move_tcp):
+                    self.backend.move_tcp = _wrap_mock(orig_move_tcp)  # type: ignore[method-assign]
+                if callable(orig_rot_tcp):
+                    self.backend.rotate_tcp = _wrap_mock(orig_rot_tcp)  # type: ignore[method-assign]
+                if callable(orig_ori_tcp):
+                    self.backend.orient_tcp = _wrap_mock(orig_ori_tcp)  # type: ignore[method-assign]
+
+            try:
+                result = self.motion.execute(op_name, list(args), self.backend, self.reflex, obs)
+                status = "COMPLETED"
+                note = str(result.get("note", "COMPLETED"))
+            except (MotionError, ValueError, RuntimeError, TypeError) as error:
+                result = {}
+                status = "FAILED"
+                note = error.reason if isinstance(error, MotionError) else str(error)
+                if self.reflex.locked:
+                    self.explore.mark_recovery_required(self.reflex.lock_reason or note)
+            finally:
+                if used_env_step_hook:
+                    self.backend._env_step_action = orig_env_step  # type: ignore[method-assign]
+                elif is_motion:
+                    if callable(orig_move_tcp):
+                        self.backend.move_tcp = orig_move_tcp  # type: ignore[method-assign]
+                    if callable(orig_rot_tcp):
+                        self.backend.rotate_tcp = orig_rot_tcp  # type: ignore[method-assign]
+                    if callable(orig_ori_tcp):
+                        self.backend.orient_tcp = orig_ori_tcp  # type: ignore[method-assign]
+
+            cur_pos = tuple(float(v) for v in self.backend.ee_pos_cm[:3])
+            cur_yaw = float(self.backend.ee_rpy_deg[2])
+            if is_motion:
+                session.actions_executed += 1
+                self.spatial_memory.observe_motion_segment(prev_pos, cur_pos, holding=False)
+
+            new_obs = self._capture_with_size(EXPLORE_IMAGE_SIZE)
+            measurement = result.get("measurement")
+            measurement_id: int | None = None
+            if isinstance(measurement, dict):
+                measurement_id = self.explore.register_measurement(measurement, int(new_obs.get("observationId", 0)))
+                measurement = {**measurement, "measurementId": measurement_id}
+
+            actual_delta = [round(cur_pos[i] - prev_pos[i], 3) for i in range(3)]
+            actual_yaw_delta = round(((cur_yaw - prev_yaw + 180.0) % 360.0) - 180.0, 2)
+            self.explore.register_action_record(int(action_id), {
+                "op": op_name,
+                "args": list(args),
+                "status": status,
+                "note": note,
+                "actualDeltaCm": actual_delta,
+                "actualYawDeltaDeg": actual_yaw_delta,
+                "tcpPosCm": [round(v, 2) for v in cur_pos],
+                "observationId": int(new_obs.get("observationId", 0)),
+            })
+
+            ack: dict[str, Any] = {
+                "type": "explore_action_ack",
+                "sessionId": session.session_id,
+                "episodeId": session.episode_id,
+                "epoch": session.epoch,
+                "actionId": int(action_id),
+                "op": op_name,
+                "status": status,
+                "note": note,
+                "state": self.explore.state,
+                "actualDeltaCm": actual_delta,
+                "actualYawDeltaDeg": actual_yaw_delta,
+                "observationId": int(new_obs.get("observationId", 0)),
+                "observation": new_obs,
+                **({"measurement": measurement, "measurementId": measurement_id} if measurement is not None else {}),
+            }
+            session.action_receipts[int(action_id)] = dict(ack)
+            return ack
+
+    def explore_end(
+        self,
+        session_id: str,
+        request_id: str,
+        reason: str = "evidence_collected",
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self.explore.end_and_return(
+                session_id=session_id,
+                request_id=request_id,
+                reason=reason,
+                backend=self.backend,
+                reflex=self.reflex,
+                capture_normal_obs=lambda: self._capture_with_size(NORMAL_IMAGE_SIZE),
+            )
+
+    def explore_summary(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            return self.explore.submit_summary(payload)
+
     def get_health(self) -> dict[str, Any]:
         return {
             "healthy": True,
@@ -1189,6 +1440,8 @@ class ActionExecutor:
             "locked": self.reflex.locked,
             "lockId": self.reflex.lock_id,
             "holdState": self.reflex.hold_state.value,
+            "exploreState": self.explore.state,
+            "exploreSessionId": self.explore.session_id,
             "degradedMode": self.reflex.degraded_mode,
             "reflexState": self.reflex.get_state(),
             "reflexMetrics": self.reflex.get_metrics(),

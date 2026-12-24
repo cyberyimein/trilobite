@@ -396,6 +396,64 @@ def scenario_9_dynamic_spatial_memory_and_attached_fk() -> str:
         h.close()
 
 
+def scenario_10_explore_hd_dual_res_and_exclusive() -> str:
+    h = AcceptanceHarness("PegInsertionSide-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s10-explore", {"maxStepCm": 8.0, "speedScale": 0.6})
+        obs256 = h.executor.capture_observation()
+        u256, v256 = obs256["calibrations"]["base"].project_base_point((0.0, 0.0, 0.0))
+        m256 = h.executor.motion.deproject_pixel(u256, v256, obs256, current_tcp_cm=h.backend.ee_pos_cm, camera="base")
+
+        start = h.executor.explore_start("s10-req", h.episode_id, 1, "s10-explore", "HD stationary check", allow_motion=False)
+        assert start["ok"] and start["imageSize"] == 512, f"explore_start failed: {start}"
+        # Normal opcode must be blocked during explore
+        blocked = h.op("move_delta", [1.0, 0.0, 0.0], expect_completed=False)
+        assert blocked["status"] == "FAILED" and blocked["note"] == "explore_session_active", f"expected explore_session_active, got {blocked}"
+        obs512 = start["observation"]
+        u512, v512 = obs512["calibrations"]["base"].project_base_point((0.0, 0.0, 0.0))
+        act = h.executor.explore_action(start["sessionId"], h.episode_id, 1, 1, obs512["observationId"], "measure_pixel", ["base", u512, v512])
+        assert act["status"] == "COMPLETED", f"HD measure failed: {act}"
+        m512 = act["measurement"]
+        res_err = math.dist((m256["xCm"], m256["yCm"], m256["surfaceZCm"]), (m512["xCm"], m512["yCm"], m512["surfaceZCm"]))
+        assert res_err <= 0.5, f"256 vs 512 deproject err={res_err:.2f}cm"
+        end = h.executor.explore_end(start["sessionId"], "s10-end", "done")
+        assert end["ok"] and end["returnResult"] == "VERIFIED", f"explore_end failed: {end}"
+        sum_ack = h.executor.explore_summary({"sessionId": start["sessionId"], "observations": [{"object": "table_origin", "measurementId": act["measurementId"]}]})
+        assert sum_ack["ok"] and sum_ack["state"] == "NORMAL"
+        return f"512x512 parity_err={res_err:.2f}cm exclusive_lock=OK"
+    finally:
+        h.close()
+
+
+def scenario_11_explore_6dof_move_and_reverse_return() -> str:
+    h = AcceptanceHarness("PegInsertionSide-v1", max_episode_steps=600)
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s11-explore", {"maxStepCm": 8.0, "speedScale": 0.6})
+        start = h.executor.explore_start("s11-req", h.episode_id, 1, "s11-explore", "6DoF explore & reverse return", allow_motion=True)
+        assert start["ok"], f"explore_start failed: {start}"
+        sid = start["sessionId"]
+        obs_id = start["startObservationId"]
+        for aid, (op, args) in enumerate([
+            ("move_delta", [5.0, -4.0, -3.0]),
+            ("rotate", [50.0]),
+            ("orient", [178.0, 20.0, 140.0]),
+            ("move_delta", [-3.0, 5.0, 2.0]),
+        ], 1):
+            a = h.executor.explore_action(sid, h.episode_id, 1, aid, obs_id, op, args)
+            assert a["status"] == "COMPLETED", f"explore_action {op} failed: {a}"
+            obs_id = a["observationId"]
+        end = h.executor.explore_end(sid, "s11-end", "evidence_collected")
+        assert end["ok"] and end["returnResult"] == "VERIFIED", f"reverse return failed: {end}"
+        m = end["returnMetrics"]
+        sum_ack = h.executor.explore_summary({"sessionId": sid, "inferences": ["6DoF reverse return verified."]})
+        assert sum_ack["ok"] and sum_ack["state"] == "NORMAL"
+        return f"final_q_err={m['finalJointErrDeg']:.2f}deg pos_err={m['finalPosErrCm']:.2f}cm rot_err={m['finalRotErrDeg']:.2f}deg path_q_err={m['maxPathJointErrDeg']:.2f}deg"
+    finally:
+        h.close()
+
+
 def main() -> int:
     scenarios: list[tuple[str, Callable[[], str]]] = [
         ("S1_xyz_and_home", scenario_1_xyz_and_home),
@@ -407,6 +465,8 @@ def main() -> int:
         ("S7_collision_backoff_and_recovery", scenario_7_collision_backoff_and_recovery),
         ("S8_base_camera_measure_and_align", scenario_8_base_camera_measure_and_align),
         ("S9_dynamic_spatial_memory_and_attached_fk", scenario_9_dynamic_spatial_memory_and_attached_fk),
+        ("S10_explore_hd_dual_res_and_exclusive", scenario_10_explore_hd_dual_res_and_exclusive),
+        ("S11_explore_6dof_move_and_reverse_return", scenario_11_explore_6dof_move_and_reverse_return),
     ]
     passed = 0
     for name, fn in scenarios:
