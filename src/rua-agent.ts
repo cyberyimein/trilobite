@@ -57,6 +57,7 @@ export class RuaAgent {
   private resetMetadata: Record<string, unknown> = {}
   private recentCerebellumObservations: string[] = []
   private recentMeasurements: PixelMeasurement[] = []
+  private exploreSummaries: Record<string, unknown>[] = []
   private goalTimer?: ReturnType<typeof setTimeout>
   private recoveryRetryTimer?: ReturnType<typeof setTimeout>
   private recoveryDenials = new Map<string, number>()
@@ -100,6 +101,7 @@ export class RuaAgent {
     this.finalResult = undefined
     this.recentCerebellumObservations = []
     this.recentMeasurements = []
+    this.exploreSummaries = []
     this.recoveryDenials.clear()
     this.lookaheadRequestedForGoalId = undefined
     if (this.recoveryRetryTimer) clearTimeout(this.recoveryRetryTimer)
@@ -372,6 +374,7 @@ export class RuaAgent {
       ...(this.recentMeasurements.length && this.perception.mode !== 'vision'
         ? { recentMeasurements: [...this.recentMeasurements] }
         : {}),
+      ...(this.exploreSummaries.length ? { exploreSummaries: [...this.exploreSummaries] } : {}),
       resetMetadata: this.resetMetadata,
     }
   }
@@ -407,6 +410,11 @@ export class RuaAgent {
     if (turn.plan.queue_op === 'TASK_FAIL') {
       this.brain.discardTurn(turn.rawText)
       await this.fail(turn.plan.fail_reason ?? 'brain_task_failed')
+      return
+    }
+    if (turn.plan.queue_op === 'EXPLORE') {
+      this.brain.commitTurn(turn.rawText, turn.factsPatch)
+      await this.runExploreSession(turn.plan.explore_objective ?? turn.plan.diagnosis, context)
       return
     }
     if (turn.plan.queue_op === 'TASK_DONE') {
@@ -536,6 +544,157 @@ export class RuaAgent {
     this.traceEvent('facts_committed', { facts: this.brain.facts, epoch: this.goals.epoch })
     const latest = this.options.env.latestTelemetry
     if (latest && this.scheduler) void this.scheduler.onTelemetry(latest)
+  }
+
+  private async runExploreSession(objective: string, context: WakeExecutionContext) {
+    if (!this.options.env.exploreStart || !this.options.env.exploreAction || !this.options.env.exploreEnd || !this.options.env.exploreSummary) {
+      this.requestWake({ code: 'EXPLORE_UNAVAILABLE', priority: 'P1', detail: 'Environment does not support EXPLORE mode; plan normal goals instead.' })
+      return
+    }
+    await this.scheduler?.freezeForExplore()
+    const startReqId = 'exp-' + randomUUID().slice(0, 8)
+    const startAck = await this.options.env.exploreStart({
+      requestId: startReqId,
+      episodeId: this.episodeId,
+      epoch: this.goals.epoch,
+      goalId: this.goals.activeGoal?.goalId ?? '',
+      objective,
+      allowMotion: true,
+    })
+    this.traceEvent('explore_start', { ok: startAck.ok, sessionId: startAck.sessionId, reason: startAck.reason, state: startAck.state })
+    if (!startAck.ok || !startAck.sessionId) {
+      this.scheduler?.resumeFromExplore(this.options.env.latestTelemetry)
+      this.requestWake({
+        code: 'EXPLORE_REJECTED',
+        priority: 'P1',
+        detail: `EXPLORE rejected (${startAck.reason ?? startAck.state}); continue with normal Goal planning.`,
+      })
+      return
+    }
+    const sessionId = startAck.sessionId
+    let currentObs = startAck.observation
+    let currentObsId = startAck.startObservationId ?? currentObs?.observationId ?? 0
+    let actionId = 0
+    const collectedMeasurements: Array<Record<string, unknown>> = []
+    const collectedActions: Array<Record<string, unknown>> = []
+    let endReason = 'evidence_collected'
+
+    for (let step = 0; step < 8; step++) {
+      if (this.terminalStarted || !context.isCurrent()) {
+        endReason = 'interrupted'
+        break
+      }
+      const prompt = [
+        `EXPLORE session ${sessionId} (step ${step + 1}/8, native 512x512 HD, pixels u,v in 0..511 per tile).`,
+        `Objective: ${objective}`,
+        `Current observationId=${currentObsId}, pose=${JSON.stringify(currentObs?.sensor?.eePosCm)}, rpy=${JSON.stringify(currentObs?.sensor?.eeRpyDeg)}`,
+        collectedMeasurements.length ? `Measurements so far: ${JSON.stringify(collectedMeasurements.slice(-6))}` : '',
+        collectedActions.length ? `Last action: ${JSON.stringify(collectedActions.at(-1))}` : '',
+        'Return ONLY a JSON object: either {"thought":"...","op":"measure_pixel","args":["base"|"wrist",u,v]} (or batch {"actions":[{"op":"measure_pixel","args":[...]}]}), or ONE bounded non-contact motion {"thought":"...","op":"move_delta"|"move_ee"|"move_to"|"orient"|"rotate"|"align_pixel","args":[...]}, or {"thought":"...","end":true,"reason":"..."} to return to start.',
+      ].filter(Boolean).join('\n')
+      let decision
+      try {
+        decision = this.options.trace
+          ? await this.options.trace.inferLayer('brain', () => this.brain.exploreStep(prompt, currentObs, context.signal))
+          : await this.brain.exploreStep(prompt, currentObs, context.signal)
+      } catch (err) {
+        endReason = 'explore_inference_error: ' + String(err)
+        break
+      }
+      if (decision.end || !decision.actions.length) {
+        endReason = decision.reason ?? 'brain_finished'
+        break
+      }
+      // Execute read-only batch or at most 1 motion op per turn (Section 4.2)
+      let motionExecuted = false
+      let hitRecovery = false
+      for (const act of decision.actions) {
+        const isReadOnly = act.op === 'measure_pixel'
+        if (!isReadOnly && motionExecuted) break
+        actionId++
+        const ack = await this.options.env.exploreAction({
+          sessionId,
+          episodeId: this.episodeId,
+          epoch: this.goals.epoch,
+          actionId,
+          observationId: currentObsId,
+          op: act.op,
+          args: act.args,
+        })
+        this.traceEvent('explore_action', { sessionId, actionId, op: act.op, status: ack.status, note: ack.note, measurementId: ack.measurementId })
+        if (!isReadOnly) motionExecuted = true
+        if (ack.observation) {
+          currentObs = ack.observation
+          currentObsId = ack.observationId ?? ack.observation.observationId
+        }
+        if (ack.measurement) collectedMeasurements.push(ack.measurement as unknown as Record<string, unknown>)
+        collectedActions.push({ actionId, op: act.op, status: ack.status, note: ack.note, actualDeltaCm: ack.actualDeltaCm, actualYawDeltaDeg: ack.actualYawDeltaDeg, observationId: currentObsId })
+        if (ack.state === 'RECOVERY_REQUIRED') {
+          hitRecovery = true
+          endReason = 'recovery_required'
+          break
+        }
+      }
+      if (hitRecovery) break
+    }
+
+    const endResult = await this.options.env.exploreEnd({
+      sessionId,
+      requestId: 'end-' + randomUUID().slice(0, 8),
+      reason: endReason,
+    })
+    this.traceEvent('explore_result', {
+      sessionId,
+      ok: endResult.ok,
+      returnResult: endResult.returnResult,
+      sceneCheck: endResult.sceneCheck,
+      returnMetrics: endResult.returnMetrics,
+    })
+    if (!endResult.ok || endResult.returnResult !== 'VERIFIED') {
+      this.requestWake({
+        code: 'EXPLORE_RETURN_BLOCKED',
+        priority: 'P1',
+        detail: `EXPLORE return ${endResult.returnResult} (${JSON.stringify(endResult.returnMetrics ?? {})}); recovery required.`,
+      })
+      return
+    }
+
+    // REVIEWING phase: independent read-only Brain summary verified by PC (Section 7.2)
+    const reviewPrompt = [
+      `EXPLORE REVIEWING for session ${sessionId} (returnResult=${endResult.returnResult}, sceneCheck=${endResult.sceneCheck}).`,
+      `Objective: ${objective}`,
+      `PC verified measurements: ${JSON.stringify(collectedMeasurements)}`,
+      `PC verified actions: ${JSON.stringify(collectedActions)}`,
+      'Return ONLY a JSON object with optional fields: {"observations":[{"object":"<name>","measurementId":<id>}],"viewpoints":[{"observationId":<id>,"actionId":<id>,"purpose":"..."}],"inferences":["..."],"experience":["..."],"nextSteps":["..."],"facts_patch":["key: value"],"spatial_memory_patch":{"upsert":[...]}}.',
+    ].join('\n')
+    try {
+      const review = this.options.trace
+        ? await this.options.trace.inferLayer('brain', () => this.brain.reviewExplore(reviewPrompt, endResult.observation, context.signal))
+        : await this.brain.reviewExplore(reviewPrompt, endResult.observation, context.signal)
+      const sumAck = await this.options.env.exploreSummary({
+        sessionId,
+        episodeId: this.episodeId,
+        ...review.summary,
+      })
+      if (sumAck.ok && sumAck.summary) {
+        this.exploreSummaries.push(sumAck.summary)
+        if (this.exploreSummaries.length > 6) this.exploreSummaries.shift()
+      }
+      if (review.spatialMemoryPatch && this.perception.mode !== 'vision') {
+        await this.options.env.syncSpatialMemory?.(this.episodeId, review.spatialMemoryPatch)
+      }
+      this.traceEvent('explore_summary', { sessionId, ok: sumAck.ok, summary: sumAck.summary })
+    } catch (err) {
+      // Fallback: still release REVIEWING state cleanly if summary inference fails (Section 7.2 step 4)
+      await this.options.env.exploreSummary({ sessionId, episodeId: this.episodeId, inferences: ['summary_fallback: ' + String(err)] })
+    }
+
+    this.scheduler?.resumeFromExplore(endResult.observation)
+    this.requestWake({
+      code: 'EXPLORE_COMPLETED',
+      priority: 'P2',
+      detail: `EXPLORE session ${sessionId} verified and summarized; plan next Goal using the new evidence.`,
+    })
   }
 
   private async installPlan(plan: GoalPlan, recoveryApproved: boolean, isCurrent: () => boolean) {

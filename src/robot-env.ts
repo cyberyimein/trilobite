@@ -2,6 +2,11 @@ import { config } from './config.ts'
 import type {
   ActionReceipt,
   EvaluateResult,
+  ExploreActionAck,
+  ExploreResult,
+  ExploreStartAck,
+  ExploreSummaryAck,
+  ExploreSummaryPayload,
   Goal,
   GoalAck,
   HighResSnapshot,
@@ -24,6 +29,25 @@ export interface RobotEnv {
   reset(task?: string, signal?: AbortSignal): Promise<ResetResponse>
   syncGoal(goal: Goal, goalSeq: number): Promise<GoalAck>
   syncSpatialMemory?(episodeId: string, patch: SpatialMemoryPatch): Promise<SpatialMemoryAck>
+  exploreStart?(req: {
+    requestId: string
+    episodeId: string
+    epoch: number
+    goalId: string
+    objective: string
+    allowMotion?: boolean
+  }): Promise<ExploreStartAck>
+  exploreAction?(req: {
+    sessionId: string
+    episodeId: string
+    epoch: number
+    actionId: number
+    observationId: number
+    op: string
+    args: (number | string)[]
+  }): Promise<ExploreActionAck>
+  exploreEnd?(req: { sessionId: string; requestId: string; reason: string }): Promise<ExploreResult>
+  exploreSummary?(payload: ExploreSummaryPayload): Promise<ExploreSummaryAck>
   submitOpcode(action: RobotAction): Promise<SubmitResult>
   requestRecovery(episodeId: string, requestId: string, lockId: string): Promise<RecoveryAck>
   preempt(req: PreemptRequest): Promise<PreemptAck>
@@ -472,6 +496,67 @@ export class ManiSkillRobotEnv implements RobotEnv {
     return (await response) as unknown as SpatialMemoryAck
   }
 
+  async exploreStart(req: {
+    requestId: string
+    episodeId: string
+    epoch: number
+    goalId: string
+    objective: string
+    allowMotion?: boolean
+  }): Promise<ExploreStartAck> {
+    const socket = await this.connect()
+    const response = this.waitForWireMessage(
+      (message) => message.type === 'explore_start_ack' && message.requestId === req.requestId,
+      60_000,
+    )
+    socket.send(JSON.stringify({ type: 'explore_start', ...req }))
+    return (await response) as unknown as ExploreStartAck
+  }
+
+  async exploreAction(req: {
+    sessionId: string
+    episodeId: string
+    epoch: number
+    actionId: number
+    observationId: number
+    op: string
+    args: (number | string)[]
+  }): Promise<ExploreActionAck> {
+    const socket = await this.connect()
+    const response = this.waitForWireMessage(
+      (message) =>
+        message.type === 'explore_action_ack' &&
+        message.sessionId === req.sessionId &&
+        message.actionId === req.actionId,
+      60_000,
+    )
+    socket.send(JSON.stringify({ type: 'explore_action', ...req }))
+    return (await response) as unknown as ExploreActionAck
+  }
+
+  async exploreEnd(req: { sessionId: string; requestId: string; reason: string }): Promise<ExploreResult> {
+    const socket = await this.connect()
+    const response = this.waitForWireMessage(
+      (message) =>
+        message.type === 'explore_result' &&
+        message.sessionId === req.sessionId &&
+        message.requestId === req.requestId,
+      120_000,
+    )
+    socket.send(JSON.stringify({ type: 'explore_end', ...req }))
+    return (await response) as unknown as ExploreResult
+  }
+
+  async exploreSummary(payload: ExploreSummaryPayload): Promise<ExploreSummaryAck> {
+    const socket = await this.connect()
+    const response = this.waitForWireMessage(
+      (message) => message.type === 'explore_summary_ack' && message.sessionId === payload.sessionId,
+      30_000,
+    )
+    socket.send(JSON.stringify({ type: 'explore_summary', ...payload }))
+    return (await response) as unknown as ExploreSummaryAck
+  }
+
   async highResSnapshot(signal?: AbortSignal) {
     return normalizeHighResSnapshot(await this.http('/snapshot/highres', signal ? { signal } : undefined))
   }
@@ -564,6 +649,11 @@ export class MockRobotEnv implements RobotEnv {
   private currentFrame?: TelemetryFrame
   private closed = false
   private spatialAnchors = new Map<string, SpatialMemoryEntry>()
+  private exploreActive = false
+  private exploreSessionId = ''
+  private exploreStartPos: [number, number, number] = [0, 0, 10]
+  private exploreNextMeasurementId = 1
+  private exploreMeasurements = new Map<number, { xCm: number; yCm: number; surfaceZCm: number; camera: string }>()
 
   constructor(options: MockOptions = {}) {
     this.graspSucceeds = options.graspSucceeds ?? true
@@ -585,6 +675,9 @@ export class MockRobotEnv implements RobotEnv {
     this.observationTimes.clear()
     this.submittedActions.length = 0
     this.spatialAnchors.clear()
+    this.exploreActive = false
+    this.exploreSessionId = ''
+    this.exploreMeasurements.clear()
     this.sensor = {
       eePosCm: [0, 0, 10],
       eeRpyDeg: [0, 0, 0],
@@ -663,6 +756,151 @@ export class MockRobotEnv implements RobotEnv {
     this.sensor.spatialMemory = spatialMemory
     this.publish(this.makeTelemetry())
     return { type: 'spatial_memory_ack', episodeId, ok: true, spatialMemory }
+  }
+
+  async exploreStart(req: {
+    requestId: string
+    episodeId: string
+    epoch: number
+    goalId: string
+    objective: string
+    allowMotion?: boolean
+  }): Promise<ExploreStartAck> {
+    if (this.sensor.holdState !== 'OPEN') {
+      return { type: 'explore_start_ack', requestId: req.requestId, episodeId: req.episodeId, ok: false, state: 'NORMAL', reason: 'gripper_not_empty' }
+    }
+    this.exploreActive = true
+    this.exploreSessionId = 'exp-' + req.requestId
+    this.exploreStartPos = [...this.position()] as [number, number, number]
+    const obs = { ...this.makeTelemetry(), imageSize: 512 }
+    return {
+      type: 'explore_start_ack',
+      requestId: req.requestId,
+      sessionId: this.exploreSessionId,
+      episodeId: req.episodeId,
+      epoch: req.epoch,
+      goalId: req.goalId,
+      ok: true,
+      state: 'EXPLORING',
+      imageSize: 512,
+      canMove: req.allowMotion !== false,
+      startObservationId: obs.observationId,
+      observation: obs,
+    }
+  }
+
+  async exploreAction(req: {
+    sessionId: string
+    episodeId: string
+    epoch: number
+    actionId: number
+    observationId: number
+    op: string
+    args: (number | string)[]
+  }): Promise<ExploreActionAck> {
+    if (!this.exploreActive || req.sessionId !== this.exploreSessionId) {
+      return { type: 'explore_action_ack', sessionId: req.sessionId, actionId: req.actionId, status: 'FAILED', note: 'session_mismatch' }
+    }
+    const prev = this.position()
+    if (req.op === 'move_delta' && req.args.length >= 3) {
+      this.sensor.eePosCm = [prev[0] + Number(req.args[0]), prev[1] + Number(req.args[1]), prev[2] + Number(req.args[2])]
+    }
+    const cur = this.position()
+    const obs = { ...this.makeTelemetry(), imageSize: 512 }
+    if (req.op === 'measure_pixel') {
+      const cam = req.args.length === 3 ? String(req.args[0]) : 'wrist'
+      const u = Number(req.args.length === 3 ? req.args[1] : req.args[0])
+      const v = Number(req.args.length === 3 ? req.args[2] : req.args[1])
+      const mid = this.exploreNextMeasurementId++
+      const meas = {
+        camera: (cam === 'base' ? 'base' : 'wrist') as 'wrist' | 'base',
+        u,
+        v,
+        xCm: Number((cur[0] + (u - 256) / 100).toFixed(2)),
+        yCm: Number((cur[1] + (256 - v) / 100).toFixed(2)),
+        surfaceZCm: 4.0,
+        tcpZCm: cur[2],
+        verticalGapCm: Number((cur[2] - 4.0).toFixed(2)),
+        confidence: 'high' as const,
+        measurementId: mid,
+      }
+      this.exploreMeasurements.set(mid, { xCm: meas.xCm, yCm: meas.yCm, surfaceZCm: meas.surfaceZCm, camera: meas.camera })
+      return {
+        type: 'explore_action_ack',
+        sessionId: req.sessionId,
+        actionId: req.actionId,
+        op: req.op,
+        status: 'COMPLETED',
+        note: 'MEASURED',
+        state: 'EXPLORING',
+        actualDeltaCm: [0, 0, 0],
+        actualYawDeltaDeg: 0,
+        observationId: obs.observationId,
+        observation: obs,
+        measurement: meas,
+        measurementId: mid,
+      }
+    }
+    return {
+      type: 'explore_action_ack',
+      sessionId: req.sessionId,
+      actionId: req.actionId,
+      op: req.op,
+      status: 'COMPLETED',
+      note: 'COMPLETED',
+      state: 'EXPLORING',
+      actualDeltaCm: [cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]],
+      actualYawDeltaDeg: req.op === 'rotate' ? Number(req.args[0] ?? 0) : 0,
+      observationId: obs.observationId,
+      observation: obs,
+    }
+  }
+
+  async exploreEnd(req: { sessionId: string; requestId: string; reason: string }): Promise<ExploreResult> {
+    this.sensor.eePosCm = [...this.exploreStartPos] as [number, number, number]
+    const obs = this.makeTelemetry()
+    this.publish(obs)
+    return {
+      type: 'explore_result',
+      requestId: req.requestId,
+      sessionId: req.sessionId,
+      episodeId: this.episodeId,
+      ok: true,
+      state: 'REVIEWING',
+      endReason: req.reason,
+      observationResult: this.exploreMeasurements.size ? 'EVIDENCE_COLLECTED' : 'NO_MEASUREMENTS',
+      returnResult: 'VERIFIED',
+      sceneCheck: 'UNCHANGED_WITHIN_OBSERVED_AREA',
+      resumeObservationId: obs.observationId,
+      measurementIds: [...this.exploreMeasurements.keys()],
+      returnMetrics: { finalJointErrDeg: 0, finalPosErrCm: 0, finalRotErrDeg: 0 },
+      observation: obs,
+    }
+  }
+
+  async exploreSummary(payload: ExploreSummaryPayload): Promise<ExploreSummaryAck> {
+    this.exploreActive = false
+    const verifiedObs = (payload.observations ?? [])
+      .filter((o) => this.exploreMeasurements.has(o.measurementId))
+      .map((o) => {
+        const ref = this.exploreMeasurements.get(o.measurementId)!
+        return { object: o.object, measurementId: o.measurementId, frame: 'base', camera: ref.camera, posCm: [ref.xCm, ref.yCm, ref.surfaceZCm] }
+      })
+    return {
+      type: 'explore_summary_ack',
+      sessionId: payload.sessionId,
+      episodeId: this.episodeId,
+      ok: true,
+      state: 'NORMAL',
+      summary: {
+        sessionId: payload.sessionId,
+        observations: verifiedObs,
+        viewpoints: payload.viewpoints ?? [],
+        inferences: payload.inferences ?? [],
+        experience: payload.experience ?? [],
+        nextSteps: payload.nextSteps ?? [],
+      },
+    }
   }
 
   async submitOpcode(action: RobotAction): Promise<SubmitResult> {

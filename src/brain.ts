@@ -3,19 +3,45 @@ import { mergeFacts } from './mode2-agent.ts'
 import { compactEpochMessages, pruneOldImages, type Message, type Model, type Stats } from './llm.ts'
 import sharp from 'sharp'
 import { evaluateSuccessChecks } from './goal-queue.ts'
-import type { Goal, GoalKind, HighResSnapshot, SpatialMemoryPatch, SpatialMemoryUpsert, TelemetryFrame } from './robot-types.ts'
+import type {
+  ExploreSummaryPayload,
+  Goal,
+  GoalKind,
+  HighResSnapshot,
+  SpatialMemoryPatch,
+  SpatialMemoryUpsert,
+  TelemetryFrame,
+} from './robot-types.ts'
 import type { WakeBundle } from './wake-manager.ts'
 
-export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'TASK_DONE' | 'TASK_FAIL'
+export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'EXPLORE' | 'TASK_DONE' | 'TASK_FAIL'
 
 export type GoalPlan = {
   diagnosis: string
   facts_patch?: string[]
   spatial_memory_patch?: SpatialMemoryPatch
   queue_op: QueueOperation
+  explore_objective?: string
   request_recovery: boolean
   fail_reason?: string
   goals: Goal[]
+}
+
+export type ExploreStepDecision = {
+  thought?: string
+  end: boolean
+  reason?: string
+  actions: Array<{ op: string; args: (number | string)[] }>
+  rawText: string
+  usage?: Stats['usage']
+}
+
+export type ExploreReviewDecision = {
+  summary: Omit<ExploreSummaryPayload, 'sessionId' | 'episodeId'>
+  factsPatch: string[]
+  spatialMemoryPatch?: SpatialMemoryPatch
+  rawText: string
+  usage?: Stats['usage']
 }
 
 export type BrainWakeContext = {
@@ -63,7 +89,7 @@ const goalKinds = new Set<GoalKind>([
   'APPROACH', 'ALIGN', 'GRASP', 'TRANSPORT', 'PLACE', 'PUSH', 'INSPECT', 'RECOVER',
 ])
 const queueOperations = new Set<QueueOperation>([
-  'REPLACE_ALL', 'PREEMPT_INSERT', 'APPEND', 'TASK_DONE', 'TASK_FAIL',
+  'REPLACE_ALL', 'PREEMPT_INSERT', 'APPEND', 'EXPLORE', 'TASK_DONE', 'TASK_FAIL',
 ])
 const holdProfiles = new Set(['off', 'fragile', 'normal', 'firm'])
 const approachHints = new Set(['top_down', 'front', 'side', 'any'])
@@ -270,7 +296,7 @@ function validateSpatialMemoryPatch(value: unknown): SpatialMemoryPatch | undefi
 
 function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): GoalPlan {
   if (!isRecord(value)) throw new Error('Invalid Brain response: expected a JSON object.')
-  assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'spatial_memory_patch', 'queue_op', 'request_recovery', 'fail_reason', 'goals'], 'plan')
+  assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'spatial_memory_patch', 'queue_op', 'explore_objective', 'request_recovery', 'fail_reason', 'goals'], 'plan')
   const diagnosis = nonEmptyString(value.diagnosis, 'diagnosis')
   if (typeof value.queue_op !== 'string' || !queueOperations.has(value.queue_op as QueueOperation)) {
     throw new Error('Invalid Brain response: queue_op is unsupported.')
@@ -281,14 +307,15 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
   const queueOp = value.queue_op as QueueOperation
   const factsPatch = value.facts_patch === undefined ? undefined : stringArray(value.facts_patch, 'facts_patch', 60, 1000)
   const spatialMemoryPatch = validateSpatialMemoryPatch(value.spatial_memory_patch)
+  const exploreObjective = optionalString(value.explore_objective, 'explore_objective', 1000)
   const failReason = optionalString(value.fail_reason, 'fail_reason', 1000)
   if (queueOp === 'TASK_FAIL' && !failReason) throw new Error('Invalid Brain response: TASK_FAIL requires fail_reason.')
   if (!Array.isArray(value.goals) || value.goals.length > 40) {
     throw new Error('Invalid Brain response: goals must be an array with at most forty entries.')
   }
   const goals = value.goals.map((goal) => validateGoal(goal, epoch, usedIds))
-  if (queueOp === 'TASK_DONE' || queueOp === 'TASK_FAIL') {
-    if (goals.length) throw new Error('Invalid Brain response: terminal queue operations cannot include goals.')
+  if (queueOp === 'TASK_DONE' || queueOp === 'TASK_FAIL' || queueOp === 'EXPLORE') {
+    if (goals.length) throw new Error('Invalid Brain response: terminal/explore queue operations cannot include goals.')
   } else if (!goals.length) {
     throw new Error('Invalid Brain response: queue operations require at least one goal.')
   }
@@ -297,6 +324,7 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
     ...(factsPatch && { facts_patch: factsPatch }),
     ...(spatialMemoryPatch && { spatial_memory_patch: spatialMemoryPatch }),
     queue_op: queueOp,
+    ...(exploreObjective && { explore_objective: exploreObjective }),
     request_recovery: value.request_recovery,
     ...(failReason && { fail_reason: failReason }),
     goals,
@@ -543,6 +571,114 @@ export class Brain {
     return true
   }
 
+  async exploreStep(
+    promptText: string,
+    hdFrame: TelemetryFrame | undefined,
+    signal = AbortSignal.timeout(60_000),
+  ): Promise<ExploreStepDecision> {
+    if (this.messages.length < 2) throw new Error('Brain must be reset before exploring.')
+    signal.throwIfAborted()
+    const userParts: Array<TextPart | ImagePart> = [{ type: 'text', text: promptText }]
+    if (hdFrame) await addFrameImage(userParts, hdFrame)
+    const userMessage: Message = { role: 'user', content: userParts }
+    this.messages.push(userMessage)
+    const response = await this.callModel(this.messages, signal)
+    signal.throwIfAborted()
+    this.messages.push({ role: 'assistant', content: response.content })
+    let parsed: unknown
+    try {
+      parsed = parseJson(response.content)
+    } catch {
+      return { end: true, reason: 'explore_parse_error', actions: [], rawText: response.content, usage: response.usage }
+    }
+    if (!isRecord(parsed)) {
+      return { end: true, reason: 'explore_invalid_object', actions: [], rawText: response.content, usage: response.usage }
+    }
+    const end = parsed.end === true || String(parsed.op ?? parsed.action ?? '').toUpperCase() === 'END'
+    const actions: Array<{ op: string; args: (number | string)[] }> = []
+    if (!end) {
+      if (Array.isArray(parsed.actions)) {
+        for (const item of parsed.actions) {
+          if (isRecord(item) && typeof item.op === 'string' && Array.isArray(item.args)) {
+            actions.push({ op: item.op, args: item.args as (number | string)[] })
+          }
+        }
+      } else if (typeof (parsed.op ?? parsed.action) === 'string') {
+        const op = String(parsed.op ?? parsed.action)
+        const args = Array.isArray(parsed.args) ? (parsed.args as (number | string)[]) : []
+        actions.push({ op, args })
+      }
+    }
+    return {
+      thought: typeof parsed.thought === 'string' ? parsed.thought : undefined,
+      end: end || actions.length === 0,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+      actions,
+      rawText: response.content,
+      usage: response.usage,
+    }
+  }
+
+  async reviewExplore(
+    promptText: string,
+    resumeFrame: TelemetryFrame | undefined,
+    signal = AbortSignal.timeout(60_000),
+  ): Promise<ExploreReviewDecision> {
+    if (this.messages.length < 2) throw new Error('Brain must be reset before reviewing explore.')
+    signal.throwIfAborted()
+    const userParts: Array<TextPart | ImagePart> = [{ type: 'text', text: promptText }]
+    if (resumeFrame) await addFrameImage(userParts, resumeFrame)
+    this.messages.push({ role: 'user', content: userParts })
+    const response = await this.callModel(this.messages, signal)
+    signal.throwIfAborted()
+    this.messages.push({ role: 'assistant', content: response.content })
+    let parsed: Record<string, unknown> = {}
+    try {
+      const obj = parseJson(response.content)
+      if (isRecord(obj)) parsed = obj
+    } catch {
+      parsed = {}
+    }
+    const factsPatch = Array.isArray(parsed.facts_patch)
+      ? parsed.facts_patch.filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+      : []
+    if (factsPatch.length) this.factsLedger = mergeFacts(this.factsLedger, factsPatch)
+    let spatialMemoryPatch: SpatialMemoryPatch | undefined
+    try {
+      spatialMemoryPatch = validateSpatialMemoryPatch(parsed.spatial_memory_patch)
+    } catch {
+      spatialMemoryPatch = undefined
+    }
+    const observations = Array.isArray(parsed.observations)
+      ? parsed.observations
+          .filter((o): o is Record<string, unknown> => isRecord(o) && typeof o.object === 'string' && typeof o.measurementId === 'number')
+          .map((o) => ({ object: String(o.object), measurementId: Number(o.measurementId) }))
+      : []
+    const viewpoints = Array.isArray(parsed.viewpoints)
+      ? parsed.viewpoints
+          .filter((v): v is Record<string, unknown> => isRecord(v) && typeof v.observationId === 'number')
+          .map((v) => ({
+            observationId: Number(v.observationId),
+            ...(typeof v.actionId === 'number' && { actionId: Number(v.actionId) }),
+            purpose: typeof v.purpose === 'string' ? v.purpose : '',
+          }))
+      : []
+    const strList = (val: unknown) => (Array.isArray(val) ? val.filter((x): x is string => typeof x === 'string') : [])
+    return {
+      summary: {
+        observations,
+        viewpoints,
+        inferences: strList(parsed.inferences),
+        experience: strList(parsed.experience),
+        nextSteps: strList(parsed.nextSteps),
+      },
+      factsPatch,
+      ...(spatialMemoryPatch && { spatialMemoryPatch }),
+      rawText: response.content,
+      usage: response.usage,
+    }
+  }
+
   private formatWakeBundle(bundle: WakeBundle) {
     const events = bundle.events.map((event) => ({ code: event.code, priority: event.priority, detail: event.detail, lockId: event.lockId }))
     return [
@@ -556,6 +692,7 @@ export class Brain {
         rawSummary: bundle.rawSummary,
         recentCerebellumObservations: bundle.recentCerebellumObservations ?? [],
         ...(bundle.recentMeasurements?.length ? { recentMeasurements: bundle.recentMeasurements } : {}),
+        ...(bundle.exploreSummaries?.length ? { exploreSummaries: bundle.exploreSummaries } : {}),
         snapshotError: bundle.snapshotError,
       }),
     ].join('\n')

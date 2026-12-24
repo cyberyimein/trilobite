@@ -41,6 +41,7 @@ export class DecisionScheduler {
   private lastMeasurement?: PixelMeasurement
   private lastVisualVerificationObservationId?: number
   private reflexFrozen = false
+  private exploreFrozen = false
   private dispatchGeneration = 0
   private cerebellumAbortController?: AbortController
   private dependentActionInFlight = false
@@ -247,6 +248,28 @@ export class DecisionScheduler {
     }
   }
 
+  async freezeForExplore() {
+    this.exploreFrozen = true
+    this.dispatchGeneration++
+    this.cerebellumAbortController?.abort()
+    if (this.waitingTimer) clearTimeout(this.waitingTimer)
+    this.waitingTimer = undefined
+    await this.idle()
+    this.clearGoalState()
+  }
+
+  resumeFromExplore(freshFrame?: TelemetryFrame) {
+    this.exploreFrozen = false
+    this.clearGoalState()
+    if (freshFrame) {
+      const accepted = this.options.perception.route(freshFrame)
+      if (accepted) {
+        this.latestFrame = accepted
+        this.coalesced = this.newerOf(this.coalesced, accepted)
+      }
+    }
+  }
+
   private onReflexEvent(event: ReflexEvent) {
     if (event.episodeId !== this.options.goals.episodeId) return
     this.options.onReflexObserved?.(event)
@@ -259,7 +282,7 @@ export class DecisionScheduler {
 
   private dispatchIsCurrent(epoch: number, goalId: string, generation: number) {
     const queue = this.options.goals
-    return !this.reflexFrozen && this.dispatchGeneration === generation &&
+    return !this.reflexFrozen && !this.exploreFrozen && this.dispatchGeneration === generation &&
       queue.epoch === epoch && queue.activeGoal?.goalId === goalId
   }
 
@@ -288,7 +311,7 @@ export class DecisionScheduler {
     let goal = queue.activeGoal
     if (!goal || frame.episodeId !== queue.episodeId || frame.epoch !== queue.epoch) return
     if (frame.goalId && frame.goalId !== goal.goalId) return
-    if (!queue.goalAcked || queue.locked || this.reflexFrozen) return
+    if (!queue.goalAcked || queue.locked || this.reflexFrozen || this.exploreFrozen) return
     if (frame.sensor.reflexLocked === true) {
       this.reflexFrozen = true
       return

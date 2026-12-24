@@ -119,6 +119,81 @@ export type SpatialMemoryAck = {
   reason?: string
   spatialMemory: SpatialMemoryEntry[]
 }
+export type ExploreState =
+  | 'NORMAL'
+  | 'ACQUIRING'
+  | 'EXPLORING'
+  | 'RETURNING'
+  | 'VERIFYING'
+  | 'REVIEWING'
+  | 'RECOVERY_REQUIRED'
+export type ExploreStartAck = {
+  type?: 'explore_start_ack'
+  requestId?: string
+  sessionId?: string
+  episodeId: string
+  epoch?: number
+  goalId?: string
+  ok: boolean
+  state: ExploreState
+  reason?: string
+  imageSize?: number
+  canMove?: boolean
+  startObservationId?: number
+  observation?: TelemetryFrame
+}
+export type ExploreActionAck = {
+  type?: 'explore_action_ack'
+  sessionId: string
+  episodeId?: string
+  epoch?: number
+  actionId: number
+  op?: string
+  status: 'COMPLETED' | 'FAILED' | 'STALE'
+  note?: string
+  state?: ExploreState
+  actualDeltaCm?: Vec3
+  actualYawDeltaDeg?: number
+  observationId?: number
+  observation?: TelemetryFrame
+  measurement?: PixelMeasurement & { measurementId?: number }
+  measurementId?: number
+}
+export type ExploreResult = {
+  type?: 'explore_result'
+  requestId?: string
+  sessionId: string
+  episodeId?: string
+  ok: boolean
+  state: ExploreState
+  reason?: string
+  endReason?: string
+  observationResult?: string
+  returnResult?: 'VERIFIED' | 'BLOCKED' | 'VERIFICATION_FAILED'
+  sceneCheck?: string
+  resumeObservationId?: number
+  measurementIds?: number[]
+  returnMetrics?: Record<string, unknown>
+  observation?: TelemetryFrame
+}
+export type ExploreSummaryPayload = {
+  sessionId: string
+  episodeId?: string
+  observations?: Array<{ object: string; measurementId: number; posCm?: Vec3; frame?: string }>
+  viewpoints?: Array<{ observationId: number; actionId?: number; actualYawDeltaDeg?: number; purpose: string }>
+  inferences?: string[]
+  experience?: string[]
+  nextSteps?: string[]
+}
+export type ExploreSummaryAck = {
+  type?: 'explore_summary_ack'
+  sessionId: string
+  episodeId?: string
+  ok: boolean
+  state: ExploreState
+  reason?: string
+  summary?: Record<string, unknown>
+}
 export type SensorPacket = {
   eePosCm?: Vec3 | 'unknown'
   eeRpyDeg?: Vec3 | 'unknown'
@@ -167,6 +242,7 @@ export type TelemetryFrame = {
   sensor: SensorPacket
   mosaicJpeg?: Uint8Array
   mosaicJpegB64?: string
+  imageSize?: number
   rawSummary?: RawSummary
   oracle?: Record<string, unknown>
   capturedAt?: string

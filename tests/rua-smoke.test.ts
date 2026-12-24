@@ -664,3 +664,58 @@ test('Brain strips bulky duplicate spatialMemory and localHeightmap from histori
   }
   assert.equal(capturedPrompt.includes('"spatialMemory"'), true, 'latestSensor must still include full spatialMemory')
 })
+
+test('Brain EXPLORE session runs HD measure + motion, returns, summarizes, and resumes planning', async () => {
+  const env = new MockRobotEnv()
+  const brainReplies = [
+    // 1) Initial wake -> request EXPLORE
+    JSON.stringify({
+      diagnosis: 'Hole feature is unclear at 256x256; start HD explore.',
+      queue_op: 'EXPLORE',
+      explore_objective: 'Inspect candidate hole in 512x512 HD.',
+      request_recovery: false,
+      goals: [],
+    }),
+    // 2) Explore step 1 -> measure_pixel in 512x512
+    JSON.stringify({ thought: 'Measure hole rim', op: 'measure_pixel', args: ['base', 260, 220] }),
+    // 3) Explore step 2 -> bounded non-contact move
+    JSON.stringify({ thought: 'Shift slightly for side angle', op: 'move_delta', args: [2, 0, 0] }),
+    // 4) Explore step 3 -> end explore and return
+    JSON.stringify({ thought: 'Enough evidence collected', end: true, reason: 'evidence_collected' }),
+    // 5) REVIEWING -> verified explore_summary + spatial_memory_patch
+    JSON.stringify({
+      observations: [{ object: 'hole_rim', measurementId: 1 }],
+      inferences: ['Confirmed hole rim in 512x512 HD.'],
+      facts_patch: ['hole_status: verified via EXPLORE'],
+      spatial_memory_patch: {
+        upsert: [{ id: 'hole_rim', posCm: [0.04, 0.36, 4.0], source: 'base_rgbd' }],
+      },
+    }),
+    // 6) Post-explore wake -> sees exploreSummaries & completes
+    response('TASK_DONE'),
+  ]
+  const seenBrainPrompts: string[] = []
+  const brain = {
+    async chat(messages: Parameters<Model['chat']>[0]) {
+      const last = messages.at(-1)?.content
+      const text = Array.isArray(last)
+        ? last.filter((p) => p.type === 'text').map((p) => p.text).join('\n')
+        : String(last ?? '')
+      seenBrainPrompts.push(text)
+      return { content: brainReplies.shift() ?? response('TASK_DONE') }
+    },
+  }
+  const agent = new RuaAgent({
+    env,
+    brainModel: brain,
+    cerebellumModel: deterministicCerebellum(),
+    timeoutMs: 5000,
+  })
+  const result = await agent.run('Inspect and insert peg.', 'PegInsertionSide-v1')
+  assert.equal(result.status, 'done')
+  assert.ok(result.facts.some((f) => f.includes('hole_status: verified via EXPLORE')))
+  // Final wake prompt must include the persisted exploreSummaries
+  const finalWakePrompt = seenBrainPrompts.at(-1) ?? ''
+  assert.equal(finalWakePrompt.includes('exploreSummaries'), true)
+  assert.equal(finalWakePrompt.includes('hole_rim'), true)
+})

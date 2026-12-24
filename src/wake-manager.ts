@@ -21,6 +21,7 @@ export type WakeBundle = {
   causalKeyframes?: TelemetryFrame[]
   recentCerebellumObservations?: string[]
   recentMeasurements?: PixelMeasurement[]
+  exploreSummaries?: Record<string, unknown>[]
   highResSnapshot?: import('./robot-types.ts').HighResSnapshot
   snapshotError?: string
   [key: string]: unknown
