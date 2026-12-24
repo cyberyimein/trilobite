@@ -1088,6 +1088,7 @@ class ManiSkillBackend:
         self._hold_finger_residual_local_n = None
         self._last_opposing_squeeze = False
         self._refresh_robot_state()
+        self.home_rpy_deg = tuple(float(v) for v in self.ee_rpy_deg)
         result: dict[str, Any] = {"episodeId": self._episode_id, "observation": self.capture_observation(), "clock": self.clock.snapshot()}
         extra = observation.get("extra", {}) if isinstance(observation, dict) else {}
         if isinstance(extra, dict) and "goal_pos" in extra:

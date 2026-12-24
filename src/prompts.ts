@@ -3,8 +3,13 @@
  * Authored and maintained by the project coordinator per docs/RUA_DESIGN.md.
  */
 
-const SHARED_ROBOT_CAPABILITIES = `Robot hardware, coordinate frames, cameras, HUD, and sensors (static reference):
-- Arm & Gripper: 7-DoF tabletop robot arm with parallel-jaw gripper (0..8 cm opening). Base frame is (+X forward, +Y left, +Z up) in cm. TCP (eePosCm) is the midpoint between the finger pads; physical fingertip bottoms extend ~1.2 cm below TCP.
+const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate frames, cameras, HUD, and sensors (static reference):
+- Arm & Gripper Reference Points:
+  - 7-DoF tabletop robot arm with parallel-jaw gripper (0..8 cm opening). Base frame is (+X forward, +Y left, +Z up) in cm.
+  - \`TCP (eePosCm)\`: the center midpoint between the two parallel finger pads (where the jaws squeeze an object).
+  - \`Fingertip bottom\`: extends ~1.2 cm below TCP (\`fingertip_bottom_z ≈ TCP_Z - 1.2 cm\`); keep it clear of the tabletop/support surface when descending.
+  - \`surfaceZCm\` (from \`measure_pixel\`, \`align_pixel\`, and \`HEIGHTMAP_7x7\`): the absolute base-frame Z height of the observed top surface (e.g., an object's top face or the tabletop).
+  - Parallel-jaw grasping geometry: to grasp an object from above, the open jaws must straddle its narrow width and descend BELOW its top surface (\`surfaceZCm\`) so that \`TCP_Z\` sits at the object's side-wall midpoint (between the tabletop and \`surfaceZCm\`, while \`TCP_Z - 1.2 cm\` stays above the tabletop). Closing at \`TCP_Z >= surfaceZCm + 1.2 cm\` leaves the fingers hovering above the object and closes on empty air.
 - Cameras & Bottom HUD (non-occluding):
   - Left 256x256 tile = WRIST RGB-D camera (pixels u,v in 0..255, origin top-left, u right, v down). The green crosshair \`[ + ]\` marks the projected TCP drop point on the surface below and the horizontal left-right jaw closing axis.
   - Right 256x256 tile = BASE 3rd-person camera.

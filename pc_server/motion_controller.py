@@ -393,6 +393,10 @@ class MotionController:
         elif operation == "home":
             target = (0.0, 0.0, 20.0)
             delta = tuple(target[index] - current[index] for index in range(3))
+            home_rpy = getattr(backend, "home_rpy_deg", None)
+            if isinstance(home_rpy, (tuple, list)) and len(home_rpy) >= 3:
+                control_metadata = dict(control_metadata or {})
+                control_metadata["rpyDeg"] = tuple(float(v) for v in home_rpy[:3])
         elif operation == "rotate":
             if len(args) != 1:
                 raise MotionError("invalid_arguments")
@@ -582,6 +586,21 @@ class MotionController:
                     note = "CONTACT_STOP"
                     break
         maintain_grip_after_motion()
+        # If home was requested on a backend with a reference home_rpy_deg, unwind wrist yaw
+        # toward home_rpy_deg so joint7 limit lockouts are cleared cleanly.
+        if operation == "home" and not backend.clock.sealed:
+            home_rpy = getattr(backend, "home_rpy_deg", None)
+            if isinstance(home_rpy, (tuple, list)) and len(home_rpy) >= 3:
+                target_home_rpy = tuple(float(v) for v in home_rpy[:3])
+                for _ in range(45):
+                    if backend.clock.sealed:
+                        break
+                    cur_rpy = tuple(float(v) for v in backend.ee_rpy_deg)
+                    if all(abs(((target_home_rpy[i] - cur_rpy[i] + 180.0) % 360.0) - 180.0) <= 3.0 for i in range(3)):
+                        break
+                    ctrl = reflex.compose_control({"rpyDeg": target_home_rpy, "speedScale": motion_speed})
+                    if not backend.orient_tcp(target_home_rpy, ctrl):
+                        break
         actual_delta = tuple(final_position[index] - current[index] for index in range(3))
         output: dict[str, Any] = {
             "note": note or "COMPLETED",
