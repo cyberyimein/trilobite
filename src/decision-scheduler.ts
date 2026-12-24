@@ -420,9 +420,33 @@ export class DecisionScheduler {
 
     let turn: CerebellumTurn
     try {
+      const lastActionFeedback =
+        this.lastAction &&
+        this.lastReceipt &&
+        this.lastAction.epoch === goal.epoch &&
+        this.lastAction.goalId === goal.goalId
+          ? {
+              op: this.lastAction.op,
+              args: this.lastAction.args,
+              status: this.lastReceipt.status,
+              ...(this.lastReceipt.note ? { note: this.lastReceipt.note } : {}),
+              ...(this.options.perception.mode !== 'vision' && this.lastReceipt.deltaCm
+                ? { deltaCm: this.lastReceipt.deltaCm }
+                : {}),
+            }
+          : undefined
       const cerebellumFrame: TelemetryFrame =
-        this.lastMeasurement && this.options.perception.mode !== 'vision'
-          ? { ...frame, sensor: { ...frame.sensor, lastMeasurement: this.lastMeasurement } }
+        (this.lastMeasurement && this.options.perception.mode !== 'vision') || lastActionFeedback
+          ? {
+              ...frame,
+              sensor: {
+                ...frame.sensor,
+                ...(this.lastMeasurement && this.options.perception.mode !== 'vision'
+                  ? { lastMeasurement: this.lastMeasurement }
+                  : {}),
+                ...(lastActionFeedback ? { lastAction: lastActionFeedback } : {}),
+              },
+            }
           : frame
       const request = () =>
         this.options.cerebellum.run(goal, cerebellumFrame, abortController.signal, {
@@ -484,10 +508,10 @@ export class DecisionScheduler {
       this.setWaiting(frame)
       return
     }
-    if (turn.noAction) this.recordNoAction()
-    else this.noActionStreak = 0
-
     const visualOnlyDone = turn.control === 'done' && !goal.successChecks?.length
+    const checkedStationaryDone = turn.control === 'done' && !turn.actions.length && Boolean(goal.successChecks?.length)
+    if (turn.noAction) this.recordNoAction()
+    else if (!checkedStationaryDone) this.noActionStreak = 0
     if (visualOnlyDone) {
       this.pendingVisualDone = true
       this.pendingVisualGoalId = goal.goalId
@@ -495,7 +519,26 @@ export class DecisionScheduler {
     if (!turn.actions.length) {
       await streamChain
       this.activeBatchId = undefined
-      if (visualOnlyDone) this.completeVisualVerification(goal, frame)
+      if (visualOnlyDone) {
+        this.completeVisualVerification(goal, frame)
+      } else if (checkedStationaryDone) {
+        if (
+          !this.reflexFrozen &&
+          !this.options.goals.locked &&
+          frame.epoch === goal.epoch &&
+          (!frame.goalId || frame.goalId === goal.goalId)
+        ) {
+          const result = evaluateSuccessChecks(goal.successChecks!, frame.sensor)
+          if (result.valid && result.passed) {
+            const next = this.options.goals.advance(frame.observationId)
+            this.clearGoalState()
+            if (!next) this.options.onPlanCompleted?.(frame)
+            else void this.syncActiveGoal(() => true, true)
+          } else {
+            this.recordNoAction()
+          }
+        }
+      }
       return
     }
     if (turn.errors.length === 0) {

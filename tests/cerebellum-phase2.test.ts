@@ -532,3 +532,90 @@ test('a failed second depth query clears the previous measurement', async () => 
   assert.equal(scheduler.latestMeasurement, undefined)
   scheduler.stop()
 })
+
+test('failed action receipt feedback is delivered to Cerebellum in LAST_ACTION', async () => {
+  const env = new MockRobotEnv()
+  const reset = await env.reset()
+  const goal = makeGoal()
+  const goals = new GoalQueue(reset.episodeId)
+  goals.replaceAll([goal], 1)
+  goals.markGoalAck(await env.syncGoal(goal, goals.goalSeq))
+  const submit = env.submitOpcode.bind(env)
+  env.submitOpcode = async (action) => {
+    const result = await submit(action)
+    result.receipt.status = 'FAILED'
+    result.receipt.note = 'position_not_reached'
+    return result
+  }
+  const seenPrompts: string[] = []
+  const baseModel = new ScriptModel(['move_delta 2 0 0 0.2\n', 'wait\n'])
+  const spyModel: Pick<Model, 'chatStream'> = {
+    async chatStream(messages, opts) {
+      const last = messages.at(-1)?.content
+      const text = Array.isArray(last) ? last.find((p) => p.type === 'text')?.text ?? '' : String(last ?? '')
+      seenPrompts.push(text)
+      return baseModel.chatStream(messages, opts)
+    },
+  }
+  const scheduler = new DecisionScheduler({
+    goals, perception: new PerceptionRouter('sensors'), cerebellum: new Cerebellum(spyModel), env,
+  })
+  await scheduler.onTelemetry(env.latestTelemetry!)
+  await scheduler.idle()
+  assert.equal(seenPrompts.length, 2)
+  assert.match(seenPrompts[1], /LAST_ACTION: move_delta 2 0 0 0\.2 -> FAILED \(position_not_reached\)/)
+  scheduler.stop()
+})
+
+test('stationary INSPECT goal with successChecks advances on done and escalates if checks fail', async () => {
+  // 1) Passing stationary checks advance immediately on done with 0 actions.
+  const envPass = new MockRobotEnv()
+  const resetPass = await envPass.reset()
+  const inspectPass: Goal = {
+    ...makeGoal('G-inspect-pass', [{ field: 'zCm', op: 'gte', value: 10 }]),
+    kind: 'INSPECT',
+  }
+  const goalsPass = new GoalQueue(resetPass.episodeId)
+  goalsPass.replaceAll([inspectPass], 1)
+  goalsPass.markGoalAck(await envPass.syncGoal(inspectPass, goalsPass.goalSeq))
+  let completed = false
+  const schedulerPass = new DecisionScheduler({
+    goals: goalsPass,
+    perception: new PerceptionRouter('sensors'),
+    cerebellum: new Cerebellum(new ScriptModel(['done\n'])),
+    env: envPass,
+    onPlanCompleted: () => { completed = true },
+  })
+  await schedulerPass.onTelemetry(envPass.latestTelemetry!)
+  await schedulerPass.idle()
+  assert.equal(completed, true)
+  assert.equal(goalsPass.activeGoal, undefined)
+  schedulerPass.stop()
+
+  // 2) Failing stationary checks count toward no_action escalation instead of spinning forever.
+  const envFail = new MockRobotEnv()
+  const resetFail = await envFail.reset()
+  const inspectFail: Goal = {
+    ...makeGoal('G-inspect-fail', [{ field: 'holdState', op: 'eq', value: 'HOLDING' }]),
+    kind: 'INSPECT',
+  }
+  const goalsFail = new GoalQueue(resetFail.episodeId)
+  goalsFail.replaceAll([inspectFail], 1)
+  goalsFail.markGoalAck(await envFail.syncGoal(inspectFail, goalsFail.goalSeq))
+  const escalations: string[] = []
+  const schedulerFail = new DecisionScheduler({
+    goals: goalsFail,
+    perception: new PerceptionRouter('sensors'),
+    cerebellum: new Cerebellum(new ScriptModel(['done\n', 'done\n', 'done\n'])),
+    env: envFail,
+    p1Threshold: 2,
+    onP1Escalation: (reason) => escalations.push(reason),
+  })
+  const baseFrame = envFail.latestTelemetry!
+  await schedulerFail.onTelemetry(baseFrame)
+  await schedulerFail.idle()
+  await schedulerFail.onTelemetry({ ...baseFrame, observationId: baseFrame.observationId + 1, captureMonoMs: baseFrame.captureMonoMs + 500 })
+  await schedulerFail.idle()
+  assert.deepEqual(escalations, ['no_action'])
+  schedulerFail.stop()
+})

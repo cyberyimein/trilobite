@@ -79,6 +79,13 @@ export type LocalHeightmap = {
   originBaseCm: [number, number]
   gridCm: (number | null)[][]
 }
+export type LastActionFeedback = {
+  op: string
+  args?: (number | string)[]
+  status: string
+  note?: string
+  deltaCm?: Vec3
+}
 export type SensorPacket = {
   eePosCm?: Vec3 | 'unknown'
   eeRpyDeg?: Vec3 | 'unknown'
@@ -90,6 +97,7 @@ export type SensorPacket = {
   tcpClearanceCm?: number | null | 'unknown'
   localHeightmap?: LocalHeightmap | null | 'unknown'
   lastMeasurement?: PixelMeasurement | 'unknown'
+  lastAction?: LastActionFeedback
   holdState?: HoldState
   holdProfile?: HoldProfile | 'unknown'
   gripWidthCm?: number | 'unknown'
@@ -138,6 +146,7 @@ export type ActionReceipt = {
   id: number
   status: 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'STALE'
   note?: string
+  deltaCm?: Vec3
   elapsedMs?: number
   measurement?: PixelMeasurement
   actionObservationId?: number

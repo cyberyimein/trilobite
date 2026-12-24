@@ -53,6 +53,13 @@ export function formatSensorPacket(frame: TelemetryFrame) {
       `LAST_MEASURE: pixel=(${value(m.u)},${value(m.v)}) pos=(${value(m.xCm)},${value(m.yCm)})cm surface_z=${value(m.surfaceZCm, 'cm')} tcp_z=${value(m.tcpZCm, 'cm')} vertical_gap=${value(m.verticalGapCm, 'cm')} conf=${value(m.confidence)}`,
     )
   }
+  const lastAction = sensor.lastAction
+  if (lastAction && typeof lastAction === 'object') {
+    const argsStr = Array.isArray(lastAction.args) && lastAction.args.length ? ' ' + lastAction.args.join(' ') : ''
+    const noteStr = lastAction.note ? ` (${lastAction.note})` : ''
+    const deltaStr = Array.isArray(lastAction.deltaCm) && lastAction.deltaCm.length === 3 ? ` delta=(${vector(lastAction.deltaCm)})cm` : ''
+    lines.push(`LAST_ACTION: ${lastAction.op}${argsStr} -> ${lastAction.status}${noteStr}${deltaStr}`)
+  }
   const hm = sensor.localHeightmap
   if (hm && typeof hm === 'object' && Array.isArray(hm.gridCm)) {
     const rows = hm.gridCm.map((row) =>
