@@ -978,6 +978,7 @@ class ManiSkillBackend:
                     arm_force_vectors: list[tuple[float, float, float]] = []
                     left_finger_vec: tuple[float, float, float] | None = None
                     right_finger_vec: tuple[float, float, float] | None = None
+                    hand_palm_vec: tuple[float, float, float] = (0.0, 0.0, 0.0)
                     if isinstance(raw_forces, list):
                         for index, force_entry in enumerate(raw_forces[:len(link_names)]):
                             while (
@@ -1001,6 +1002,11 @@ class ManiSkillBackend:
                             elif "finger" in link_name and "right" in link_name:
                                 self.right_finger_contact_force_n = magnitude
                                 right_finger_vec = vector
+                            elif "hand" in link_name:
+                                # Gripper palm directly contacts the held object's top face during
+                                # deep grasps; combine with fingers when holding, but keep in
+                                # force_vectors when open.
+                                hand_palm_vec = tuple(hand_palm_vec[i] + vector[i] for i in range(3))
                             elif "finger" not in link_name:
                                 arm_force_vectors.append(vector)
                     opposing_squeeze = False
@@ -1021,15 +1027,18 @@ class ManiSkillBackend:
                     if holding_now:
                         collision_vectors = list(arm_force_vectors)
                         if left_finger_vec is not None and right_finger_vec is not None:
-                            # Equal-and-opposite jaw squeeze cancels out (fL + fR ~= 0), while
-                            # slight grasp asymmetry creates a small static residual vector in the
-                            # tool frame. Store the tare in tool-local frame so wrist rotations
-                            # rotate the tare together with the fingers.
-                            net_external = tuple(left_finger_vec[i] + right_finger_vec[i] for i in range(3))
+                            # Combine the gripper assembly (left finger + right finger + hand palm)
+                            # so internal grasp forces against the held object's sides/top cancel
+                            # or tare cleanly in tool-local frame, while new external obstacle
+                            # impacts and any arm-link collisions are immediately detected.
+                            net_external = tuple(
+                                left_finger_vec[i] + right_finger_vec[i] + hand_palm_vec[i]
+                                for i in range(3)
+                            )
                             net_mag = math.sqrt(sum(value * value for value in net_external))
                             r_ee = self._rpy_to_matrix(self.ee_rpy_deg)
                             residual_local = getattr(self, "_hold_finger_residual_local_n", None)
-                            if residual_local is None and net_mag < 10.0:
+                            if residual_local is None and net_mag < 35.0:
                                 # R_ee^T @ net_external
                                 residual_local = tuple(
                                     sum(r_ee[row][col] * net_external[row] for row in range(3))

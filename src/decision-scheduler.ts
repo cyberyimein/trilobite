@@ -372,7 +372,7 @@ export class DecisionScheduler {
         batchId,
         id: this.nextActionId++,
         observationId: actionFrame.observationId,
-        validForMs: this.options.actionValidForMs ?? 900,
+        validForMs: parsed.op === 'home' ? Math.max(this.options.actionValidForMs ?? 900, 5000) : (this.options.actionValidForMs ?? 900),
         dependsOn: previousId === undefined ? [] : [previousId],
         ...(this.requiresHolding(goal, parsed.op, parsed.args, actionFrame) && { requires: { holdState: 'HOLDING' as const } }),
         op: parsed.op,

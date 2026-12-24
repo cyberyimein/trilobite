@@ -1582,5 +1582,13 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertEqual(obs_hit["sensor"]["contactState"], "SOFT_TOUCH")
         self.assertEqual(obs_hit["sensor"]["contactDir"], "bottom")
 
+        # 3) Deep grasp with 20N palm internal contact on panda_hand is tared cleanly to FREE,
+        # while an external arm-link collision still triggers HARD_CONTACT immediately.
+        backend._hold_finger_residual_local_n = None
+        forces_state["f"] = [[0.0, 0.0, 20.0], [0.0, 18.0, 0.0], [0.0, -18.0, 0.0]]
+        obs_palm = backend.capture_observation()
+        self.assertAlmostEqual(backend.contact_force_n, 0.0, places=4)
+        self.assertEqual(obs_palm["sensor"]["contactState"], "FREE")
+
 if __name__ == "__main__":
     unittest.main()

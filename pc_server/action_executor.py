@@ -23,8 +23,9 @@ MAX_VALID_FOR_MS_BY_OP = {
     "rotate": 2000.0,
     "orient": 2000.0,
     "descend": 2000.0,
-    "home": 2000.0,
+    "home": 5000.0,
     "grip": 2000.0,
+    "measure_pixel": 5000.0,
 }
 
 
