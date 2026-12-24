@@ -154,8 +154,8 @@ class CameraCalibration:
                     bx = r00 * xc + r01 * yc + r02 * df + tx
                     by = r10 * xc + r11 * yc + r12 * df + ty
                     bz = r20 * xc + r21 * yc + r22 * df + tz
-                    # Filter out pixels belonging to the gripper fingers themselves above/around TCP
-                    if bz > ee_z + 1.0 or bz < -2.0:
+                    # Filter out pixels belonging to the gripper fingers/body around TCP
+                    if bz >= ee_z - 1.5 or bz < -2.0:
                         continue
                     col = int(math.floor((bx - ee_x) / cell_cm + half + 0.5))
                     row = int(math.floor((ee_y - by) / cell_cm + half + 0.5))
@@ -765,7 +765,8 @@ class ManiSkillBackend:
         self.z_table_cm = 0.0
         self._has_reset = False
         self.force_calibration_verified = False
-        self._hold_finger_residual_vec_n: tuple[float, float, float] | None = None
+        self._hold_finger_residual_local_n: tuple[float, float, float] | None = None
+        self._last_opposing_squeeze = False
         self.hold_force_cap_n = 14.0
         self.commanded_squeeze_target_n = 0.0
         self.width_contraction_rate_cm_s = 0.0
@@ -1015,28 +1016,37 @@ class ManiSkillBackend:
                         denom = self.left_finger_contact_force_n * self.right_finger_contact_force_n
                         # Opposing jaw squeeze has negative/orthogonal dot product; common-mode table impact is parallel (cos > 0.5).
                         opposing_squeeze = (dot / denom) <= 0.5 if denom > 1e-9 else False
+                    self._last_opposing_squeeze = opposing_squeeze
                     holding_now = bool(self.grasped or opposing_squeeze)
                     if holding_now:
                         collision_vectors = list(arm_force_vectors)
                         if left_finger_vec is not None and right_finger_vec is not None:
                             # Equal-and-opposite jaw squeeze cancels out (fL + fR ~= 0), while
-                            # slight grasp asymmetry + held object weight create a small static
-                            # residual vector. Tare that static residual when first grasped so
-                            # free-air holding reports FREE, while new external contact spikes
-                            # immediately appear in (net_external - residual).
+                            # slight grasp asymmetry creates a small static residual vector in the
+                            # tool frame. Store the tare in tool-local frame so wrist rotations
+                            # rotate the tare together with the fingers.
                             net_external = tuple(left_finger_vec[i] + right_finger_vec[i] for i in range(3))
                             net_mag = math.sqrt(sum(value * value for value in net_external))
-                            residual = getattr(self, "_hold_finger_residual_vec_n", None)
-                            if residual is None and net_mag < 10.0:
-                                self._hold_finger_residual_vec_n = net_external
-                                residual = net_external
-                            if residual is not None:
-                                delta_external = tuple(net_external[i] - residual[i] for i in range(3))
+                            r_ee = self._rpy_to_matrix(self.ee_rpy_deg)
+                            residual_local = getattr(self, "_hold_finger_residual_local_n", None)
+                            if residual_local is None and net_mag < 10.0:
+                                # R_ee^T @ net_external
+                                residual_local = tuple(
+                                    sum(r_ee[row][col] * net_external[row] for row in range(3))
+                                    for col in range(3)
+                                )
+                                self._hold_finger_residual_local_n = residual_local
+                            if residual_local is not None:
+                                residual_base = tuple(
+                                    sum(r_ee[row][col] * residual_local[col] for col in range(3))
+                                    for row in range(3)
+                                )
+                                delta_external = tuple(net_external[i] - residual_base[i] for i in range(3))
                                 collision_vectors.append(delta_external)
                             else:
                                 collision_vectors.append(net_external)
                     else:
-                        self._hold_finger_residual_vec_n = None
+                        self._hold_finger_residual_local_n = None
                         collision_vectors = force_vectors
                     if collision_vectors:
                         self.contact_force_vector_n = max(collision_vectors, key=lambda vector: math.sqrt(sum(value * value for value in vector)))
@@ -1075,7 +1085,8 @@ class ManiSkillBackend:
         self._last_info = info
         self._observations.clear()
         self._next_observation_id = 0
-        self._hold_finger_residual_vec_n = None
+        self._hold_finger_residual_local_n = None
+        self._last_opposing_squeeze = False
         self._refresh_robot_state()
         result: dict[str, Any] = {"episodeId": self._episode_id, "observation": self.capture_observation(), "clock": self.clock.snapshot()}
         extra = observation.get("extra", {}) if isinstance(observation, dict) else {}
@@ -1222,7 +1233,7 @@ class ManiSkillBackend:
             "minJointMarginDeg": self.min_joint_margin_deg,
         }
         if camera_calibration is not None and self.observation_mode != "vision":
-            if not self.grasped:
+            if not self.grasped and self.grip_width_cm >= 2.0:
                 surf_z, clearance = camera_calibration.measure_tcp_clearance(position_cm)
                 sensor["tcpSurfaceZCm"] = surf_z
                 sensor["tcpClearanceCm"] = clearance
@@ -1470,6 +1481,7 @@ class ManiSkillBackend:
             and self.right_finger_contact_force_n is not None
             and self.left_finger_contact_force_n >= 1.0
             and self.right_finger_contact_force_n >= 1.0
+            and bool(getattr(self, "_last_opposing_squeeze", False))
         )
 
     def _read_grip_width_cm(self) -> float:

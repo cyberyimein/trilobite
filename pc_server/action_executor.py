@@ -653,7 +653,8 @@ class ActionExecutor:
                     raise MotionError("invalid_arguments")
                 cap_setter = getattr(self.backend, "set_hold_force_cap_n", None)
                 if callable(cap_setter):
-                    profile_max = self.reflex.hold_bounds.get("F_max", 14.0)
+                    profile_bounds = self.reflex.bounds_for_profile(profile)
+                    profile_max = profile_bounds.get("F_max", 14.0)
                     cap_setter(min(profile_max, self.reflex.local_grip_force_cap_n, self.reflex.force_stop_n))
                 width, contact = self.backend.hold_object(profile)  # type: ignore[attr-defined]
                 if self.backend.clock.sealed:
@@ -952,21 +953,30 @@ class ActionExecutor:
                                 min(max(raw_target[axis], limits[axis][0]), limits[axis][1])
                                 for axis in range(3)
                             )
-                            backoff_control = self.reflex.compose_control({"targetCm": list(safe_target), "backoff": True})
+                            backoff_control = {
+                                "targetCm": list(safe_target),
+                                "gripper": "hold" if holding_now else "open",
+                                "backoff": True,
+                                "writer": "reflex_engine",
+                            }
                             if not self.backend.move_tcp(safe_target, backoff_control):
                                 break
                             contact_force = getattr(self.backend, "contact_force_n", None)
-                            if contact_force is None or float(contact_force) < self.reflex.force_stop_n * 0.5:
+                            recovery_limit = max(self.reflex.force_stop_n * 0.5, min(self.reflex.local_force_stop_n * 0.5, 5.0))
+                            if contact_force is None or float(contact_force) < recovery_limit:
                                 break
                         self.last_observation = self.backend.capture_observation()
                         contact_force = getattr(self.backend, "contact_force_n", None)
-                result = self.reflex.evaluate_recovery(
-                    lock_id,
-                    fresh_obs_ok,
-                    comms_ok,
-                    pending_motion,
-                    contact_force_n=contact_force,
-                )
+                if self.backend.clock.sealed:
+                    result = {"approved": False, "locked": self.reflex.locked, "reason": "episode_sealed"}
+                else:
+                    result = self.reflex.evaluate_recovery(
+                        lock_id,
+                        fresh_obs_ok,
+                        comms_ok,
+                        pending_motion,
+                        contact_force_n=contact_force,
+                    )
             ack = {"type": "recovery_ack", "episodeId": str(episode_id), "requestId": str(request_id), "lockId": str(lock_id), **result}
             if result["approved"]:
                 self.active_goal_id = None

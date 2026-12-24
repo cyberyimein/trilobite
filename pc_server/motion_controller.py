@@ -137,6 +137,8 @@ class MotionController:
             current_tcp_cm = tuple(float(value) for value in sensor.get("eePosCm", (0.0, 0.0, 0.0)))
         tcp_z = float(current_tcp_cm[2])
         surface_z = float(base_point[2])
+        if surface_z >= tcp_z - 0.5:
+            confidence = "self_occluded"
         return {
             "u": round(float(u), 1),
             "v": round(float(v), 1),
@@ -383,13 +385,11 @@ class MotionController:
             if not args:
                 raise MotionError("invalid_arguments")
             descend_values = validate_numbers(args[:2])
+            if len(descend_values) >= 2 and descend_values[1] <= 0:
+                raise MotionError("invalid_arguments")
             delta = (0.0, 0.0, descend_values[0])
             target = tuple(current[index] + delta[index] for index in range(3))
             threshold = reflex.touch_stop_n if len(descend_values) < 2 else min(reflex.touch_stop_n, descend_values[1])
-            contact_force = backend.contact_force_at(target[2])
-            if target[2] <= backend.z_table_cm + 0.5 and contact_force >= threshold:
-                target = (target[0], target[1], backend.z_table_cm + 0.5)
-                note = "CONTACT_STOP"
         elif operation == "home":
             target = (0.0, 0.0, 20.0)
             delta = tuple(target[index] - current[index] for index in range(3))
@@ -442,18 +442,24 @@ class MotionController:
             maximum_axis_delta = max(abs(value) for value in shortest_deltas)
             angle_step_deg = math.degrees(0.1)
             steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(maximum_axis_delta / angle_step_deg))
-            for index in range(1, steps + 1):
-                intermediate = tuple(current_rpy[axis] + shortest_deltas[axis] * index / steps for axis in range(3))
+            for index in range(1, steps + 9):
+                if index <= steps:
+                    intermediate = tuple(current_rpy[axis] + shortest_deltas[axis] * index / steps for axis in range(3))
+                else:
+                    actual_now = tuple(float(value) for value in backend.ee_rpy_deg)
+                    if all(abs((actual_now[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) <= 0.8 for axis in range(3)):
+                        break
+                    intermediate = target_rpy
                 controlled_rpy = reflex.correct_level_orientation(intermediate) if reflex.keep_level else intermediate
                 control = reflex.compose_control({"rpyDeg": controlled_rpy, "speedScale": motion_speed, "keepLevel": reflex.keep_level})
                 run_step(
                     lambda controlled_rpy=controlled_rpy, control=control: backend.orient_tcp(controlled_rpy, control),
-                    allow_sealed_completion=index == steps,
+                    allow_sealed_completion=index >= steps,
                 )
                 update_hold_state()
             maintain_grip_after_motion()
             actual_rpy = tuple(float(value) for value in backend.ee_rpy_deg)
-            if any(abs((actual_rpy[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) > 1.0 for axis in range(3)):
+            if any(abs((actual_rpy[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) > 3.0 for axis in range(3)):
                 raise MotionError("orientation_not_reached")
             return {"note": "COMPLETED", "deltaCm": [0.0, 0.0, 0.0], "_completedAtSeal": bool(backend.clock.sealed)}
         else:
@@ -470,10 +476,17 @@ class MotionController:
         except ValueError as error:
             raise MotionError(str(error)) from error
 
+        if operation == "descend":
+            contact_force = backend.contact_force_at(target[2])
+            if target[2] <= backend.z_table_cm + 0.5 and contact_force >= threshold:
+                target = (target[0], target[1], backend.z_table_cm + 0.5)
+                bounded_delta = tuple(target[index] - current[index] for index in range(3))
+                note = "CONTACT_STOP"
+
         margin = getattr(backend, "min_joint_margin_deg", None)
         if margin is not None:
             is_retreat = operation == "home" or (
-                delta[2] > 0.5 and math.hypot(delta[0], delta[1]) <= delta[2]
+                bounded_delta[2] > 0.5 and math.hypot(bounded_delta[0], bounded_delta[1]) <= bounded_delta[2]
             )
             if not is_retreat:
                 try:
@@ -482,6 +495,8 @@ class MotionController:
                     raise MotionError(str(error)) from error
         final_position = current
         steps = max(1, math.ceil(1.0 / motion_speed))
+        if operation == "descend":
+            steps = max(steps, math.ceil(abs(bounded_delta[2]) / 1.5))
         if reflex.keep_level:
             steps = max(3, steps)
         if reflex.keep_level:
@@ -492,6 +507,7 @@ class MotionController:
             ramp = [1.0] * steps
             ramp_total = float(steps)
         completed_fraction = 0.0
+        contact_stopped = False
         for index in range(steps):
             completed_fraction += ramp[index] / ramp_total
             intermediate = tuple(current[axis] + (target[axis] - current[axis]) * completed_fraction for axis in range(3))
@@ -527,7 +543,44 @@ class MotionController:
             if operation == "descend" and contact_force >= threshold:
                 reflex.touch_stop("descend", backend.contact_force_n, threshold_n=threshold)
                 note = "CONTACT_STOP"
+                contact_stopped = True
                 break
+        # Closed-loop settling tail: if a real PD backend lags behind the nominal target or
+        # still carries momentum, spend a bounded number of settling steps to converge cleanly
+        # and damp residual velocity (zero extra steps on ideal/mock backends).
+        if not contact_stopped and not backend.clock.sealed and math.dist(final_position, target) > 0.35:
+            for _ in range(8):
+                if backend.clock.sealed:
+                    break
+                pos_err = math.dist(final_position, target)
+                vel = getattr(backend, "ee_vel_cm_s", (0.0, 0.0, 0.0))
+                vel_mag = math.sqrt(sum(float(v) * float(v) for v in vel)) if isinstance(vel, (tuple, list)) and len(vel) >= 3 else 0.0
+                if pos_err <= 0.35 and vel_mag <= 3.0:
+                    break
+                settle_traj: dict[str, Any] = {"armTargetCm": target, "speedScale": motion_speed}
+                if reflex.keep_level:
+                    settle_traj["rpyDeg"] = reflex.correct_level_orientation(tuple(float(value) for value in backend.ee_rpy_deg))
+                    settle_traj["keepLevel"] = True
+                if control_metadata:
+                    settle_traj.update(control_metadata)
+                settle_control = reflex.compose_control(settle_traj)
+                step_start_pos = tuple(float(value) for value in backend.ee_pos_cm)
+                final_position = run_step(
+                    lambda target=target, settle_control=settle_control: backend.move_tcp(target, settle_control),
+                    allow_sealed_completion=True,
+                )
+                step_cmd_cm = math.dist(step_start_pos, target)
+                step_act_cm = math.dist(step_start_pos, final_position)
+                reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)
+                if reflex.locked:
+                    raise MotionError(reflex.lock_reason or "HARD_STALL")
+                update_hold_state()
+                force_value = getattr(backend, "contact_force_n", 0.0)
+                contact_force = 0.0 if force_value is None else float(force_value)
+                if operation == "descend" and contact_force >= threshold:
+                    reflex.touch_stop("descend", backend.contact_force_n, threshold_n=threshold)
+                    note = "CONTACT_STOP"
+                    break
         maintain_grip_after_motion()
         actual_delta = tuple(final_position[index] - current[index] for index in range(3))
         output: dict[str, Any] = {

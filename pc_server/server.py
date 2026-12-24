@@ -846,8 +846,10 @@ def create_app(
                 try:
                     payload = await asyncio.wait_for(socket.receive_json(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    queued = conn_buffer.pop() or buffer.pop()
-                    if queued:
+                    while True:
+                        queued = conn_buffer.pop() or buffer.pop()
+                        if queued is None:
+                            break
                         await socket.send_json(queued)
                     continue
                 message_type = payload.get("type")

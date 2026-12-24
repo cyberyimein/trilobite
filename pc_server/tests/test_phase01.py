@@ -1015,7 +1015,13 @@ class ExecutorTests(unittest.TestCase):
         self.assertGreaterEqual(observation["rawSummary"]["contactForceN"], 1.0)
         self.assertEqual(observation["sensor"]["holdState"], "OPEN")
 
+        # Same-direction table impact on both fingers must NOT be mistaken for HOLDING.
         robot.forces = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.2], [0.0, 0.0, 1.1]]
+        same_dir = backend.capture_observation()
+        self.assertEqual(same_dir["sensor"]["holdState"], "OPEN")
+
+        # Opposing bilateral jaw squeeze must estimate HOLDING.
+        robot.forces = [[0.0, 0.0, 0.0], [0.0, 1.2, 0.0], [0.0, -1.1, 0.0]]
         bilateral = backend.capture_observation()
         self.assertEqual(bilateral["sensor"]["holdState"], "HOLDING")
 

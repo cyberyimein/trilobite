@@ -360,8 +360,7 @@ export class RuaAgent {
       highResSnapshot,
       ...(snapshotError && { snapshotError }),
       ...(latestSensor && { latestSensor }),
-      ...(latest && { rawSummary: latest.rawSummary }),
-      ...(latestCausal && { rawSummary: latestCausal.rawSummary ?? latest?.rawSummary }),
+      ...((latest?.rawSummary ?? latestCausal?.rawSummary) && { rawSummary: latest?.rawSummary ?? latestCausal?.rawSummary }),
       causalKeyframes,
       recentCerebellumObservations: [...this.recentCerebellumObservations],
       resetMetadata: this.resetMetadata,
@@ -447,9 +446,10 @@ export class RuaAgent {
       await this.fail('recovery_lock_missing')
       return
     }
+    let recoveryToken: { lockId?: string; lockGeneration: number } | undefined
     if (turn.plan.request_recovery && lockId) {
       const trackedLock = this.wakeManager!.activeLockId
-      const recoveryToken = trackedLock && trackedLock === lockId ? this.wakeManager!.captureRecovery(trackedLock) : undefined
+      recoveryToken = trackedLock && trackedLock === lockId ? this.wakeManager!.captureRecovery(trackedLock) : undefined
       const requestId = 'recovery-' + randomUUID()
       this.traceEvent('recovery_request', { requestId, lockId, wakeGeneration: context.wakeGeneration })
       const recovery = await this.options.env.requestRecovery(this.episodeId, requestId, lockId)
@@ -495,15 +495,21 @@ export class RuaAgent {
       const includeP1 = bundle.events.some((event) => event.priority === 'P0' || event.priority === 'P1')
       this.wakeManager?.clearPendingNonCritical(includeP1)
     }
-    const installed = await this.installPlan(turn.plan, recoveryApproved, context.isCurrent)
-    if (!installed || !context.isCurrent() || this.goals.locked) {
+    let installed = false
+    let stillCurrent = false
+    try {
+      installed = await this.installPlan(turn.plan, recoveryApproved, context.isCurrent)
+      stillCurrent = context.isCurrent()
+    } finally {
+      if (recoveryApproved && recoveryToken) {
+        this.wakeManager?.completeRecovery(recoveryToken)
+      }
+    }
+    if (!installed || !stillCurrent || this.goals.locked) {
       this.brain.discardTurn(turn.rawText)
       return
     }
     this.brain.commitTurn(turn.rawText, turn.factsPatch)
-    if (recoveryApproved && this.wakeManager?.activeLockId) {
-      this.wakeManager.completeRecovery(this.wakeManager.captureRecovery(this.wakeManager.activeLockId))
-    }
     this.traceEvent('facts_committed', { facts: this.brain.facts, epoch: this.goals.epoch })
     const latest = this.options.env.latestTelemetry
     if (latest && this.scheduler) void this.scheduler.onTelemetry(latest)

@@ -123,12 +123,11 @@ class ReflexEngine:
         if hasattr(self, "metrics"):
             self.metrics["degradedMode"] = self.degraded_mode
 
-    @property
-    def hold_bounds(self) -> dict[str, float]:
-        profile = HOLD_PROFILE_BOUNDS.get(self.hold_profile)
+    def bounds_for_profile(self, profile_name: str) -> dict[str, float]:
+        profile = HOLD_PROFILE_BOUNDS.get(profile_name)
         if profile is None:
             return {}
-        maximum = min(profile["F_max"], self.local_grip_force_cap_n, self.local_force_stop_n)
+        maximum = min(profile["F_max"], self.local_grip_force_cap_n, self.force_stop_n)
         minimum = min(profile["F_min"], maximum)
         return {
             "F_min": minimum,
@@ -136,6 +135,10 @@ class ReflexEngine:
             "F_max": maximum,
             "max_seat_shift_cm": profile["max_seat_shift_cm"],
         }
+
+    @property
+    def hold_bounds(self) -> dict[str, float]:
+        return self.bounds_for_profile(self.hold_profile)
 
     def set_force_calibration_verified(self, verified: bool) -> None:
         self.force_calibration_verified = bool(verified)
@@ -623,10 +626,11 @@ class ReflexEngine:
             return {"approved": False, "locked": True, "reason": "comms_unavailable"}
         if pending_motion:
             return {"approved": False, "locked": True, "reason": "pending_motion"}
+        recovery_force_limit = max(self.force_stop_n * 0.5, min(self.local_force_stop_n * 0.5, 5.0))
         if (
             "COLLISION_ESTOP" in self.active_lock_causes
             and contact_force_n is not None
-            and float(contact_force_n) >= self.force_stop_n * 0.5
+            and float(contact_force_n) >= recovery_force_limit
         ):
             return {"approved": False, "locked": True, "reason": "collision_force_still_high"}
         self.locked = False

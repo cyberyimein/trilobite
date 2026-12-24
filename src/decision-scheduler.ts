@@ -374,7 +374,7 @@ export class DecisionScheduler {
         observationId: actionFrame.observationId,
         validForMs: this.options.actionValidForMs ?? 900,
         dependsOn: previousId === undefined ? [] : [previousId],
-        ...(this.requiresHolding(goal, parsed.op, parsed.args) && { requires: { holdState: 'HOLDING' as const } }),
+        ...(this.requiresHolding(goal, parsed.op, parsed.args, actionFrame) && { requires: { holdState: 'HOLDING' as const } }),
         op: parsed.op,
         args: parsed.args,
       }
@@ -396,6 +396,8 @@ export class DecisionScheduler {
       this.lastActionObservationId = action.observationId
       if (result.receipt.measurement && this.options.perception.mode !== 'vision') {
         this.lastMeasurement = result.receipt.measurement
+      } else if (action.op !== 'measure_pixel') {
+        this.lastMeasurement = undefined
       }
       this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry)
       previousId = action.id
@@ -596,9 +598,14 @@ export class DecisionScheduler {
     return false
   }
 
-  private requiresHolding(goal: Goal, op: string, args: (number | string)[]) {
+  private requiresHolding(goal: Goal, op: string, args: (number | string)[], frame?: TelemetryFrame) {
     if (goal.kind === 'TRANSPORT') return op === 'move_delta' || op === 'move_ee' || op === 'move_to'
-    return goal.kind === 'GRASP' && (op === 'move_delta' || op === 'move_ee') && typeof args[2] === 'number' && args[2] > 0
+    // In GRASP goals, only guard post-grasp upward lifts (when already HOLDING or batched after grip hold),
+    // never block pre-grasp/OPEN upward repositioning or mis-handle inverted tool-frame move_ee Z.
+    if (goal.kind === 'GRASP' && op === 'move_delta' && typeof args[2] === 'number' && args[2] > 0) {
+      return frame?.sensor.holdState === 'HOLDING' || this.lastAction?.op === 'grip'
+    }
+    return false
   }
 
   private clearGoalState() {
@@ -606,6 +613,7 @@ export class DecisionScheduler {
     this.lastAction = undefined
     this.lastActionFrame = undefined
     this.lastActionObservationId = undefined
+    this.lastMeasurement = undefined
     this.pendingVisualDone = false
     this.pendingVisualGoalId = undefined
     this.lastVisualVerificationObservationId = undefined
