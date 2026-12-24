@@ -1592,5 +1592,35 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertAlmostEqual(backend.contact_force_n, 0.0, places=4)
         self.assertEqual(obs_palm["sensor"]["contactState"], "FREE")
 
+    def test_contact_state_single_source_of_truth_matches_descend_touch_threshold(self):
+        from pc_server.server import build_telemetry_message
+
+        class LightTouchBackend(MockSimBackend):
+            def move_tcp(self, target_cm, control=None):
+                ok = super().move_tcp(target_cm, control)
+                if self.ee_pos_cm[2] <= 7.0:
+                    self.contact_force_n = 1.85
+                    self.contact_force_vector_n = (0.0, 0.0, 1.85)
+                return ok
+
+        backend = LightTouchBackend()
+        executor = ActionExecutor(backend)
+        ep = executor.reset("ssot-contact")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 7.5)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 5.0, "touchStopN": 2.5})
+        executor.heartbeat()
+        rcpt = executor.submit_opcode({
+            "episodeId": ep, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 1,
+            "observationId": executor.last_observation["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "descend", "args": [-1.0, 1.8],
+        })
+        self.assertEqual(rcpt["status"], "COMPLETED")
+        self.assertEqual(rcpt["note"], "CONTACT_STOP")
+        msg = build_telemetry_message(executor, executor.last_observation)
+        self.assertEqual(msg["sensor"]["contactState"], "SOFT_TOUCH")
+        self.assertAlmostEqual(msg["sensor"]["contactForceN"], 1.85, places=2)
+        self.assertEqual(msg["sensor"]["contactDir"], "bottom")
+        self.assertIn("contact_stop", msg["sensor"]["signals"])
+
 if __name__ == "__main__":
     unittest.main()

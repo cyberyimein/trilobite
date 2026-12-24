@@ -67,6 +67,8 @@ class ActionExecutor:
         self.max_physics_step_age = 200
         self.last_observation: dict[str, Any] | None = None
         self.idle_ready = False
+        self.last_touch_threshold_n: float | None = None
+        self.last_contact_stop_active = False
         self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
         self._last_client_heartbeat_ms: float | None = None
         self._heartbeat_after_lock_id: str | None = None
@@ -136,6 +138,8 @@ class ActionExecutor:
             self._post_lock_id = None
             self._post_lock_observation_id = None
             self.idle_ready = False
+            self.last_touch_threshold_n = None
+            self.last_contact_stop_active = False
             self._published_event_cursor = 0
             self.reflex.reset_episode()
             calibration_verified = getattr(self.backend, "force_calibration_verified", None)
@@ -238,6 +242,8 @@ class ActionExecutor:
             if self.reflex.keep_level:
                 self.reflex.set_level_reference(tuple(float(value) for value in self.backend.ee_rpy_deg))
             self.idle_ready = False
+            self.last_touch_threshold_n = None
+            self.last_contact_stop_active = False
             ack = {
                 "type": "goal_ack",
                 "requestId": request_id,
@@ -460,6 +466,20 @@ class ActionExecutor:
                 self._cancel_queued_dependents(action_id)
                 return receipt
             self.last_observation = self.backend.capture_observation()
+            op_name = str(command.get("op", ""))
+            if op_name == "descend":
+                cmd_args = command.get("args") or []
+                req_touch = self.reflex.touch_stop_n
+                if isinstance(cmd_args, list) and len(cmd_args) >= 2:
+                    try:
+                        req_touch = min(req_touch, float(cmd_args[1]))
+                    except (TypeError, ValueError):
+                        pass
+                self.last_touch_threshold_n = req_touch
+                self.last_contact_stop_active = result.get("note") == "CONTACT_STOP"
+            elif op_name in MOTION_OPERATIONS:
+                self.last_touch_threshold_n = None
+                self.last_contact_stop_active = False
             return self._store_receipt(
                 key,
                 signature,

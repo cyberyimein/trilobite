@@ -29,6 +29,7 @@ export function formatSensorPacket(frame: TelemetryFrame) {
   const gripProfile = value(sensor.holdProfile)
   const width = value(sensor.gripWidthCm, 'cm')
   const contact = value(sensor.contactState)
+  const contactForce = value(sensor.contactForceN, 'N')
   const direction = value(sensor.contactDir)
   const surface = value(sensor.contactSurface)
   const reflexes = Array.isArray(sensor.activeReflexes) ? sensor.activeReflexes.join(', ') || 'none' : UNKNOWN
@@ -41,7 +42,7 @@ export function formatSensorPacket(frame: TelemetryFrame) {
     `POSE: pos=(${position})cm rpy=(${rpy})deg vel=(${velocity})cm/s`,
     `DEPTH_3x3(cm): ${depth} (center=${value(sensor.centerDepthCm, 'cm')}, relief=${value(sensor.objReliefCm, 'cm')}, tcp_surface_z=${value(sensor.tcpSurfaceZCm, 'cm')}, tcp_clearance=${value(sensor.tcpClearanceCm, 'cm')})`,
     `GRIP: state=${gripState} profile=${gripProfile} width=${width}`,
-    `CONTACT: state=${contact} dir=${direction} surface=${surface}`,
+    `CONTACT: state=${contact} force=${contactForce} dir=${direction} surface=${surface}`,
     `REFLEX: active=[${reflexes}] locked=${locked}`,
     `LIMITS: min_joint_margin=${margin} ws_warn=${warning}`,
     `SIGNALS: ${signals}`,
@@ -178,6 +179,7 @@ export class PerceptionRouter {
         holdProfile: 'unknown',
         gripWidthCm: UNKNOWN,
         contactState: 'unknown',
+        contactForceN: UNKNOWN,
         contactDir: 'unknown',
         contactSurface: 'unknown',
         activeReflexes: UNKNOWN,

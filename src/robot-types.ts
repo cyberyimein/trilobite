@@ -94,6 +94,7 @@ export type SensorPacket = {
   holdProfile?: HoldProfile | 'unknown'
   gripWidthCm?: number | 'unknown'
   contactState?: ContactState
+  contactForceN?: number | 'unknown'
   contactDir?: 'none' | 'bottom' | 'left' | 'right' | 'front' | 'back' | 'unknown'
   contactSurface?: 'none' | 'table' | 'object' | 'obstacle' | 'unknown'
   activeReflexes?: string[] | 'unknown'

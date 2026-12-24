@@ -407,9 +407,54 @@ def build_telemetry_message(
         obj_relief = "unknown"
     if executor.active_constraints.get("keepLevel") and "KEEP_LEVEL" not in active_reflexes:
         active_reflexes.append("KEEP_LEVEL")
+    # Single source of truth for discrete contactState/contactDir derived from continuous force
+    # and the active reflex thresholds (never hardcoded magic thresholds diverging from descend).
+    raw_summary = wire.get("rawSummary") if isinstance(wire.get("rawSummary"), dict) else {}
+    raw_force = raw_summary.get("contactForceN")
+    if raw_force is None:
+        raw_force = getattr(executor.backend, "contact_force_n", None)
+    raw_force_vec = raw_summary.get("contactForceVectorN")
+    if raw_force_vec is None:
+        raw_force_vec = getattr(executor.backend, "contact_force_vector_n", None)
+    effective_touch_n = executor.reflex.touch_stop_n
+    if executor.last_touch_threshold_n is not None:
+        effective_touch_n = min(effective_touch_n, float(executor.last_touch_threshold_n))
+    if mode == "vision":
+        derived_contact_state = "unknown"
+        derived_contact_force: Any = "unknown"
+        derived_contact_dir = "unknown"
+    elif isinstance(raw_force, (int, float)) and math.isfinite(float(raw_force)):
+        force_val = float(raw_force)
+        derived_contact_force = round(force_val, 2)
+        if force_val >= executor.reflex.force_stop_n:
+            derived_contact_state = "HARD_CONTACT"
+        elif force_val >= effective_touch_n:
+            derived_contact_state = "SOFT_TOUCH"
+        else:
+            derived_contact_state = "FREE"
+        if derived_contact_state in {"SOFT_TOUCH", "HARD_CONTACT"} and isinstance(raw_force_vec, (list, tuple)) and len(raw_force_vec) >= 3:
+            fx, fy, fz = float(raw_force_vec[0]), float(raw_force_vec[1]), float(raw_force_vec[2])
+            ax, ay, az = abs(fx), abs(fy), abs(fz)
+            if az >= ax and az >= ay:
+                derived_contact_dir = "bottom" if fz >= 0 else "top"
+            elif ax >= ay:
+                derived_contact_dir = "front" if fx < 0 else "back"
+            else:
+                derived_contact_dir = "left" if fy < 0 else "right"
+        else:
+            derived_contact_dir = sensor.get("contactDir", "none") if derived_contact_state != "FREE" else "none"
+    else:
+        derived_contact_state = sensor.get("contactState", "unknown")
+        derived_contact_force = "unknown"
+        derived_contact_dir = sensor.get("contactDir", "unknown")
+    if mode != "vision" and getattr(executor, "last_contact_stop_active", False) and "contact_stop" not in signals:
+        signals.append("contact_stop")
     sensor.update({
         "holdState": "unknown" if mode == "vision" else hold_state,
         "holdProfile": "unknown" if mode == "vision" else hold_profile,
+        "contactState": derived_contact_state,
+        "contactForceN": derived_contact_force,
+        "contactDir": derived_contact_dir,
         "reflexLocked": locked,
         "lockId": lock_id,
         "forceCalibrationVerified": executor.reflex.force_calibration_verified,
