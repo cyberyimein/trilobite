@@ -383,7 +383,9 @@ class ProjectionTests(unittest.TestCase):
         backend.set_cube_pose(target)
         observation = backend.capture_observation()
         calibration = observation["calibration"]
-        pixel = calibration.project_base_point(target)
+        # The depth sensor sees the top face, not the cube's interior.
+        top = (target[0], target[1], target[2] + backend.cube_size_cm / 2)
+        pixel = calibration.project_base_point(top)
         controller = MotionController(max_step_cm=10.0)
         dx, dy, dz = controller.align_pixel(pixel[0], pixel[1], observation)
         expected = (target[0] - 1.0, target[1] - (-2.0), 0.0)

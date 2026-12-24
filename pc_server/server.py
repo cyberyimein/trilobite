@@ -189,33 +189,13 @@ def _project_tcp_crosshair(
         cal_w = float(getattr(calibration, "width", tile_w) or tile_w)
         cal_h = float(getattr(calibration, "height", tile_h) or tile_h)
         t_base_cam = getattr(calibration, "T_base_cam", None)
-        depth_at = getattr(calibration, "depth_at", None)
-
+        measure = getattr(calibration, "measure_tcp_clearance", None)
         z_plane: float | None = None
         if ee_z <= 5.0:
-            # At grasping height, project the actual TCP midpoint directly between the fingers.
+            # At grasping height, project the actual TCP midpoint between fingers.
             z_plane = ee_z
-        elif callable(depth_at) and t_base_cam is not None and len(t_base_cam) >= 3:
-            # Ray-march straight down the TCP plumb line (ee_x, ee_y, z) to find the first surface
-            # intersection in the depth map so the crosshair is geometrically inverse to align_pixel.
-            tx, ty, tz = float(t_base_cam[0][3]), float(t_base_cam[1][3]), float(t_base_cam[2][3])
-            r02, r12, r22 = float(t_base_cam[0][2]), float(t_base_cam[1][2]), float(t_base_cam[2][2])
-            steps = max(1, int(round(ee_z / 0.5)))
-            for idx in range(steps + 1):
-                z_cand = max(0.0, ee_z - 0.5 * idx)
-                cam_z_cand = r02 * (ee_x - tx) + r12 * (ee_y - ty) + r22 * (z_cand - tz)
-                if cam_z_cand <= 0.5:
-                    continue
-                try:
-                    u_cand, v_cand = project((ee_x, ee_y, z_cand))
-                except (TypeError, ValueError):
-                    continue
-                if not (0.0 <= float(u_cand) < cal_w and 0.0 <= float(v_cand) < cal_h):
-                    continue
-                d_img = depth_at(float(u_cand), float(v_cand))
-                if isinstance(d_img, (int, float)) and d_img > 0.5 and cam_z_cand >= float(d_img) - 0.3:
-                    z_plane = z_cand
-                    break
+        elif callable(measure):
+            z_plane, _ = measure(ee_pos)
 
         if z_plane is None:
             # Fallback when depth map is unavailable or ray misses: estimate from centerDepthCm.

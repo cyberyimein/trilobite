@@ -1,0 +1,335 @@
+"""LLM-free live ManiSkill3 physics acceptance suite for Rua PC server.
+
+Run on a host with ManiSkill3 installed:
+    python -m pc_server.tests.maniskill_acceptance
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import traceback
+from typing import Any, Callable
+
+from pc_server.action_executor import ActionExecutor
+from pc_server.maniskill_env import ManiSkillBackend
+
+
+def _wrap_deg(angle: float) -> float:
+    return ((float(angle) + 180.0) % 360.0) - 180.0
+
+
+class AcceptanceHarness:
+    def __init__(self, task: str = "StackCube-v1", max_episode_steps: int = 600) -> None:
+        self.backend = ManiSkillBackend(
+            task=task,
+            sim_backend="cpu",
+            render_backend="cpu",
+            robot_uids="panda_wristcam",
+            max_episode_steps=max_episode_steps,
+        )
+        self.executor = ActionExecutor(self.backend)
+        self.episode_id = ""
+        self.epoch = 0
+        self.goal_seq = 0
+        self.goal_id = ""
+        self.action_id = 0
+
+    def reset(self, seed: int = 0) -> dict[str, Any]:
+        res = self.executor.reset(seed=seed)
+        self.episode_id = str(res["episodeId"])
+        self.epoch = 0
+        self.goal_seq = 0
+        self.goal_id = ""
+        self.action_id = 0
+        self.executor.heartbeat()
+        return res
+
+    def sync_goal(self, goal_id: str, constraints: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.epoch += 1
+        self.goal_seq += 1
+        self.goal_id = goal_id
+        self.executor.heartbeat()
+        ack = self.executor.sync_goal(
+            f"req-{self.epoch}-{self.goal_seq}",
+            self.episode_id,
+            self.epoch,
+            self.goal_seq,
+            goal_id,
+            constraints or {"maxStepCm": 8.0, "speedScale": 0.6, "holdProfile": "normal", "keepLevel": True},
+        )
+        assert ack.get("goalId") == goal_id and not ack.get("reason"), f"sync_goal rejected: {ack}"
+        return ack
+
+    def op(self, name: str, args: list[Any], *, expect_completed: bool = True) -> dict[str, Any]:
+        self.action_id += 1
+        self.executor.heartbeat()
+        obs = self.executor.last_observation or self.executor.capture_observation()
+        cmd = {
+            "episodeId": self.episode_id,
+            "epoch": self.epoch,
+            "goalId": self.goal_id,
+            "batchId": f"b-{self.action_id}",
+            "id": self.action_id,
+            "observationId": obs["observationId"],
+            "validForMs": 5000,
+            "dependsOn": [],
+            "op": name,
+            "args": args,
+        }
+        receipt = self.executor.submit_opcode(cmd)
+        if expect_completed and receipt.get("status") != "COMPLETED":
+            raise AssertionError(f"op {name} {args} failed: {receipt}")
+        return receipt
+
+    def close(self) -> None:
+        self.backend.env.close()
+
+
+def scenario_1_xyz_and_home() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s1", {"maxStepCm": 8.0, "speedScale": 0.6, "keepLevel": True})
+        init_rpy = h.backend.ee_rpy_deg
+        max_axis_err = 0.0
+        for d in ([5, 0, 0], [-5, 0, 0], [0, 5, 0], [0, -5, 0], [0, 0, -5], [0, 0, 5]):
+            p0 = h.backend.ee_pos_cm
+            rcpt = h.op("move_delta", d)
+            p1 = h.backend.ee_pos_cm
+            err = math.dist([p1[i] - p0[i] for i in range(3)], d)
+            max_axis_err = max(max_axis_err, err)
+            assert err <= 1.0, f"move_delta {d} err={err:.2f}cm actual={[round(p1[i]-p0[i],2) for i in range(3)]} rcpt={rcpt}"
+        h.op("home", [])
+        home_err = math.dist(h.backend.ee_pos_cm, (0.0, 0.0, 20.0))
+        rpy_err = max(abs(_wrap_deg(h.backend.ee_rpy_deg[i] - init_rpy[i])) for i in range(3))
+        assert home_err <= 1.0, f"home pos err={home_err:.2f}cm pos={h.backend.ee_pos_cm}"
+        assert rpy_err <= 3.5, f"home rpy err={rpy_err:.2f}deg rpy={h.backend.ee_rpy_deg} init={init_rpy}"
+        return f"max_axis_err={max_axis_err:.2f}cm home_err={home_err:.2f}cm home_rpy_err={rpy_err:.2f}deg"
+    finally:
+        h.close()
+
+
+def scenario_2_rotate_and_realign() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s2", {"maxStepCm": 8.0, "speedScale": 0.6, "keepLevel": True})
+        init_rpy = h.backend.ee_rpy_deg
+        max_rp_drift = 0.0
+        for dyaw in (90.0, -90.0, -180.0):
+            before_yaw = h.backend.ee_rpy_deg[2]
+            h.op("rotate", [dyaw])
+            after = h.backend.ee_rpy_deg
+            yaw_err = abs(_wrap_deg(after[2] - (before_yaw + dyaw)))
+            rp_drift = max(abs(_wrap_deg(after[0] - init_rpy[0])), abs(_wrap_deg(after[1] - init_rpy[1])))
+            max_rp_drift = max(max_rp_drift, rp_drift)
+            assert yaw_err <= 3.0, f"rotate {dyaw} yaw_err={yaw_err:.2f}deg"
+            assert rp_drift <= 2.0, f"rotate {dyaw} Z-axis roll/pitch drift={rp_drift:.2f}deg"
+        h.op("home", [])
+        # Now align_pixel onto cubeB after rotation/home
+        cB = [float(x) * 100.0 for x in h.backend.env.unwrapped.cubeB.pose.p[0]]
+        for _ in range(2):
+            obs = h.executor.last_observation
+            uB, vB = obs["calibration"].project_base_point((cB[0], cB[1], cB[2] + 2.0))
+            h.op("align_pixel", [uB, vB])
+        align_err = math.hypot(h.backend.ee_pos_cm[0] - cB[0], h.backend.ee_pos_cm[1] - cB[1])
+        assert align_err <= 0.8, f"post-rotate align_pixel err={align_err:.2f}cm"
+        return f"90/-90/180 OK max_rp_drift={max_rp_drift:.2f}deg align_err={align_err:.2f}cm"
+    finally:
+        h.close()
+
+
+def scenario_3_multi_height_depth_and_heightmap() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s3", {"maxStepCm": 8.0, "speedScale": 0.6, "keepLevel": True})
+        cB = [float(x) * 100.0 for x in h.backend.env.unwrapped.cubeB.pose.p[0]]
+        errs = []
+        for target_z in (18.0, 11.0):
+            dz = target_z - h.backend.ee_pos_cm[2]
+            if abs(dz) > 0.5:
+                h.op("move_delta", [0.0, 0.0, dz])
+            obs = h.executor.last_observation
+            uB, vB = obs["calibration"].project_base_point((cB[0], cB[1], cB[2] + 2.0))
+            rcpt = h.op("measure_pixel", [uB, vB])
+            m = rcpt["measurement"]
+            pos_err = math.dist((m["xCm"], m["yCm"], m["surfaceZCm"]), (cB[0], cB[1], cB[2] + 2.0))
+            errs.append(pos_err)
+            assert pos_err <= 0.6, f"measure_pixel at z={target_z} err={pos_err:.2f}cm m={m}"
+        # Align over cubeB, close empty, verify no self-occlusion in clearance or heightmap
+        obs = h.executor.last_observation
+        uB, vB = obs["calibration"].project_base_point((cB[0], cB[1], cB[2] + 2.0))
+        h.op("align_pixel", [uB, vB])
+        h.op("grip", ["hold", "normal"])
+        obs_closed = h.executor.last_observation
+        assert obs_closed["sensor"]["tcpClearanceCm"] is None, f"closed gripper leaked clr={obs_closed['sensor']['tcpClearanceCm']}"
+        hm = obs_closed["sensor"]["localHeightmap"]
+        assert hm is not None, "heightmap missing"
+        center_z = hm["gridCm"][3][3]
+        assert center_z is not None and 3.0 <= center_z <= 5.0, f"heightmap center polluted: {hm['gridCm'][3]}"
+        return f"measure_errs={[round(e,2) for e in errs]}cm closed_clr=None hm_center={center_z}cm"
+    finally:
+        h.close()
+
+
+def scenario_4_full_stack_cube_no_llm() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s4-grasp", {"maxStepCm": 8.0, "speedScale": 0.6, "holdProfile": "normal", "keepLevel": True})
+        u = h.backend.env.unwrapped
+        cA = [float(x) * 100.0 for x in u.cubeA.pose.p[0]]
+        cB = [float(x) * 100.0 for x in u.cubeB.pose.p[0]]
+        # Move directly above cubeA
+        for _ in range(4):
+            dx, dy = cA[0] - h.backend.ee_pos_cm[0], cA[1] - h.backend.ee_pos_cm[1]
+            if math.hypot(dx, dy) < 0.35:
+                break
+            h.op("move_delta", [max(-7.0, min(7.0, dx)), max(-7.0, min(7.0, dy)), 0.0])
+        # Descend to cubeA side-wall midpoint (z=2.0)
+        for _ in range(5):
+            dz = 2.0 - h.backend.ee_pos_cm[2]
+            if abs(dz) < 0.4:
+                break
+            h.op("descend", [max(-6.0, dz)])
+        # Grasp and lift
+        grip_rcpt = h.op("grip", ["hold", "normal"])
+        assert grip_rcpt.get("note") == "HOLDING", f"grasp failed: {grip_rcpt}"
+        h.sync_goal("s4-transport", {"maxStepCm": 8.0, "speedScale": 0.5, "holdProfile": "normal", "keepLevel": True})
+        h.op("move_delta", [0.0, 0.0, 8.0])
+        assert h.backend.grasped, "lost cubeA during lift"
+        obs_air = h.executor.last_observation
+        assert obs_air["sensor"]["contactState"] == "FREE", f"false contact in air: {obs_air['sensor']['contactState']} force={h.backend.contact_force_n}"
+        # Transport above cubeB
+        for _ in range(5):
+            dx, dy = cB[0] - h.backend.ee_pos_cm[0], cB[1] - h.backend.ee_pos_cm[1]
+            if math.hypot(dx, dy) < 0.35:
+                break
+            h.op("move_delta", [max(-6.0, min(6.0, dx)), max(-6.0, min(6.0, dy)), 0.0])
+        # Descend gently to stack height (cubeB top=4.0 + cubeA half=2.0 -> TCP z=6.1cm)
+        for _ in range(4):
+            dz = 6.1 - h.backend.ee_pos_cm[2]
+            if abs(dz) < 0.4:
+                break
+            rcpt = h.op("descend", [max(-4.0, dz)], expect_completed=False)
+            assert rcpt["status"] == "COMPLETED", f"place descend failed: {rcpt}"
+            if rcpt.get("note") == "CONTACT_STOP":
+                break
+        h.op("grip", ["release"])
+        if not h.backend.clock.sealed:
+            h.op("move_delta", [0.0, 0.0, 6.0])
+        ev = h.executor.evaluate()["result"]
+        assert ev.get("success") is True, f"StackCube evaluate failed: {ev}"
+        return f"StackCube PASSED! eval={ev} steps={h.backend.clock.control_steps}"
+    finally:
+        h.close()
+
+
+def scenario_5_holding_rotate_and_move() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s5-grasp", {"maxStepCm": 8.0, "speedScale": 0.6, "holdProfile": "normal", "keepLevel": True})
+        cA = [float(x) * 100.0 for x in h.backend.env.unwrapped.cubeA.pose.p[0]]
+        for _ in range(4):
+            dx, dy = cA[0] - h.backend.ee_pos_cm[0], cA[1] - h.backend.ee_pos_cm[1]
+            if math.hypot(dx, dy) < 0.35:
+                break
+            h.op("move_delta", [max(-7.0, min(7.0, dx)), max(-7.0, min(7.0, dy)), 0.0])
+        for _ in range(5):
+            dz = 2.0 - h.backend.ee_pos_cm[2]
+            if abs(dz) < 0.4:
+                break
+            h.op("descend", [max(-6.0, dz)])
+        h.op("grip", ["hold", "normal"])
+        h.op("move_delta", [0.0, 0.0, 8.0])
+        # Rotate +45, move, rotate -45, move back while holding
+        h.op("rotate", [45.0])
+        assert h.backend.grasped, "dropped cube during rotate +45"
+        h.op("move_delta", [4.0, 0.0, 0.0])
+        h.op("rotate", [-45.0])
+        assert h.backend.grasped, "dropped cube during rotate -45"
+        h.op("move_delta", [-4.0, 0.0, 0.0])
+        obs = h.executor.last_observation
+        assert h.backend.grasped, "dropped cube during holding move"
+        assert obs["sensor"]["contactState"] == "FREE", f"false contact after holding rotate: {obs['sensor']['contactState']} force={h.backend.contact_force_n}"
+        return f"holding rotate/move OK force={h.backend.contact_force_n:.2f}N contact=FREE"
+    finally:
+        h.close()
+
+
+def scenario_6_repeated_shuttle_drift() -> str:
+    h = AcceptanceHarness("StackCube-v1", max_episode_steps=1200)
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s6", {"maxStepCm": 8.0, "speedScale": 0.7, "keepLevel": True})
+        start_pos = h.backend.ee_pos_cm
+        start_rpy = h.backend.ee_rpy_deg
+        cycles = 15
+        for _ in range(cycles):
+            h.op("move_delta", [5.0, 0.0, 0.0])
+            h.op("move_delta", [-5.0, 0.0, 0.0])
+        drift = math.dist(h.backend.ee_pos_cm, start_pos)
+        rpy_drift = max(abs(_wrap_deg(h.backend.ee_rpy_deg[i] - start_rpy[i])) for i in range(3))
+        assert drift <= 1.2, f"shuttle cumulative drift={drift:.2f}cm"
+        assert rpy_drift <= 2.5, f"shuttle rpy drift={rpy_drift:.2f}deg"
+        return f"{cycles}x2 moves OK drift={drift:.2f}cm rpy_drift={rpy_drift:.2f}deg steps={h.backend.clock.control_steps}"
+    finally:
+        h.close()
+
+
+def scenario_7_collision_backoff_and_recovery() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s7", {"maxStepCm": 8.0, "speedScale": 0.6, "forceStopN": 8.0, "keepLevel": True})
+        # Drive straight down into tabletop via move_delta (bypasses descend touch-stop) to force COLLISION_ESTOP
+        hit_estop = False
+        for _ in range(6):
+            rcpt = h.op("move_delta", [0.0, 0.0, -5.0], expect_completed=False)
+            if rcpt.get("note") == "COLLISION_ESTOP":
+                hit_estop = True
+                break
+        assert hit_estop and h.executor.reflex.locked, "failed to trigger COLLISION_ESTOP"
+        lock_id = h.executor.reflex.lock_id
+        # Verify motion is blocked while locked
+        blocked = h.op("move_delta", [0.0, 0.0, 2.0], expect_completed=False)
+        assert blocked["status"] == "FAILED" and blocked.get("note") == "reflex_locked", f"expected reflex_locked, got {blocked}"
+        # Request recovery -> L0 backoff should relieve force and approve on first try
+        h.executor.heartbeat()
+        ack = h.executor.request_recovery(h.episode_id, "rec-s7", lock_id)
+        assert ack.get("approved") is True, f"recovery denied: {ack} force={h.backend.contact_force_n}"
+        h.sync_goal("s7-after", {"maxStepCm": 8.0, "speedScale": 0.6, "keepLevel": True})
+        h.op("move_delta", [0.0, 0.0, 4.0])
+        return f"COLLISION_ESTOP -> L0 backoff -> 1st-try recovery approved, lifted to z={h.backend.ee_pos_cm[2]:.2f}cm"
+    finally:
+        h.close()
+
+
+def main() -> int:
+    scenarios: list[tuple[str, Callable[[], str]]] = [
+        ("S1_xyz_and_home", scenario_1_xyz_and_home),
+        ("S2_rotate_and_realign", scenario_2_rotate_and_realign),
+        ("S3_multi_height_depth_and_heightmap", scenario_3_multi_height_depth_and_heightmap),
+        ("S4_full_stack_cube_no_llm", scenario_4_full_stack_cube_no_llm),
+        ("S5_holding_rotate_and_move", scenario_5_holding_rotate_and_move),
+        ("S6_repeated_shuttle_drift", scenario_6_repeated_shuttle_drift),
+        ("S7_collision_backoff_and_recovery", scenario_7_collision_backoff_and_recovery),
+    ]
+    passed = 0
+    for name, fn in scenarios:
+        try:
+            detail = fn()
+            passed += 1
+            print(f"[PASS] {name}: {detail}")
+        except Exception as exc:
+            print(f"[FAIL] {name}: {exc}")
+            traceback.print_exc(limit=4)
+    print(f"\nAcceptance Summary: {passed}/{len(scenarios)} passed")
+    return 0 if passed == len(scenarios) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

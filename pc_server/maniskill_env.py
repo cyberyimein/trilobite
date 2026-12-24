@@ -61,6 +61,17 @@ class CameraCalibration:
     depth_sampler: Callable[[float, float], float | None] | None = None
     calibration_version: str = "mock-v1"
 
+    def valid_geometry(self) -> bool:
+        try:
+            return (
+                all(math.isfinite(x) and x > 0 for x in (self.fx, self.fy, self.scale_x, self.scale_y))
+                and all(math.isfinite(x) for x in (self.cx, self.cy, self.crop_x, self.crop_y))
+                and self.T_base_cam is not None
+                and all(math.isfinite(self.T_base_cam[i][j]) for i in range(3) for j in range(4))
+            )
+        except (TypeError, IndexError):
+            return False
+
     def depth_at(self, u: float, v: float) -> float | None:
         if self.depth_sampler is None:
             return None
@@ -84,7 +95,7 @@ class CameraCalibration:
 
         Returns (None, None) whenever depth measurement fails or misses; never fabricates estimates.
         """
-        if self.T_base_cam is None or self.depth_sampler is None:
+        if not self.valid_geometry() or self.depth_sampler is None:
             return (None, None)
         try:
             ee_x, ee_y, ee_z = float(ee_pos_cm[0]), float(ee_pos_cm[1]), float(ee_pos_cm[2])
@@ -92,7 +103,9 @@ class CameraCalibration:
                 return (None, None)
             tx, ty, tz = float(self.T_base_cam[0][3]), float(self.T_base_cam[1][3]), float(self.T_base_cam[2][3])
             r02, r12, r22 = float(self.T_base_cam[0][2]), float(self.T_base_cam[1][2]), float(self.T_base_cam[2][2])
-            steps = max(1, int(round(ee_z / 0.5)))
+            if r22 >= -1e-6:
+                return (None, None)
+            steps = math.ceil(ee_z / 0.5)
             for idx in range(steps + 1):
                 z_cand = max(0.0, ee_z - 0.5 * idx)
                 cam_z_cand = r02 * (ee_x - tx) + r12 * (ee_y - ty) + r22 * (z_cand - tz)
@@ -106,8 +119,18 @@ class CameraCalibration:
                     continue
                 d_img = self.depth_at(u_cand, v_cand)
                 if d_img is not None and math.isfinite(float(d_img)) and float(d_img) > 0.5:
-                    if cam_z_cand >= float(d_img) - 0.3:
-                        return (round(z_cand, 2), round(max(0.0, ee_z - z_cand), 2))
+                    # Refine the crossing along the vertical, then check visibility
+                    # at the refined pixel. A closer foreground is not a hit.
+                    surface = z_cand + (float(d_img) - cam_z_cand) / r22
+                    if not -0.05 <= surface <= ee_z or abs(surface - z_cand) > 0.5:
+                        continue
+                    surface = max(0.0, surface)
+                    u, v = self.project_base_point((ee_x, ee_y, surface))
+                    if not (0 <= u < self.width and 0 <= v < self.height):
+                        continue
+                    check = self.depth_at(u, v)
+                    if check is not None and abs(check - d_img) <= 0.1:
+                        return (round(surface, 2), round(ee_z - surface, 2))
         except (TypeError, ValueError, IndexError):
             pass
         return (None, None)
@@ -124,7 +147,7 @@ class CameraCalibration:
         Rows run +Y (top) -> -Y (bottom); columns run -X (left) -> +X (right).
         Unobserved/occluded cells remain None (unknown); never fabricates estimates.
         """
-        if self.T_base_cam is None or self.depth_sampler is None or self.fx <= 0 or self.fy <= 0:
+        if not self.valid_geometry() or self.depth_sampler is None:
             return None
         try:
             ee_x, ee_y, ee_z = float(ee_pos_cm[0]), float(ee_pos_cm[1]), float(ee_pos_cm[2])
@@ -349,17 +372,10 @@ class MockSimBackend:
         half = self.cube_size_cm / 2.0
         cube_min = tuple(self.cube_pose_cm[index] - half for index in range(3))
         cube_max = tuple(self.cube_pose_cm[index] + half for index in range(3))
-        try:
-            center_pixel = calibration.project_base_point(self.cube_pose_cm)
-        except ValueError:
-            center_pixel = (float("inf"), float("inf"))
-        center_depth = sum(matrix[row][2] * (self.cube_pose_cm[row] - origin[row]) for row in range(3))
 
         def sample_depth(u: float, v: float) -> float | None:
             if not (0 <= u < calibration.width and 0 <= v < calibration.height):
                 return None
-            if abs(u - center_pixel[0]) <= 0.5 and abs(v - center_pixel[1]) <= 0.5 and center_depth > 0:
-                return center_depth
             x_cam = (u - calibration.cx) / calibration.fx
             y_cam = (v - calibration.cy) / calibration.fy
             direction = tuple(sum(inverse[row][column] * (x_cam, y_cam, 1.0)[column] for column in range(3)) for row in range(3))
@@ -374,7 +390,7 @@ class MockSimBackend:
                 second = (cube_max[axis] - origin[axis]) / direction[axis]
                 near = max(near, min(first, second))
                 far = min(far, max(first, second))
-            if far >= near and far > 0:
+            if math.isfinite(near) and far >= near and far > 0:
                 return max(0.0, near)
             if abs(direction[2]) < 1e-9:
                 return None
@@ -1354,7 +1370,12 @@ class ManiSkillBackend:
         else:
             sin_theta = math.sin(theta)
             if abs(sin_theta) < 1e-6:
-                return (0.0, 0.0, 0.0)
+                # At pi the skew part vanishes. R + I = 2 axis axis^T.
+                pivot = max(range(3), key=lambda i: r_err[i][i])
+                axis = [r_err[i][pivot] + int(i == pivot) for i in range(3)]
+                skew = (r_err[2][1] - r_err[1][2], r_err[0][2] - r_err[2][0], r_err[1][0] - r_err[0][1])
+                sign = -1 if sum(a * b for a, b in zip(axis, skew)) < 0 else 1
+                return tuple(sign * math.degrees(theta) * a / math.hypot(*axis) for a in axis)
             scale = theta / (2.0 * sin_theta)
         wx = (r_err[2][1] - r_err[1][2]) * scale
         wy = (r_err[0][2] - r_err[2][0]) * scale
@@ -1425,15 +1446,17 @@ class ManiSkillBackend:
         advanced = self._env_step_action((0.0, 0.0, 0.0), gripper)
         return advanced
 
+    def _motion_gripper(self, control: dict[str, Any]) -> float:
+        force = control.get("gripperForceTargetN")
+        if force is not None:
+            return -min(1.0, max(0.0, float(force)) / max(self.hold_force_cap_n, 1e-6))
+        return -1.0 if control.get("gripper") in {"hold", "hold_position"} or self.grasped else 1.0
+
     def move_tcp(self, target_cm: tuple[float, float, float], control: dict[str, Any] | None = None) -> bool:
         target = tuple(float(value) for value in target_cm)
         delta = tuple(target[index] - self.ee_pos_cm[index] for index in range(3))
         control = control or {}
-        grip_state = control.get("gripper")
-        gripper = -1.0 if grip_state == "hold" or self.grasped else 1.0
-        force_target = control.get("gripperForceTargetN")
-        if force_target is not None:
-            gripper = -min(1.0, max(0.0, float(force_target)) / max(self.hold_force_cap_n, 1e-6))
+        gripper = self._motion_gripper(control)
         target_rpy = control.get("rpyDeg")
         rpy_delta = (0.0, 0.0, 0.0)
         if isinstance(target_rpy, (tuple, list)) and len(target_rpy) >= 3:
@@ -1444,7 +1467,7 @@ class ManiSkillBackend:
 
     def rotate_tcp(self, yaw_delta_deg: float, control: dict[str, Any] | None = None) -> bool:
         control = control or {}
-        grip = -1.0 if control.get("gripper") == "hold" or self.grasped else 1.0
+        grip = self._motion_gripper(control)
         target_rpy = control.get("rpyDeg")
         if isinstance(target_rpy, (tuple, list)) and len(target_rpy) >= 2:
             desired_roll, desired_pitch = float(target_rpy[0]), float(target_rpy[1])
@@ -1456,7 +1479,7 @@ class ManiSkillBackend:
 
     def orient_tcp(self, rpy_deg: tuple[float, float, float], control: dict[str, Any] | None = None) -> bool:
         control = control or {}
-        grip = -1.0 if control.get("gripper") == "hold" or self.grasped else 1.0
+        grip = self._motion_gripper(control)
         desired = (float(rpy_deg[0]), float(rpy_deg[1]), float(rpy_deg[2]))
         base_delta = self._base_rot_delta_deg(self.ee_rpy_deg, desired)
         return self._step_action((0.0, 0.0, 0.0), grip, base_delta)

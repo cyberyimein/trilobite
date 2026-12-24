@@ -505,3 +505,30 @@ test('perception sensors mode preserves non-privileged physical rawSummary while
   assert.deepEqual(routed.rawSummary, { contactForceN: 2.3, gripForceN: 4.1 })
   assert.equal(sensors.format(routed).includes('contactForceN'), false, 'Cerebellum sensor packet must not expose rawSummary')
 })
+
+test('a failed second depth query clears the previous measurement', async () => {
+  const env = new MockRobotEnv()
+  const reset = await env.reset()
+  const goal = makeGoal()
+  const goals = new GoalQueue(reset.episodeId)
+  goals.replaceAll([goal], 1)
+  goals.markGoalAck(await env.syncGoal(goal, goals.goalSeq))
+  const submit = env.submitOpcode.bind(env)
+  env.submitOpcode = async (action) => {
+    const result = await submit(action)
+    if (action.args[0] === 140) {
+      result.receipt.status = 'FAILED'
+      delete result.receipt.measurement
+    }
+    return result
+  }
+  const model = new ScriptModel(['measure_pixel 128 128\n', 'measure_pixel 140 140\n', 'wait\n'])
+  const scheduler = new DecisionScheduler({
+    goals, perception: new PerceptionRouter('sensors'), cerebellum: new Cerebellum(model), env,
+  })
+  await scheduler.onTelemetry(env.latestTelemetry!)
+  await scheduler.idle()
+  assert.equal(env.submittedActions.length, 2)
+  assert.equal(scheduler.latestMeasurement, undefined)
+  scheduler.stop()
+})

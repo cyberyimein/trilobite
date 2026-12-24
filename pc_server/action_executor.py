@@ -710,10 +710,8 @@ class ActionExecutor:
                 if len(args) != 1:
                     raise MotionError("invalid_arguments")
                 self.backend.release_object()  # type: ignore[attr-defined]
-                if self.backend.clock.sealed:
-                    raise MotionError("episode_sealed")
                 self.reflex.release_hold()
-                return {"note": "OPEN"}
+                return {"note": "OPEN", "_completedAtSeal": bool(self.backend.clock.sealed)}
             if verb == "set":
                 if len(args) != 2 or not 0.0 <= float(args[1]) <= 1.0:
                     raise MotionError("invalid_arguments")

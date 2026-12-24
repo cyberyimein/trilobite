@@ -394,11 +394,9 @@ export class DecisionScheduler {
       this.lastAction = action
       this.lastActionFrame = actionFrame
       this.lastActionObservationId = action.observationId
-      if (result.receipt.measurement && this.options.perception.mode !== 'vision') {
-        this.lastMeasurement = result.receipt.measurement
-      } else if (action.op !== 'measure_pixel') {
-        this.lastMeasurement = undefined
-      }
+      this.lastMeasurement = result.receipt.status === 'COMPLETED' && this.options.perception.mode !== 'vision'
+        ? result.receipt.measurement
+        : undefined
       this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry)
       previousId = action.id
       this.coalesced = this.newerOf(this.coalesced, this.options.perception.route(result.telemetry))
