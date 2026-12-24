@@ -1107,55 +1107,135 @@ class ManiSkillBackend:
                         opposing_squeeze = (dot / denom) <= OPPOSING_SQUEEZE_COS_MAX if denom > 1e-9 else False
                     self._last_opposing_squeeze = opposing_squeeze
                     holding_now = bool(self.grasped or opposing_squeeze)
-                    if holding_now:
-                        collision_vectors = list(arm_force_vectors)
-                        if left_finger_vec is not None and right_finger_vec is not None:
-                            # Combine the gripper assembly (left finger + right finger + hand palm)
-                            # so internal grasp forces against the held object's sides/top cancel
-                            # or tare cleanly in tool-local frame, while new external obstacle
-                            # impacts and any arm-link collisions are immediately detected.
-                            net_external = tuple(
-                                left_finger_vec[i] + right_finger_vec[i] + hand_palm_vec[i]
-                                for i in range(3)
-                            )
-                            net_mag = math.sqrt(sum(value * value for value in net_external))
-                            r_ee = self._rpy_to_matrix(self.ee_rpy_deg)
-                            residual_local = getattr(self, "_hold_finger_residual_local_n", None)
-                            res_mag = (
-                                math.sqrt(sum(v * v for v in residual_local))
-                                if residual_local is not None
-                                else float("inf")
-                            )
-                            if (residual_local is None and net_mag < HOLD_ASSEMBLY_TARE_MAX_N) or (
-                                residual_local is not None and net_mag < res_mag
-                            ):
-                                # Latch settled grasp tare in tool-local frame (R_ee^T @ net_external),
-                                # and monotonically ratchet downward if lifting off a support surface
-                                # sheds an initial tabletop reaction force (never ratchets upward on contact).
-                                residual_local = tuple(
-                                    sum(r_ee[row][col] * net_external[row] for row in range(3))
-                                    for col in range(3)
-                                )
-                                self._hold_finger_residual_local_n = residual_local
-                            if residual_local is not None:
-                                residual_base = tuple(
-                                    sum(r_ee[row][col] * residual_local[col] for col in range(3))
-                                    for row in range(3)
-                                )
-                                delta_external = tuple(net_external[i] - residual_base[i] for i in range(3))
-                                collision_vectors.append(delta_external)
-                            else:
-                                collision_vectors.append(net_external)
-                    else:
+                    # Preferred exact Newton's 3rd Law wrist F/T computation via scene.get_contacts():
+                    # Sum external contact forces acting on {robot links + physically gripped body} from
+                    # outside bodies. By Newton's 3rd Law, internal gripper<->held-object squeeze forces
+                    # cancel identically to 0N (eliminating PhysX PGS solver residuals of 5-21N in free air),
+                    # while any external contact on the robot or held object is reported accurately.
+                    scene_ext_vec: tuple[float, float, float] | None = None
+                    unwrapped = getattr(self.env, "unwrapped", self.env)
+                    scene = getattr(unwrapped, "scene", None)
+                    get_scene_contacts = getattr(scene, "get_contacts", None)
+                    if callable(get_scene_contacts):
+                        try:
+                            robot_body_names: set[str] = set()
+                            left_body_names: set[str] = set()
+                            right_body_names: set[str] = set()
+                            for lname, link_obj in robot_links.items():
+                                low = str(lname).lower()
+                                objs = getattr(link_obj, "_objs", None)
+                                if objs:
+                                    for obj in objs:
+                                        bname = getattr(obj, "name", "")
+                                        if bname:
+                                            robot_body_names.add(bname)
+                                            if "finger" in low and "left" in low:
+                                                left_body_names.add(bname)
+                                            elif "finger" in low and "right" in low:
+                                                right_body_names.add(bname)
+                                else:
+                                    bname = getattr(link_obj, "name", "") or str(lname)
+                                    robot_body_names.add(bname)
+                                    if "finger" in low and "left" in low:
+                                        left_body_names.add(bname)
+                                    elif "finger" in low and "right" in low:
+                                        right_body_names.add(bname)
+                            if robot_body_names:
+                                physics_dt = 1.0 / max(1.0, float(self.clock.physics_hz))
+                                contacts = get_scene_contacts()
+                                left_touched: set[str] = set()
+                                right_touched: set[str] = set()
+                                if holding_now:
+                                    for contact in contacts:
+                                        bodies = getattr(contact, "bodies", None)
+                                        if not bodies or len(bodies) < 2:
+                                            continue
+                                        n0 = getattr(bodies[0], "name", "")
+                                        n1 = getattr(bodies[1], "name", "")
+                                        pts = getattr(contact, "points", ())
+                                        imp_mag = sum(
+                                            math.sqrt(sum(float(v) * float(v) for v in pt.impulse[:3]))
+                                            for pt in pts
+                                        )
+                                        if imp_mag <= 1e-6:
+                                            continue
+                                        if n0 in left_body_names and n1 not in robot_body_names:
+                                            left_touched.add(n1)
+                                        elif n1 in left_body_names and n0 not in robot_body_names:
+                                            left_touched.add(n0)
+                                        if n0 in right_body_names and n1 not in robot_body_names:
+                                            right_touched.add(n1)
+                                        elif n1 in right_body_names and n0 not in robot_body_names:
+                                            right_touched.add(n0)
+                                held_bodies = (left_touched & right_touched) if holding_now else set()
+                                assembly = robot_body_names | held_bodies
+                                ext = [0.0, 0.0, 0.0]
+                                for contact in contacts:
+                                    bodies = getattr(contact, "bodies", None)
+                                    if not bodies or len(bodies) < 2:
+                                        continue
+                                    n0 = getattr(bodies[0], "name", "")
+                                    n1 = getattr(bodies[1], "name", "")
+                                    in0 = n0 in assembly
+                                    in1 = n1 in assembly
+                                    if in0 == in1:
+                                        continue
+                                    sign = 1.0 if in0 else -1.0
+                                    for pt in getattr(contact, "points", ()):
+                                        for axis in range(3):
+                                            ext[axis] += sign * float(pt.impulse[axis]) / physics_dt
+                                scene_ext_vec = (ext[0], ext[1], ext[2])
+                        except Exception:
+                            scene_ext_vec = None
+
+                    if scene_ext_vec is not None:
                         self._hold_finger_residual_local_n = None
-                        collision_vectors = force_vectors
-                    if collision_vectors:
-                        self.contact_force_vector_n = max(collision_vectors, key=lambda vector: math.sqrt(sum(value * value for value in vector)))
+                        self.contact_force_vector_n = scene_ext_vec
                         if force is None:
-                            force = math.sqrt(sum(value * value for value in self.contact_force_vector_n))
-                    elif holding_now and force is None:
-                        self.contact_force_vector_n = (0.0, 0.0, 0.0)
-                        force = 0.0
+                            force = math.sqrt(sum(value * value for value in scene_ext_vec))
+                    else:
+                        if holding_now:
+                            collision_vectors = list(arm_force_vectors)
+                            if left_finger_vec is not None and right_finger_vec is not None:
+                                net_external = tuple(
+                                    left_finger_vec[i] + right_finger_vec[i] + hand_palm_vec[i]
+                                    for i in range(3)
+                                )
+                                net_mag = math.sqrt(sum(value * value for value in net_external))
+                                r_ee = self._rpy_to_matrix(self.ee_rpy_deg)
+                                residual_local = getattr(self, "_hold_finger_residual_local_n", None)
+                                res_mag = (
+                                    math.sqrt(sum(v * v for v in residual_local))
+                                    if residual_local is not None
+                                    else float("inf")
+                                )
+                                if (residual_local is None and net_mag < HOLD_ASSEMBLY_TARE_MAX_N) or (
+                                    residual_local is not None and net_mag < res_mag
+                                ):
+                                    residual_local = tuple(
+                                        sum(r_ee[row][col] * net_external[row] for row in range(3))
+                                        for col in range(3)
+                                    )
+                                    self._hold_finger_residual_local_n = residual_local
+                                if residual_local is not None:
+                                    residual_base = tuple(
+                                        sum(r_ee[row][col] * residual_local[col] for col in range(3))
+                                        for row in range(3)
+                                    )
+                                    delta_external = tuple(net_external[i] - residual_base[i] for i in range(3))
+                                    collision_vectors.append(delta_external)
+                                else:
+                                    collision_vectors.append(net_external)
+                        else:
+                            self._hold_finger_residual_local_n = None
+                            collision_vectors = force_vectors
+                        if collision_vectors:
+                            self.contact_force_vector_n = max(collision_vectors, key=lambda vector: math.sqrt(sum(value * value for value in vector)))
+                            if force is None:
+                                force = math.sqrt(sum(value * value for value in self.contact_force_vector_n))
+                        elif holding_now and force is None:
+                            self.contact_force_vector_n = (0.0, 0.0, 0.0)
+                            force = 0.0
                 except Exception:
                     self.left_finger_contact_force_n = None
                     self.right_finger_contact_force_n = None

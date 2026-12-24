@@ -5,7 +5,7 @@ from __future__ import annotations
 # Step & workspace limits (cm)
 DEFAULT_MAX_STEP_CM: float = 8.0
 HARD_MAX_STEP_CM: float = 10.0
-DESCEND_MAX_STEP_CM: float = 1.5
+DESCEND_MAX_STEP_CM: float = 0.5
 HOME_TARGET_CM: tuple[float, float, float] = (0.0, 0.0, 20.0)
 
 # Translation settling & completion tolerances

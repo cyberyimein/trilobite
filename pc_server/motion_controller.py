@@ -558,7 +558,7 @@ class MotionController:
         completed_fraction = 0.0
         contact_stopped = False
         for index in range(steps):
-            completed_fraction += ramp[index] / ramp_total
+            completed_fraction = 1.0 if index == steps - 1 else (completed_fraction + ramp[index] / ramp_total)
             intermediate = tuple(current[axis] + (target[axis] - current[axis]) * completed_fraction for axis in range(3))
             trajectory: dict[str, Any] = {
                 "armTargetCm": intermediate,

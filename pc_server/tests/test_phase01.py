@@ -1295,6 +1295,32 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertEqual(obs_touch["sensor"]["contactState"], "SOFT_TOUCH")
         self.assertEqual(obs_touch["sensor"]["contactDir"], "bottom")
 
+        # Exact Newton's 3rd Law external F/T via scene.get_contacts():
+        # Even if PhysX finger links have a 21N internal solver residual in free air,
+        # zero external contacts on {robot + held_body} must report 0.0N / FREE;
+        # real contact between held_body and an external support reports exact force and bottom dir.
+        fake_contacts = [
+            SimpleNamespace(bodies=[SimpleNamespace(name="panda_leftfinger"), SimpleNamespace(name="cubeA")], points=[SimpleNamespace(impulse=[0.34, 0.0, 0.0])]),
+            SimpleNamespace(bodies=[SimpleNamespace(name="panda_rightfinger"), SimpleNamespace(name="cubeA")], points=[SimpleNamespace(impulse=[-0.21, -0.15, 0.0])]),
+        ]
+        robot.forces = [[0.0, 0.0, 0.0], [34.0, 0.0, 0.0], [-21.0, -15.0, 0.0]]
+        backend.env = SimpleNamespace(
+            agent=SimpleNamespace(robot=robot),
+            scene=SimpleNamespace(get_contacts=lambda: fake_contacts),
+        )
+        obs_free_scene = backend.capture_observation()
+        self.assertAlmostEqual(backend.contact_force_n, 0.0, places=4)
+        self.assertEqual(obs_free_scene["sensor"]["contactState"], "FREE")
+
+        # Held cubeA touches external cubeB with +6N upward (+Z) over dt=0.01s (impulse=+0.06)
+        fake_contacts.append(
+            SimpleNamespace(bodies=[SimpleNamespace(name="cubeA"), SimpleNamespace(name="cubeB")], points=[SimpleNamespace(impulse=[0.0, 0.0, 0.06])])
+        )
+        obs_ext_scene = backend.capture_observation()
+        self.assertAlmostEqual(backend.contact_force_n, 6.0, places=4)
+        self.assertEqual(obs_ext_scene["sensor"]["contactState"], "SOFT_TOUCH")
+        self.assertEqual(obs_ext_scene["sensor"]["contactDir"], "bottom")
+
     def test_p1_realtime_final_idle_step_and_unevaluated_reset_guard(self):
         # P1-16: 1-step real_time clock must invoke on_control_step before sealing
         clock = SimulationClock(mode="real_time", control_hz=20.0, max_control_steps=1)
