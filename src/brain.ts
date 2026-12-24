@@ -118,7 +118,7 @@ function parseJson(text: string): unknown {
 
 function boundedNumber(value: unknown, label: string, minimum: number, maximum: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < minimum || value > maximum) {
-    throw new Error('Invalid Brain response: ' + label + ' is outside its allowed range.')
+    throw new Error(`Invalid Brain response: ${label} is outside its allowed range [${minimum}, ${maximum}].`)
   }
   return value
 }
@@ -424,7 +424,7 @@ export class Brain {
           content:
             'Your previous JSON failed schema validation: ' +
             (firstError instanceof Error ? firstError.message : String(firstError)) +
-            ' Return one valid JSON object matching the exact schema (queue_op REPLACE_ALL/APPEND/PREEMPT_INSERT requires at least one goal with a fresh goalId; speedScale must be in [0.05, 1.0]; or use TASK_DONE/TASK_FAIL with goals: []).',
+            ' Return one valid JSON object matching the exact schema (queue_op REPLACE_ALL/APPEND/PREEMPT_INSERT requires at least one goal with a fresh goalId; speedScale must be in [0.2, 1.0]; or use TASK_DONE/TASK_FAIL with goals: []).',
         },
       ]
       response = await this.callModel(repairMessages, signal)
