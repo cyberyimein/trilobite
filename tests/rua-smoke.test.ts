@@ -625,3 +625,42 @@ test('Brain spatial_memory_patch syncs to environment and appears in Cerebellum 
   assert.ok(seenCerebellumPackets.length >= 1)
   assert.match(seenCerebellumPackets[0], /SPATIAL_MEMORY: green_cube: pos=\(9\.6, 1\.6, 4\)cm state=VISIBLE src=base_rgbd/)
 })
+
+test('Brain strips bulky duplicate spatialMemory and localHeightmap from historical causalKeyframes', async () => {
+  const { Brain } = await import('../src/brain.ts')
+  let capturedPrompt = ''
+  const brain = new Brain({
+    async chat(messages) {
+      const last = messages.at(-1)?.content
+      capturedPrompt = Array.isArray(last)
+        ? last.filter((p) => p.type === 'text').map((p) => p.text).join('\n')
+        : String(last ?? '')
+      return { content: response('TASK_DONE') }
+    },
+  })
+  brain.reset('Check keyframe compaction.', { episodeId: 'E-kf' })
+  const sharedSensor = {
+    eePosCm: [1, 2, 10] as [number, number, number],
+    holdState: 'HOLDING' as const,
+    spatialMemory: [{ id: 'green_cube', posCm: [9, 1, 4] as [number, number, number], state: 'VISIBLE' as const, source: 'base_rgbd', lastSeenObsId: 5, uncertaintyCm: 0.25 }],
+    localHeightmap: { size: 7, cellCm: 1.5, originBaseCm: [1, 2] as [number, number], gridCm: [[0]] },
+  }
+  await brain.plan({
+    episodeId: 'E-kf',
+    epoch: 1,
+    events: [{ code: 'PLAN_COMPLETED', priority: 'P2' }],
+    latestSensor: sharedSensor,
+    causalKeyframes: [
+      { episodeId: 'E-kf', epoch: 1, goalId: 'G1', observationId: 4, captureMonoMs: 1000, sensor: sharedSensor },
+      { episodeId: 'E-kf', epoch: 1, goalId: 'G1', observationId: 5, captureMonoMs: 1500, sensor: sharedSensor },
+    ],
+  })
+  const kfLines = capturedPrompt.split('\n').filter((line) => line.startsWith('Causal keyframe #'))
+  assert.equal(kfLines.length, 2)
+  for (const line of kfLines) {
+    assert.equal(line.includes('spatialMemory'), false, 'causal keyframe should omit duplicate spatialMemory')
+    assert.equal(line.includes('localHeightmap'), false, 'causal keyframe should omit duplicate localHeightmap')
+    assert.equal(line.includes('HOLDING'), true, 'causal keyframe should retain core causal sensor state')
+  }
+  assert.equal(capturedPrompt.includes('"spatialMemory"'), true, 'latestSensor must still include full spatialMemory')
+})

@@ -371,6 +371,19 @@ async function addFrameImage(parts: Array<TextPart | ImagePart>, frame: Telemetr
   if (url) parts.push({ type: 'image_url', image_url: { url } })
 }
 
+function compactKeyframeSensor(sensor: TelemetryFrame['sensor'] | undefined) {
+  if (!sensor || typeof sensor !== 'object') return sensor
+  const {
+    spatialMemory: _sm,
+    localHeightmap: _hm,
+    reflexState: _rs,
+    reflexMetrics: _rm,
+    depthGridCm: _dg,
+    ...compact
+  } = sensor
+  return compact
+}
+
 export class Brain {
   private messages: Message[] = []
   private factsLedger: string[] = []
@@ -440,7 +453,7 @@ export class Brain {
         type: 'text',
         text: 'Causal keyframe #' + frame.observationId + ': ' + JSON.stringify({
           captureMonoMs: frame.captureMonoMs,
-          sensor: frame.sensor,
+          sensor: compactKeyframeSensor(frame.sensor),
           rawSummary: frame.rawSummary,
         }),
       })
