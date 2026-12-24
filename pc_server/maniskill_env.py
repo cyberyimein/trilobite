@@ -995,12 +995,18 @@ class ManiSkillBackend:
         selected_depth_list: Any = None
         selected_depth_dtype = ""
         camera_views = {}
+        camera_extrinsics: dict[str, Matrix4] = {}
         for view_name, view_data in camera_data.items() if isinstance(camera_data, dict) else []:
             if isinstance(view_data, dict):
                 allowed_fields = {"rgb"} if self.observation_mode == "vision" else {"rgb", "depth"}
                 if self.observation_mode == "oracle":
                     allowed_fields.update(view_data)
                 camera_views[view_name] = {key: value for key, value in view_data.items() if key in allowed_fields}
+            view_params = camera_params.get(view_name, {}) if isinstance(camera_params, dict) else {}
+            if isinstance(view_params, dict) and "extrinsic_cv" in view_params:
+                view_ext = self._matrix4_from_extrinsic(view_params.get("extrinsic_cv"))
+                if view_ext is not None:
+                    camera_extrinsics[view_name] = view_ext
         if camera_name is not None:
             params = camera_params.get(camera_name, {})
             intrinsics = self._unbatch(params.get("intrinsic_cv")) if isinstance(params, dict) else None
@@ -1116,6 +1122,7 @@ class ManiSkillBackend:
             "cameraName": camera_name,
             "cameraData": selected_camera_data,
             "cameraViews": camera_views,
+            "cameraExtrinsics": camera_extrinsics,
             "rawSummary": {
                 "source": "mani_skill_sensor",
                 "contactForceN": self.contact_force_n,

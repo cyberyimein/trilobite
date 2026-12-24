@@ -1360,5 +1360,37 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertGreater(backend.ee_pos_cm[2], 2.2)
         self.assertLess(backend.contact_force_n, executor.reflex.force_stop_n * 0.5)
 
+    def test_mosaic_draws_view_labels_and_extrinsic_base_axes_hud(self):
+        from pc_server.server import _draw_base_axes_hud
+
+        class FakeDraw:
+            def __init__(self) -> None:
+                self.lines: list[tuple[tuple[int, int, int, int], tuple[int, int, int]]] = []
+                self.texts: list[tuple[tuple[int, int], str]] = []
+            def rectangle(self, *_args, **_kwargs) -> None:
+                pass
+            def ellipse(self, *_args, **_kwargs) -> None:
+                pass
+            def line(self, xy, fill=(0, 0, 0), **_kwargs) -> None:
+                self.lines.append((xy, fill))
+            def text(self, xy, text, **_kwargs) -> None:
+                self.texts.append((xy, text))
+
+        # 90-deg rotated camera: base +X maps to image +v (down), base +Y maps to image -u (left).
+        t_rot90 = (
+            (0.0, 1.0, 0.0, 0.0),
+            (-1.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 20.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        draw = FakeDraw()
+        _draw_base_axes_hud(draw, t_rot90, (220, 220), axis_len=20)
+        labels = [label for _, label in draw.texts]
+        self.assertEqual(labels, ["X", "Y"])
+        # +X line goes straight down: (220, 220) -> (220, 240)
+        self.assertEqual(draw.lines[0][0], (220, 220, 220, 240))
+        # +Y line goes straight left: (220, 220) -> (200, 220)
+        self.assertEqual(draw.lines[1][0], (220, 220, 200, 220))
+
 if __name__ == "__main__":
     unittest.main()

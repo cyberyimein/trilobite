@@ -23,6 +23,7 @@ except ImportError:
 
 from .action_executor import ActionExecutor, TERMINAL_STATUSES
 from .maniskill_env import ManiSkillBackend, MockSimBackend
+from .simulation_clock import SimulationClock
 
 
 class LatestFrameBuffer:
@@ -235,6 +236,45 @@ def _project_tcp_crosshair(
     return default_xy
 
 
+def _draw_base_axes_hud(
+    draw: Any,
+    t_base_cam: Any,
+    origin_xy: tuple[int, int],
+    axis_len: int = 20,
+) -> None:
+    """Draw the base-frame +X (red), +Y (green), +Z (blue) axes projected into a camera tile."""
+    if not isinstance(t_base_cam, (list, tuple)) or len(t_base_cam) < 3:
+        return
+    try:
+        ox, oy = int(origin_xy[0]), int(origin_xy[1])
+        pad = axis_len + 12
+        draw.rectangle((ox - pad, oy - pad, ox + pad, oy + pad), fill=(12, 16, 20), outline=(70, 80, 90))
+        axes = (
+            ("X", (255, 80, 80), 0),
+            ("Y", (80, 255, 110), 1),
+            ("Z", (90, 185, 255), 2),
+        )
+        for label, color, row in axes:
+            # R_cam_base = R_base_cam^T, so base unit axis e_row maps to camera (u_right, v_down)
+            # given by (T_base_cam[row][0], T_base_cam[row][1]).
+            dx = float(t_base_cam[row][0])
+            dy = float(t_base_cam[row][1])
+            norm = (dx * dx + dy * dy) ** 0.5
+            if norm < 0.12:
+                # Axis is nearly perpendicular to image plane; mark as dot + label.
+                draw.ellipse((ox - 3, oy - 3, ox + 3, oy + 3), fill=color)
+                continue
+            ex = int(round(ox + dx * axis_len))
+            ey = int(round(oy + dy * axis_len))
+            draw.line((ox, oy, ex, ey), fill=color, width=2)
+            lx = int(round(ox + dx * (axis_len + 6))) - 3
+            ly = int(round(oy + dy * (axis_len + 6))) - 5
+            draw.text((lx, ly), label, fill=color)
+        draw.ellipse((ox - 2, oy - 2, ox + 2, oy + 2), fill=(240, 240, 240))
+    except (TypeError, ValueError, IndexError):
+        return
+
+
 def _mosaic_jpeg_b64(
     observation: dict[str, Any],
     sensor: dict[str, Any] | None = None,
@@ -246,11 +286,14 @@ def _mosaic_jpeg_b64(
     views = observation.get("cameraViews") or {}
     if not isinstance(views, dict):
         views = {}
+    extrinsics_map = (raw_observation.get("cameraExtrinsics") if isinstance(raw_observation, dict) else None) or {}
+    cal_t_base_cam = getattr(raw_observation.get("calibration") if isinstance(raw_observation, dict) else None, "T_base_cam", None)
     try:
         from PIL import Image, ImageDraw
         import numpy as np
 
         images = []
+        image_meta: list[tuple[str, Any]] = []
         ordered = sorted(views.items(), key=lambda item: ("wrist" not in item[0].lower() and "hand" not in item[0].lower(), item[0]))
         tile_w, tile_h = 256, 256
         for view_index, (view_name, view) in enumerate(ordered[:2]):
@@ -270,13 +313,20 @@ def _mosaic_jpeg_b64(
                     array = array * 255.0
                 array = np.clip(array, 0, 255).astype(np.uint8)
             image = Image.fromarray(array, mode="RGB").resize((tile_w, tile_h), Image.Resampling.BILINEAR)
-            if view_index == 0 and ("wrist" in view_name.lower() or "hand" in view_name.lower()):
+            is_wrist = view_index == 0 and ("wrist" in view_name.lower() or "hand" in view_name.lower())
+            view_ext = extrinsics_map.get(view_name) if isinstance(extrinsics_map, dict) else None
+            if view_ext is None and is_wrist:
+                view_ext = cal_t_base_cam
+            if is_wrist:
                 draw = ImageDraw.Draw(image)
                 cx, cy = _project_tcp_crosshair(raw_observation, sensor, tile_w, tile_h)
                 draw.line((cx - 12, cy, cx + 12, cy), fill=(0, 255, 80), width=2)
                 draw.line((cx, cy - 12, cx, cy + 12), fill=(0, 255, 80), width=2)
                 draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), outline=(0, 255, 80), width=1)
+            if show_hud and view_ext is not None:
+                _draw_base_axes_hud(ImageDraw.Draw(image), view_ext, (tile_w - 34, tile_h - 34), axis_len=18)
             images.append(image)
+            image_meta.append((view_name, is_wrist))
         if images:
             canvas = Image.new("RGB", (tile_w * len(images), tile_h), (24, 24, 24))
             for index, image in enumerate(images):
@@ -288,9 +338,11 @@ def _mosaic_jpeg_b64(
                 depth = sensor.get("centerDepthCm")
                 d_str = f"{depth:.1f}" if isinstance(depth, (int, float)) else "?"
                 grip = str(sensor.get("holdState") or "?")
-                hud_text = f"Z:{z_str}cm  D:{d_str}cm  GRIP:{grip}"
                 hud.rectangle((0, 0, canvas.width, 16), fill=(12, 16, 20))
-                hud.text((6, 3), hud_text, fill=(235, 245, 255))
+                hud.text((6, 3), f"WRIST | Z:{z_str}cm D:{d_str}cm GRIP:{grip}", fill=(235, 245, 255))
+                if len(images) >= 2:
+                    hud.line((tile_w, 0, tile_w, 16), fill=(80, 95, 110), width=1)
+                    hud.text((tile_w + 6, 3), "BASE | +X:R +Y:G +Z:B", fill=(235, 245, 255))
             stream = BytesIO()
             canvas.save(stream, format="JPEG", quality=75, optimize=True)
             return base64.b64encode(stream.getvalue()).decode("ascii")
@@ -533,15 +585,21 @@ def _create_service(
     sim_backend: str = "cpu",
     render_backend: str = "cpu",
     robot_uids: str = "panda_wristcam",
+    max_control_steps: int | None = None,
 ) -> ActionExecutor:
     if mock:
-        return ActionExecutor(MockSimBackend(observation_mode=observation_mode))
-    backend_options = {
+        mock_kwargs: dict[str, Any] = {"observation_mode": observation_mode}
+        if max_control_steps is not None:
+            mock_kwargs["clock"] = SimulationClock(max_control_steps=max_control_steps)
+        return ActionExecutor(MockSimBackend(**mock_kwargs))
+    backend_options: dict[str, Any] = {
         "sim_backend": sim_backend,
         "render_backend": render_backend,
         "robot_uids": robot_uids,
     }
     backend_options = {key: value for key, value in backend_options.items() if value}
+    if max_control_steps is not None:
+        backend_options["max_episode_steps"] = int(max_control_steps)
     executor = ActionExecutor(ManiSkillBackend(task=task, observation_mode=observation_mode, **backend_options))
     executor.reflex.watchdog_timeout_ms = 5000.0
     return executor
@@ -592,6 +650,7 @@ def create_app(
     sim_backend: str = "cpu",
     render_backend: str = "cpu",
     robot_uids: str = "panda_wristcam",
+    max_control_steps: int | None = None,
     fast_fps: float | None = None,
     host: str = "127.0.0.1",
     token: str | None = None,
@@ -606,6 +665,7 @@ def create_app(
         sim_backend=sim_backend,
         render_backend=render_backend,
         robot_uids=robot_uids,
+        max_control_steps=max_control_steps,
     )
     if executor is not None and observation_mode is not None and hasattr(service.backend, "set_observation_mode"):
         service.backend.set_observation_mode(observation_mode)  # type: ignore[attr-defined]
@@ -890,18 +950,22 @@ def main() -> None:
     parser.add_argument("--sim-backend", default="cpu")
     parser.add_argument("--render-backend", default="cpu")
     parser.add_argument("--robot-uids", default="panda_wristcam")
+    parser.add_argument("--max-control-steps", type=int, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     arguments = parser.parse_args()
+    app_kwargs: dict[str, Any] = {
+        "mock": arguments.mock,
+        "task": arguments.task,
+        "host": arguments.host,
+        "sim_backend": arguments.sim_backend,
+        "render_backend": arguments.render_backend,
+        "robot_uids": arguments.robot_uids,
+    }
+    if arguments.max_control_steps is not None:
+        app_kwargs["max_control_steps"] = arguments.max_control_steps
     uvicorn.run(
-        create_app(
-            mock=arguments.mock,
-            task=arguments.task,
-            host=arguments.host,
-            sim_backend=arguments.sim_backend,
-            render_backend=arguments.render_backend,
-            robot_uids=arguments.robot_uids,
-        ),
+        create_app(**app_kwargs),
         host=arguments.host,
         port=arguments.port,
     )
