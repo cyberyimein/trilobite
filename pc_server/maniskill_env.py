@@ -1121,8 +1121,17 @@ class ManiSkillBackend:
                             net_mag = math.sqrt(sum(value * value for value in net_external))
                             r_ee = self._rpy_to_matrix(self.ee_rpy_deg)
                             residual_local = getattr(self, "_hold_finger_residual_local_n", None)
-                            if residual_local is None and net_mag < HOLD_ASSEMBLY_TARE_MAX_N:
-                                # R_ee^T @ net_external
+                            res_mag = (
+                                math.sqrt(sum(v * v for v in residual_local))
+                                if residual_local is not None
+                                else float("inf")
+                            )
+                            if (residual_local is None and net_mag < HOLD_ASSEMBLY_TARE_MAX_N) or (
+                                residual_local is not None and net_mag < res_mag
+                            ):
+                                # Latch settled grasp tare in tool-local frame (R_ee^T @ net_external),
+                                # and monotonically ratchet downward if lifting off a support surface
+                                # sheds an initial tabletop reaction force (never ratchets upward on contact).
                                 residual_local = tuple(
                                     sum(r_ee[row][col] * net_external[row] for row in range(3))
                                     for col in range(3)
@@ -1577,6 +1586,11 @@ class ManiSkillBackend:
         grasped = self._is_grasping()
         self.grasped = grasped
         self.grip_width_cm = self._read_grip_width_cm()
+        if grasped:
+            # Re-latch the gripper assembly tare on the settled post-close grasp
+            # rather than keeping an early mid-closing transient from step 1.
+            self._hold_finger_residual_local_n = None
+            self._refresh_robot_state()
         return self.grip_width_cm, grasped
 
     def _is_grasping(self) -> bool:

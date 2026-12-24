@@ -1280,6 +1280,21 @@ class GatewayBufferTests(unittest.TestCase):
         self.assertEqual(obs_bump["sensor"]["contactState"], "SOFT_TOUCH")
         self.assertEqual(obs_bump["sensor"]["contactDir"], "right")
 
+        # Lifting off a tabletop sheds any initial 4.4N table-contact tare via monotonic downward ratchet,
+        # while a subsequent 5N contact still immediately triggers SOFT_TOUCH.
+        backend._hold_finger_residual_local_n = None
+        robot.forces = [[0.0, 0.0, 0.0], [20.0, 2.2, 0.0], [-20.0, 2.2, 0.0]]  # 4.4N while pressed on table
+        backend.capture_observation()
+        robot.forces = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [-20.0, 0.0, 0.0]]  # lifted into free air (0N)
+        obs_lifted = backend.capture_observation()
+        self.assertAlmostEqual(backend.contact_force_n, 0.0, places=4)
+        self.assertEqual(obs_lifted["sensor"]["contactState"], "FREE")
+        robot.forces = [[0.0, 0.0, 0.0], [20.0, 0.0, 2.5], [-20.0, 0.0, 2.5]]  # real 5N touchdown on green cube
+        obs_touch = backend.capture_observation()
+        self.assertAlmostEqual(backend.contact_force_n, 5.0, places=4)
+        self.assertEqual(obs_touch["sensor"]["contactState"], "SOFT_TOUCH")
+        self.assertEqual(obs_touch["sensor"]["contactDir"], "bottom")
+
     def test_p1_realtime_final_idle_step_and_unevaluated_reset_guard(self):
         # P1-16: 1-step real_time clock must invoke on_control_step before sealing
         clock = SimulationClock(mode="real_time", control_hz=20.0, max_control_steps=1)
