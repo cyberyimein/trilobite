@@ -69,6 +69,22 @@ class MotionController:
             return (None, None)
         return calibration.measure_tcp_clearance(ee_pos_cm)
 
+    @staticmethod
+    def _resolve_calibration(observation: dict[str, Any], camera: str = "wrist") -> CameraCalibration:
+        cam = str(camera).lower()
+        if cam not in {"wrist", "base"}:
+            raise MotionError("invalid_arguments")
+        calibrations = observation.get("calibrations")
+        if isinstance(calibrations, dict):
+            cal = calibrations.get(cam)
+            if isinstance(cal, CameraCalibration):
+                return cal
+        if cam == "wrist":
+            cal = observation.get("calibration")
+            if isinstance(cal, CameraCalibration):
+                return cal
+        raise MotionError("calibration_missing")
+
     def deproject_pixel(
         self,
         u: float,
@@ -76,10 +92,10 @@ class MotionController:
         observation: dict[str, Any],
         current_tcp_cm: tuple[float, float, float] | None = None,
         max_observation_age_ms: float | None = None,
+        camera: str = "wrist",
     ) -> dict[str, Any]:
-        calibration = observation.get("calibration")
-        if not isinstance(calibration, CameraCalibration):
-            raise MotionError("calibration_missing")
+        cam = str(camera).lower()
+        calibration = self._resolve_calibration(observation, cam)
         if not calibration.valid_geometry():
             raise MotionError("calibration_missing")
         if not (0 <= float(u) < calibration.width and 0 <= float(v) < calibration.height):
@@ -128,9 +144,10 @@ class MotionController:
             current_tcp_cm = tuple(float(value) for value in sensor.get("eePosCm", (0.0, 0.0, 0.0)))
         tcp_z = float(current_tcp_cm[2])
         surface_z = float(base_point[2])
-        if surface_z >= tcp_z - SELF_OCCLUSION_MARGIN_CM:
+        if cam == "wrist" and surface_z >= tcp_z - SELF_OCCLUSION_MARGIN_CM:
             confidence = "self_occluded"
         return {
+            "camera": cam,
             "u": round(float(u), 1),
             "v": round(float(v), 1),
             "xCm": round(float(base_point[0]), 2),
@@ -149,6 +166,7 @@ class MotionController:
         current_tcp_cm: tuple[float, float, float] | None = None,
         grasp_offset_cm: tuple[float, float, float] | None = None,
         max_observation_age_ms: float | None = None,
+        camera: str = "wrist",
     ) -> tuple[float, float, float]:
         self.last_step_was_clamped = False
         self.last_measurement = None
@@ -158,6 +176,7 @@ class MotionController:
             observation,
             current_tcp_cm=current_tcp_cm,
             max_observation_age_ms=max_observation_age_ms,
+            camera=camera,
         )
         self.last_measurement = measurement
         if current_tcp_cm is None:
@@ -316,18 +335,31 @@ class MotionController:
                 if reflex.hold_state.value != "SLIP_COMPENSATING":
                     break
 
+        def parse_camera_and_pixel(raw_args: list[Any]) -> tuple[str, float, float]:
+            if len(raw_args) == 2:
+                u_val, v_val = validate_numbers(raw_args)
+                return ("wrist", u_val, v_val)
+            if len(raw_args) == 3 and isinstance(raw_args[0], str):
+                cam_name = raw_args[0].lower()
+                if cam_name not in {"wrist", "base"}:
+                    raise MotionError("invalid_arguments")
+                u_val, v_val = validate_numbers(raw_args[1:3])
+                return (cam_name, u_val, v_val)
+            raise MotionError("invalid_arguments")
+
         if operation == "measure_pixel":
-            if observation is None or len(args) != 2:
+            if observation is None:
                 raise MotionError("invalid_arguments")
-            pixel_values = validate_numbers(args[:2])
+            cam_name, u_val, v_val = parse_camera_and_pixel(args)
             max_age = max(self.max_observation_age_ms, PAUSED_MIN_VALIDITY_MS) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
             try:
                 measurement = self.deproject_pixel(
-                    pixel_values[0],
-                    pixel_values[1],
+                    u_val,
+                    v_val,
                     observation,
                     current_tcp_cm=current,
                     max_observation_age_ms=max_age,
+                    camera=cam_name,
                 )
                 return {"note": "MEASURED", "measurement": measurement, "_readOnly": True}
             except MotionError as error:
@@ -335,8 +367,9 @@ class MotionController:
                     return {
                         "note": "UNKNOWN",
                         "measurement": {
-                            "u": round(pixel_values[0], 1),
-                            "v": round(pixel_values[1], 1),
+                            "camera": cam_name,
+                            "u": round(u_val, 1),
+                            "v": round(v_val, 1),
                             "xCm": None,
                             "yCm": None,
                             "surfaceZCm": None,
@@ -350,10 +383,11 @@ class MotionController:
 
         measurement_payload: dict[str, Any] | None = None
         if operation == "align_pixel":
-            if observation is None or len(args) != 2:
+            if observation is None:
                 raise MotionError("calibration_missing")
+            cam_name, u_val, v_val = parse_camera_and_pixel(args)
             max_age = max(self.max_observation_age_ms, PAUSED_MIN_VALIDITY_MS) if getattr(getattr(backend, "clock", None), "mode", None) == "paused" else self.max_observation_age_ms
-            delta = self.align_pixel(float(args[0]), float(args[1]), observation, current, max_observation_age_ms=max_age)
+            delta = self.align_pixel(u_val, v_val, observation, current, max_observation_age_ms=max_age, camera=cam_name)
             measurement_payload = dict(self.last_measurement) if self.last_measurement is not None else None
             if self.last_step_was_clamped:
                 reflex.mark_step_clamped()

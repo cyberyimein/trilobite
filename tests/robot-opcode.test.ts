@@ -130,5 +130,20 @@ test('measure_pixel opcode validates 0..255 bounds and parses cleanly', () => {
   bad.flush()
   assert.equal(bad.actions.length, 0)
   assert.equal(bad.errors.length, 1)
+
+  const dual = new StreamingRobotOpcodeParser()
+  dual.feed('Measuring green cube from base camera.\nmeasure_pixel base 145 167\nalign_pixel base 145 167\n')
+  dual.flush()
+  assert.equal(dual.errors.length, 0)
+  assert.deepEqual(dual.actions, [
+    { op: 'measure_pixel', args: ['base', 145, 167] },
+    { op: 'align_pixel', args: ['base', 145, 167] },
+  ])
+
+  const badCam = new StreamingRobotOpcodeParser()
+  badCam.feed('measure_pixel side 100 100\n')
+  badCam.flush()
+  assert.equal(badCam.actions.length, 0)
+  assert.equal(badCam.errors.length, 1)
 })
 

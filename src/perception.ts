@@ -50,7 +50,7 @@ export function formatSensorPacket(frame: TelemetryFrame) {
   const m = sensor.lastMeasurement
   if (m && typeof m === 'object') {
     lines.push(
-      `LAST_MEASURE: pixel=(${value(m.u)},${value(m.v)}) pos=(${value(m.xCm)},${value(m.yCm)})cm surface_z=${value(m.surfaceZCm, 'cm')} tcp_z=${value(m.tcpZCm, 'cm')} vertical_gap=${value(m.verticalGapCm, 'cm')} conf=${value(m.confidence)}`,
+      `LAST_MEASURE: cam=${value(m.camera ?? 'wrist')} pixel=(${value(m.u)},${value(m.v)}) pos=(${value(m.xCm)},${value(m.yCm)})cm surface_z=${value(m.surfaceZCm, 'cm')} tcp_z=${value(m.tcpZCm, 'cm')} vertical_gap=${value(m.verticalGapCm, 'cm')} conf=${value(m.confidence)}`,
     )
   }
   const lastAction = sensor.lastAction

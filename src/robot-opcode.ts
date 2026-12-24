@@ -46,10 +46,18 @@ function parseAction(line: string): RobotOpcode | undefined {
   const name = parts[0]
   const a = parts.slice(1)
   const nums = () => a.map(numberArg)
-  if ((name === 'align_pixel' || name === 'measure_pixel') && a.length === 2) {
-    const values = nums()
-    if (bounded(values[0], 0, 255) && bounded(values[1], 0, 255)) {
-      return { op: name, args: values as number[] }
+  if (name === 'align_pixel' || name === 'measure_pixel') {
+    if (a.length === 2) {
+      const values = nums()
+      if (bounded(values[0], 0, 255) && bounded(values[1], 0, 255)) {
+        return { op: name, args: values as number[] }
+      }
+    } else if (a.length === 3 && (a[0] === 'wrist' || a[0] === 'base')) {
+      const u = numberArg(a[1])
+      const v = numberArg(a[2])
+      if (bounded(u, 0, 255) && bounded(v, 0, 255)) {
+        return { op: name, args: [a[0], u!, v!] }
+      }
     }
   }
   if ((name === 'move_delta' || name === 'move_ee') && (a.length === 3 || a.length === 4)) {

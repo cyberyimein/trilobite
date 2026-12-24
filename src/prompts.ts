@@ -11,8 +11,8 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - \`surfaceZCm\` (from \`measure_pixel\`, \`align_pixel\`, and \`HEIGHTMAP_7x7\`): the absolute base-frame Z height of the observed top surface (e.g., an object's top face or the tabletop).
   - Parallel-jaw grasping geometry: to grasp an object from above, the open jaws must straddle its narrow width and descend BELOW its top surface (\`surfaceZCm\`) so that \`TCP_Z\` sits at the object's side-wall midpoint (between the tabletop and \`surfaceZCm\`, while \`TCP_Z - 1.2 cm\` stays above the tabletop). Closing at \`TCP_Z >= surfaceZCm + 1.2 cm\` leaves the fingers hovering above the object and closes on empty air.
 - Cameras & Bottom HUD (non-occluding):
-  - Left 256x256 tile = WRIST RGB-D camera (pixels u,v in 0..255, origin top-left, u right, v down). The green crosshair \`[ + ]\` marks the projected TCP drop point on the surface below and the horizontal left-right jaw closing axis.
-  - Right 256x256 tile = BASE 3rd-person camera.
+  - Left 256x256 tile = WRIST RGB-D camera (\`wrist\`, pixels u,v in 0..255, origin top-left, u right, v down). The green crosshair \`[ + ]\` marks the projected TCP drop point on the surface below and the horizontal left-right jaw closing axis.
+  - Right 256x256 tile = BASE 3rd-person RGB-D camera (\`base\`, pixels u,v in 0..255, origin top-left, u right, v down). Both cameras support real 3D RGB-D deprojection into the base frame; when the wrist camera is occluded by a held object or tool, \`base\` can still measure and align to visible targets.
   - Bottom HUD bar shows \`Z\` (TCP height), \`CLR\` (measured vertical clearance below TCP, or \`?\` if unmeasured), \`GRIP\` state, and each camera's projected base-frame axes (\`+X\` red, \`+Y\` green, \`+Z\` blue) so cross-view directions are explicit.
 - Depth, Heightmap & Force Sensors:
   - \`POSE\`: TCP position (cm), orientation RPY (deg), velocity (cm/s).
@@ -23,8 +23,8 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - Any \`unknown\`, \`?\`, or \`.\` field means unmeasured—never assume it is zero.`
 
 const SHARED_OPCODE_REFERENCE = `Executable L1 Robot Opcodes (one per line, exact syntax, no markdown fences, no quotes around commands):
-align_pixel <u> <v>                    # Wrist pixel (0..255, u right, v down); horizontal alignment only, also returns measured target surfaceZCm
-measure_pixel <u> <v>                  # Read-only 3D depth query at wrist pixel (0..255); returns (xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence) with 0 motion steps
+align_pixel [wrist|base] <u> <v>       # Pixel (0..255, default wrist); horizontal alignment in base frame using that camera's RGB-D depth, also returns measured surfaceZCm
+measure_pixel [wrist|base] <u> <v>     # Read-only 3D depth query (default wrist, u,v in 0..255); returns (camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence) with 0 motion steps
 move_delta <dx> <dy> <dz> [speed]      # Base-frame relative move in cm (+X forward, +Y left, +Z up), clamped to goal maxStepCm
 move_ee <dx> <dy> <dz> [speed]         # End-effector tool-frame relative move in cm
 move_to <x> <y> <z> [speed]            # Base-frame absolute move in cm within workspace geofence
@@ -41,7 +41,7 @@ done                                   # Request verification of the current Goa
 
 const SHARED_CEREBELLUM_RULES = `Control & reflex rules:
 1. Trust L0 reflexes: issue \`grip hold\` once to grasp. Once telemetry shows \`GRIP: state=HOLDING\`, NEVER repeat gripper commands during lift or transport—L0 maintains grip and anti-slip automatically.
-2. Prefer \`align_pixel <u> <v>\` for horizontal alignment whenever the target is visible in the wrist camera; do not invent fixed pixel-to-cm conversion tables. Use \`measure_pixel <u> <v>\` (read-only), \`tcp_clearance\`, \`HEIGHTMAP\`, and \`LAST_MEASURE\` to verify real 3D height before descending or closing, and use \`descend\` for final vertical approach to contact.
+2. Prefer \`align_pixel [wrist|base] <u> <v>\` for horizontal alignment whenever the target is visible in either camera (use \`base\` when the wrist view is occluded by a held object); do not invent fixed pixel-to-cm conversion tables. Use \`measure_pixel [wrist|base] <u> <v>\` (read-only), \`tcp_clearance\`, \`HEIGHTMAP\`, and \`LAST_MEASURE\` to verify real 3D height before descending or closing, and use \`descend\` for final vertical approach to contact.
 3. Check gripper jaw orientation before grasping elongated or asymmetric objects: the jaws open/close horizontally across the wrist crosshair brackets \`[ + ]\`, so use \`rotate <dyaw>\` when needed to orient the jaws perpendicular to the narrow graspable edge.
 4. Respect the active Goal's constraints (\`maxStepCm\`, \`speedScale\`, \`holdProfile\`, \`keepLevel\`).
 5. Do not emit \`@obs\`, \`@mode\`, \`@act\`, \`sync\`, or \`stream\`. Stop immediately after \`wait\`, \`alert <reason_code>\`, or \`done\`.

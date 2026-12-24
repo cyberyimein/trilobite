@@ -247,3 +247,45 @@ class MotionFeedbackTests(unittest.TestCase):
             ts_dirs = set(re.findall(r"'([^']+)'", cd_match.group(1)))
             self.assertEqual(CONTACT_STATES, ts_states)
             self.assertEqual(CONTACT_DIRS, ts_dirs)
+
+    def test_dual_camera_base_measure_and_align(self) -> None:
+        from pc_server.action_executor import ActionExecutor
+
+        backend = MockSimBackend()
+        executor = ActionExecutor(backend)
+        ep = executor.reset("dual-cam", task="StackCube-v1")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 18.0)
+        backend.cube_b_pose_cm = (6.0, -4.0, 2.0)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 8.0, "speedScale": 1.0})
+        executor.heartbeat()
+        obs = executor.capture_observation()
+        base_cal = obs["calibrations"]["base"]
+        u, v = base_cal.project_base_point((6.0, -4.0, 4.0))
+
+        rcpt_m = executor.submit_opcode({
+            "episodeId": ep, "epoch": 1, "goalId": "g1", "batchId": "b1", "id": 1,
+            "observationId": obs["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "measure_pixel", "args": ["base", u, v],
+        })
+        self.assertEqual(rcpt_m["status"], "COMPLETED")
+        meas = rcpt_m["measurement"]
+        self.assertEqual(meas["camera"], "base")
+        self.assertAlmostEqual(meas["xCm"], 6.0, delta=0.25)
+        self.assertAlmostEqual(meas["yCm"], -4.0, delta=0.25)
+        self.assertAlmostEqual(meas["surfaceZCm"], 4.0, delta=0.25)
+
+        rcpt_a = executor.submit_opcode({
+            "episodeId": ep, "epoch": 1, "goalId": "g1", "batchId": "b2", "id": 2,
+            "observationId": obs["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "align_pixel", "args": ["base", u, v],
+        })
+        self.assertEqual(rcpt_a["status"], "COMPLETED")
+        self.assertAlmostEqual(backend.ee_pos_cm[0], 6.0, delta=0.35)
+        self.assertAlmostEqual(backend.ee_pos_cm[1], -4.0, delta=0.35)
+
+        rcpt_bad = executor.submit_opcode({
+            "episodeId": ep, "epoch": 1, "goalId": "g1", "batchId": "b3", "id": 3,
+            "observationId": obs["observationId"], "validForMs": 5000, "dependsOn": [],
+            "op": "measure_pixel", "args": ["side", u, v],
+        })
+        self.assertEqual(rcpt_bad["status"], "FAILED")

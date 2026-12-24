@@ -308,6 +308,36 @@ def scenario_7_collision_backoff_and_recovery() -> str:
         h.close()
 
 
+def scenario_8_base_camera_measure_and_align() -> str:
+    h = AcceptanceHarness("StackCube-v1")
+    try:
+        h.reset(seed=0)
+        h.sync_goal("s8-base", {"maxStepCm": 8.0, "speedScale": 0.6, "keepLevel": True})
+        obs = h.executor.capture_observation()
+        base_cal = obs.get("calibrations", {}).get("base")
+        assert base_cal is not None, "base camera calibration missing in ManiSkill observation"
+        cB = [float(x) * 100.0 for x in h.backend.env.unwrapped.cubeB.pose.p[0]]
+        top_pt = (cB[0], cB[1], cB[2] + 2.0)
+        u, v = base_cal.project_base_point(top_pt)
+        rcpt_m = h.op("measure_pixel", ["base", u, v])
+        meas = rcpt_m.get("measurement") or {}
+        assert meas.get("camera") == "base", f"expected camera=base, got {meas}"
+        meas_err = math.dist((meas["xCm"], meas["yCm"], meas["surfaceZCm"]), top_pt)
+        assert meas_err <= 0.8, f"base camera measure_pixel err={meas_err:.2f}cm meas={meas} truth={top_pt}"
+        # Align horizontally to cubeB using base camera (may need 2 clamped steps if > 8cm)
+        for _ in range(3):
+            obs = h.executor.capture_observation()
+            u, v = obs["calibrations"]["base"].project_base_point(top_pt)
+            h.op("align_pixel", ["base", u, v])
+            if math.hypot(h.backend.ee_pos_cm[0] - cB[0], h.backend.ee_pos_cm[1] - cB[1]) <= 0.6:
+                break
+        xy_err = math.hypot(h.backend.ee_pos_cm[0] - cB[0], h.backend.ee_pos_cm[1] - cB[1])
+        assert xy_err <= 0.8, f"base camera align_pixel xy_err={xy_err:.2f}cm"
+        return f"base measure_err={meas_err:.2f}cm align_xy_err={xy_err:.2f}cm"
+    finally:
+        h.close()
+
+
 def main() -> int:
     scenarios: list[tuple[str, Callable[[], str]]] = [
         ("S1_xyz_and_home", scenario_1_xyz_and_home),
@@ -317,6 +347,7 @@ def main() -> int:
         ("S5_holding_rotate_and_move", scenario_5_holding_rotate_and_move),
         ("S6_repeated_shuttle_drift", scenario_6_repeated_shuttle_drift),
         ("S7_collision_backoff_and_recovery", scenario_7_collision_backoff_and_recovery),
+        ("S8_base_camera_measure_and_align", scenario_8_base_camera_measure_and_align),
     ]
     passed = 0
     for name, fn in scenarios:

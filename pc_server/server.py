@@ -124,7 +124,7 @@ async def submit_opcode_nonblocking(executor: ActionExecutor, payload: dict[str,
 def _wire_observation(observation: dict[str, Any] | None, *, include_raw_cameras: bool = False) -> dict[str, Any] | None:
     if observation is None:
         return None
-    excluded = {"calibration"} if include_raw_cameras else {"calibration", "cameraData", "cameraViews"}
+    excluded = {"calibration", "calibrations"} if include_raw_cameras else {"calibration", "calibrations", "cameraData", "cameraViews"}
     result = {key: value for key, value in observation.items() if key not in excluded}
     def wire_value(value: Any) -> Any:
         if hasattr(value, "detach"):
@@ -329,7 +329,7 @@ def _mosaic_jpeg_b64(
                     _draw_base_axes_hud(hud, view_extrinsics[0], (tile_w - 26, tile_h + hud_h // 2), axis_len=13)
                 if len(images) >= 2:
                     hud.line((tile_w, tile_h, tile_w, tile_h + hud_h), fill=(70, 82, 96), width=1)
-                    hud.text((tile_w + 6, tile_h + 6), "BASE VIEW (3rd-person)", fill=(235, 245, 255))
+                    hud.text((tile_w + 6, tile_h + 6), "BASE | (u,v in 0..255)", fill=(235, 245, 255))
                     hud.text((tile_w + 6, tile_h + 24), "Base axes: +X:R +Y:G +Z:B", fill=(190, 210, 230))
                     if len(view_extrinsics) >= 2 and view_extrinsics[1] is not None:
                         _draw_base_axes_hud(hud, view_extrinsics[1], (tile_w * 2 - 26, tile_h + hud_h // 2), axis_len=13)

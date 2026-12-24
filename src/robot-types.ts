@@ -64,6 +64,7 @@ export type RobotAction = {
 
 export type Vec3 = [number, number, number]
 export type PixelMeasurement = {
+  camera?: 'wrist' | 'base'
   u: number
   v: number
   xCm: number | null
