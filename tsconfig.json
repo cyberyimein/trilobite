@@ -7,5 +7,5 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "tests"]
+  "include": ["src", "dashboard/server", "tests"]
 }

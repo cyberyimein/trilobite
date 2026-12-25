@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util'
 import { config } from './config/config.ts'
-import { DashboardServer } from './dashboard.ts'
+import { DashboardServer, spawnDashboardChild, type DashboardChildHandle } from '../dashboard/server/index.ts'
 import { OpenRouter, type Model } from './models/llm.ts'
 import { RuaAgent } from './runtime/rua-agent.ts'
 import { createMockRuaRunner, runRuaAblation, type AblationVariant } from './benchmark/rua-bench.ts'
@@ -130,14 +130,13 @@ if (command === 'rua') {
   const environmentTask = values.task?.[0] ?? config.maniskillTask
   const prompt = words.join(' ') || 'Pick up the object and place it in the target area.'
   if (!values.mock && !config.key) throw Error('Set LLM_API_KEY or use --mock')
-  let dashboard: DashboardServer | undefined
+  let dashboard: DashboardChildHandle | undefined
   if (values.ui) {
-    dashboard = new DashboardServer({ port })
-    const { url } = await dashboard.start()
-    console.log('Dashboard: ' + url)
+    dashboard = await spawnDashboardChild({ port })
+    if (dashboard) console.log('Dashboard: ' + dashboard.url)
   }
   const env = values.mock ? new MockRobotEnv() : new ManiSkillRobotEnv()
-  const trace = new Trace('rua', prompt, dashboard ? (event) => dashboard?.publish(event) : undefined)
+  const trace = new Trace('rua', prompt)
   const agent = new RuaAgent({
     env,
     brainModel: values.mock ? mockRuaBrainModel() : new OpenRouter(config.brain),

@@ -1,10 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DashboardServer, getRunDetail, isRobotRun, isValidRunId, listRuns } from '../src/dashboard.ts'
-import { Trace } from '../src/observability/trace.ts'
+import { DashboardServer, getRunDetail, isRobotRun, isValidRunId, listRuns } from '../dashboard/server/index.ts'
 
 function makeRunDir(root: string, id: string, lines: (object | string)[], frames: Record<number, Buffer> = {}) {
   const dir = join(root, id)
@@ -16,7 +15,7 @@ function makeRunDir(root: string, id: string, lines: (object | string)[], frames
   }
 }
 
-test('listRuns and getRunDetail filter to robot (rua) runs and parse completed, error, in-progress, and fallback runs', () => {
+test('listRuns and getRunDetail filter to robot (rua) runs and parse completed, error, in-progress, and fallback runs', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rua-dash-'))
   try {
     // Completed RUA run
@@ -73,7 +72,7 @@ test('listRuns and getRunDetail filter to robot (rua) runs and parse completed, 
       { t: 1, event: 'custom_only', detail: 'no mode field and non-rua id' },
     ])
 
-    const runs = listRuns(root)
+    const runs = await listRuns(root)
     assert.equal(runs.length, 3)
     assert.equal(runs[0].id, '2026-12-18T02-00-00.000Z_rua_Stack_cube')
     assert.equal(runs[1].id, '2026-12-18T01-00-00.000Z_rua_Pick_cube')
@@ -87,9 +86,9 @@ test('listRuns and getRunDetail filter to robot (rua) runs and parse completed, 
     assert.equal(runs[2].status, 'error')
 
     // Non-robot runs return null from getRunDetail
-    assert.equal(getRunDetail(root, '2026-12-18T03-00-00.000Z_mode1_Desktop_task'), null)
-    assert.equal(getRunDetail(root, '2026-12-18T03-30-00.000Z_mode2_Desktop_task'), null)
-    assert.equal(getRunDetail(root, '2026-12-18T04-00-00.000Z_unknown_Mystery'), null)
+    assert.equal(await getRunDetail(root, '2026-12-18T03-00-00.000Z_mode1_Desktop_task'), null)
+    assert.equal(await getRunDetail(root, '2026-12-18T03-30-00.000Z_mode2_Desktop_task'), null)
+    assert.equal(await getRunDetail(root, '2026-12-18T04-00-00.000Z_unknown_Mystery'), null)
 
     // Explicit mode takes precedence over runId
     assert.equal(isRobotRun('2026-12-18T01-00-00.000Z_rua_Fake', [{ t: 0, event: 'start', mode: 'mode1' }]), false)
@@ -97,7 +96,7 @@ test('listRuns and getRunDetail filter to robot (rua) runs and parse completed, 
     assert.equal(isRobotRun('unknown-id', [{ t: 0, event: 'ping' }]), false)
 
     // Detail + frames for RUA run
-    const detail = getRunDetail(root, runs[0].id)
+    const detail = await getRunDetail(root, runs[0].id)
     assert.ok(detail)
     assert.equal(detail.frames.length, 2)
     assert.equal(detail.frames[0].url, `/api/runs/${encodeURIComponent(runs[0].id)}/frames/1`)
@@ -106,21 +105,21 @@ test('listRuns and getRunDetail filter to robot (rua) runs and parse completed, 
   }
 })
 
-test('path traversal run IDs are strictly rejected', () => {
+test('path traversal run IDs are strictly rejected', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rua-trav-'))
   try {
     for (const bad of ['', '.', '..', '../secret', 'a/b', 'a\\b', 'foo..bar', 'abc\0def']) {
       assert.equal(isValidRunId(bad), false, `expected invalid: ${JSON.stringify(bad)}`)
-      assert.throws(() => getRunDetail(root, bad), /Invalid run id/)
+      await assert.rejects(() => getRunDetail(root, bad), /Invalid run id/)
     }
     assert.equal(isValidRunId('2026-12-18T02-00-00.000Z_rua_Task'), true)
-    assert.equal(getRunDetail(root, '2026-12-18T02-00-00.000Z_rua_Missing'), null)
+    assert.equal(await getRunDetail(root, '2026-12-18T02-00-00.000Z_rua_Missing'), null)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('DashboardServer HTTP routes, robot-only filtering, error handling, and live SSE with Trace', async () => {
+test('DashboardServer HTTP routes, robot-only filtering, error handling, and read-only SSE notifications', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rua-http-'))
   const runId = '2026-12-18T03-00-00.000Z_rua_Test_HTTP'
   const desktopRunId = '2026-12-18T03-10-00.000Z_mode1_Ignored_Desktop'
@@ -142,18 +141,22 @@ test('DashboardServer HTTP routes, robot-only filtering, error handling, and liv
     { 1: fakeJpeg },
   )
 
-  const server = new DashboardServer({ port: 0, runsDir: root, heartbeatMs: 60000 })
+  const server = new DashboardServer({ port: 0, runsDir: root, heartbeatMs: 60000, watchDebounceMs: 30, resyncIntervalMs: 5000 })
   const { url, port } = await server.start()
   assert.ok(port > 0)
 
   try {
-    // GET /
+    // GET / and /favicon.svg
     const htmlRes = await fetch(url + '/')
     assert.equal(htmlRes.status, 200)
     assert.match(htmlRes.headers.get('content-type') ?? '', /text\/html/)
     const html = await htmlRes.text()
     assert.match(html, /RUA/)
     assert.match(html, /Telemetry Console/)
+
+    const iconRes = await fetch(url + '/favicon.svg')
+    assert.equal(iconRes.status, 200)
+    assert.match(iconRes.headers.get('content-type') ?? '', /image\/svg\+xml/)
 
     // GET /api/runs lists only RUA run
     const runsRes = await fetch(url + '/api/runs')
@@ -178,17 +181,18 @@ test('DashboardServer HTTP routes, robot-only filtering, error handling, and liv
     assert.deepEqual(Buffer.from(await frameRes.arrayBuffer()), fakeJpeg)
     assert.equal((await fetch(`${url}/api/runs/${encodeURIComponent(desktopRunId)}/frames/1`)).status, 404)
 
-    // 400 and 404 cases
+    // 400, 404, 405 cases (strictly read-only)
     assert.equal((await fetch(`${url}/api/runs/..%2Fsecret`)).status, 400)
     assert.equal((await fetch(`${url}/api/runs/does-not-exist`)).status, 404)
     assert.equal((await fetch(`${url}/api/runs/${encodeURIComponent(runId)}/frames/0`)).status, 400)
     assert.equal((await fetch(`${url}/api/runs/${encodeURIComponent(runId)}/frames/abc`)).status, 400)
     assert.equal((await fetch(`${url}/api/runs/${encodeURIComponent(runId)}/frames/99`)).status, 404)
     assert.equal((await fetch(`${url}/api/runs`, { method: 'POST' })).status, 405)
+    assert.equal((await fetch(`${url}/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' })).status, 405)
 
-    // SSE /api/live receiving live Trace events
+    // SSE /api/events receives coalesced runs_changed notification when trace file updates
     const ac = new AbortController()
-    const sseRes = await fetch(url + '/api/live', { signal: ac.signal })
+    const sseRes = await fetch(url + '/api/events', { signal: ac.signal })
     assert.equal(sseRes.status, 200)
     assert.match(sseRes.headers.get('content-type') ?? '', /text\/event-stream/)
     const reader = sseRes.body!.getReader()
@@ -197,16 +201,14 @@ test('DashboardServer HTTP routes, robot-only filtering, error handling, and liv
     const firstChunk = await reader.read()
     assert.match(decoder.decode(firstChunk.value), /: connected/)
 
-    const trace = new Trace(undefined, '', (record) => server.publish(record))
-    trace.event('custom_ping', { hello: 'world' })
+    appendFileSync(join(root, runId, 'trace.jsonl'), JSON.stringify({ t: 40, event: 'ping' }) + '\n')
 
     const secondChunk = await reader.read()
     const payload = decoder.decode(secondChunk.value)
     assert.match(payload, /^data: /)
-    const parsed = JSON.parse(payload.replace(/^data: /, '').trim())
-    assert.equal(parsed.event, 'custom_ping')
-    assert.equal(parsed.hello, 'world')
-    assert.equal(typeof parsed.t, 'number')
+    const parsed = JSON.parse(payload.replace(/^data: /, '').trim()) as { type: string; runIds: string[] }
+    assert.equal(parsed.type, 'runs_changed')
+    assert.ok(Array.isArray(parsed.runIds) && parsed.runIds.length >= 1)
 
     ac.abort()
     await reader.cancel().catch(() => {})

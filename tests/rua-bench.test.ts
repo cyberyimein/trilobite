@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { Brain } from '../src/brain/agent.ts'
-import { getRunDetail } from '../src/dashboard.ts'
+import { getRunDetail } from '../dashboard/server/index.ts'
 import { runRuaAblation, type AblationConfig, type AblationVariant } from '../src/benchmark/rua-bench.ts'
 import { RuaAgent } from '../src/runtime/rua-agent.ts'
 import { MockRobotEnv } from '../src/transport/robot-env.ts'
@@ -107,7 +107,7 @@ test('Brain image usage counts only image parts in the final request', async () 
   assert.ok(trace.robotSummary().brain.images < 24)
 })
 
-test('getRunDetail extracts persisted Rua lanes, sensor samples, and robot summary', () => {
+test('getRunDetail extracts persisted Rua lanes, sensor samples, and robot summary', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rua-detail-'))
   const id = '2026-12-23T01-00-00.000Z_rua_PickCube'
   const runDir = join(root, id)
@@ -137,7 +137,7 @@ test('getRunDetail extracts persisted Rua lanes, sensor samples, and robot summa
   ]
   writeFileSync(join(runDir, 'trace.jsonl'), events.map((event) => JSON.stringify(event)).join('\n') + '\n')
 
-  const detail = getRunDetail(root, id)
+  const detail = await getRunDetail(root, id)
   assert.ok(detail)
   assert.equal(detail.tracks.brain.length, 1)
   assert.equal(detail.tracks.brain[0].ttftMs, 20)
