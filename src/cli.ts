@@ -129,17 +129,44 @@ if (command === 'dashboard') {
 }
 
 if (command === 'rua-dual') {
+  const environmentTask = values.task?.[0] ?? 'TwoRobotStackCube-v1'
   const prompt = words.join(' ') || 'Use the right arm to place the green cube on the target region, then use the left arm to stack the blue cube on top of the green cube.'
   if (!config.key) throw Error('Set LLM_API_KEY in .env')
+  let dashboard: DashboardChildHandle | undefined
+  if (values.ui) {
+    dashboard = await spawnDashboardChild({ port })
+    if (dashboard) console.log('Dashboard: ' + dashboard.url)
+  }
+  const trace = new Trace('rua', prompt)
   const env = new HttpDualArmEnvAdapter(config.maniskillUrl)
   const agent = new DualArmAgent({
     env,
     brainModel: new OpenRouter(config.brain),
     cerebellumModel: new OpenRouter(config.cerebellum),
+    trace,
   })
-  const result = await agent.run(prompt, 0)
-  console.log(JSON.stringify(result))
-  process.exit(result.status === 'done' ? 0 : 1)
+  try {
+    const result = await agent.run(prompt, 0)
+    const summary = {
+      runId: trace.id,
+      task: prompt,
+      environmentTask,
+      result,
+      ...(result.evaluation && { evaluation: result.evaluation }),
+      ...trace.summary(),
+    }
+    trace.event('summary', summary)
+    console.log(JSON.stringify(summary))
+    if (result.status === 'failed') process.exitCode = 1
+  } catch (error) {
+    const failure = { runId: trace.id, task: prompt, environmentTask, error: String(error), ...trace.summary() }
+    trace.event('error', failure)
+    console.error(JSON.stringify(failure))
+    process.exitCode = 1
+  } finally {
+    await dashboard?.close()
+  }
+  process.exit(process.exitCode ?? 0)
 }
 
 if (command === 'rua') {

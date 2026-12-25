@@ -8,6 +8,7 @@
 
 import { Cerebellum, type CerebellumTurn } from '../cerebellum/agent.ts'
 import type { Model } from '../models/llm.ts'
+import type { Trace } from '../observability/trace.ts'
 import type {
   DualArmAction,
   DualArmGoal,
@@ -84,6 +85,7 @@ export type DualArmCoordinatorOptions = {
   env: DualArmEnvAdapter
   cerebellumModel: Model
   maxTurnsPerGoal?: number
+  trace?: Trace
 }
 
 export function formatArmWorldView(snapshot: WorldSnapshot, selfArm: DualArmId): string {
@@ -145,6 +147,7 @@ export class DualArmCoordinator {
   private readonly env: DualArmEnvAdapter
   private readonly cerebellums: Record<DualArmId, Cerebellum>
   private readonly maxTurnsPerGoal: number
+  private readonly trace?: Trace
   private nextActionId = 1
   private goalSeq = 0
   private completedGoals = new Set<string>()
@@ -153,6 +156,7 @@ export class DualArmCoordinator {
   constructor(options: DualArmCoordinatorOptions) {
     this.episodeId = options.episodeId
     this.env = options.env
+    this.trace = options.trace
     // Both Cerebellums load the exact same role config & prompts with isolated conversation state
     this.cerebellums = {
       left: new Cerebellum(options.cerebellumModel),
@@ -233,11 +237,33 @@ export class DualArmCoordinator {
           },
         }
         const sharedContextText = formatArmWorldView(snapshot, armId)
+        if (armState.mosaicJpegB64) {
+          this.trace?.frame(
+            { jpeg: Buffer.from(armState.mosaicJpegB64, 'base64') },
+            `[${armId.toUpperCase()} CEREBELLUM · ${nextGoal.goalId} · rev=${snapshot.worldRevision}] ${nextGoal.objective}`,
+          )
+        }
+        this.trace?.robotSensor({
+          observationId: frame.observationId,
+          captureMonoMs: frame.captureMonoMs,
+          physicsStep: frame.physicsStep,
+          holdState: armState.grasped ? 'HOLDING' : 'OPEN',
+          contactState: armState.contactForceN > 1 ? 'TOUCH' : 'FREE',
+          zCm: armState.tcpWorldCm[2],
+          locked: snapshot.worldLocked || armState.locked,
+        })
         const goalView: DualArmGoal = {
           ...nextGoal,
           objective: `${nextGoal.objective}\n${sharedContextText}`,
         }
-        const turn: CerebellumTurn = await cerebellum.run(goalView, frame)
+        const turn: CerebellumTurn = this.trace
+          ? await this.trace.inferLayer('cerebellum', () => cerebellum.run(goalView, frame), {
+              images: armState.mosaicJpegB64 ? 1 : 0,
+            })
+          : await cerebellum.run(goalView, frame)
+        if (turn.observation) {
+          this.trace?.event('cerebellum_observation', { armId, goalId: nextGoal.goalId, observation: turn.observation })
+        }
 
         for (const act of turn.actions) {
           const action: DualArmAction = {
@@ -255,6 +281,22 @@ export class DualArmCoordinator {
             args: act.args,
           }
           const receipt = await this.env.submitOpcode(action)
+          this.trace?.robotAction({
+            id: action.id,
+            op: `[${armId}] ${action.op} ${action.args.join(' ')}`.trim(),
+            status: receipt.status,
+            staleRejected: receipt.status === 'STALE',
+          })
+          this.trace?.event('dual_arm_action', {
+            armId,
+            goalId: nextGoal.goalId,
+            op: action.op,
+            args: action.args,
+            status: receipt.status,
+            note: receipt.note,
+            worldRevision: receipt.worldRevision,
+            physicsStep: receipt.physicsStep,
+          })
           // Strict correlation: reject cross-arm or stale receipt before updating arm state
           if (
             receipt.episodeId !== this.episodeId ||
@@ -337,6 +379,7 @@ export class DualArmAgent {
   private readonly cerebellumModel: Model
   private readonly maxWakes: number
   private readonly maxTurnsPerGoal: number
+  private readonly trace?: Trace
 
   constructor(options: {
     env: DualArmEnvAdapter
@@ -344,12 +387,14 @@ export class DualArmAgent {
     cerebellumModel: Model
     maxWakes?: number
     maxTurnsPerGoal?: number
+    trace?: Trace
   }) {
     this.env = options.env
     this.brainModel = options.brainModel
     this.cerebellumModel = options.cerebellumModel
     this.maxWakes = options.maxWakes ?? 6
     this.maxTurnsPerGoal = options.maxTurnsPerGoal ?? 12
+    this.trace = options.trace
   }
 
   async run(taskPrompt: string, seed = 0): Promise<DualArmAgentResult> {
@@ -362,6 +407,7 @@ export class DualArmAgent {
       env: this.env,
       cerebellumModel: this.cerebellumModel,
       maxTurnsPerGoal: this.maxTurnsPerGoal,
+      trace: this.trace,
     })
 
     const completedAll: string[] = []
@@ -370,6 +416,12 @@ export class DualArmAgent {
 
     for (let wake = 1; wake <= this.maxWakes; wake++) {
       snapshot = await this.env.captureWorldSnapshot()
+      if (snapshot.brainTriViewJpegB64) {
+        this.trace?.frame(
+          { jpeg: Buffer.from(snapshot.brainTriViewJpegB64, 'base64') },
+          `[BRAIN WAKE #${wake} · rev=${snapshot.worldRevision}] left=${JSON.stringify(snapshot.arms.left.tcpWorldCm)} right=${JSON.stringify(snapshot.arms.right.tcpWorldCm)}`,
+        )
+      }
       const userParts: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> = [
         {
           type: 'text',
@@ -387,15 +439,30 @@ export class DualArmAgent {
           image_url: { url: `data:image/jpeg;base64,${snapshot.brainTriViewJpegB64}` },
         })
       }
-      const reply = await this.brainModel.chat(
-        [
-          { role: 'system', content: DUAL_ARM_BRAIN_SYSTEM },
-          { role: 'user', content: userParts },
-        ],
-        [],
-        AbortSignal.timeout(60_000),
-      )
+      const reply = this.trace
+        ? await this.trace.inferLayer(
+            'brain',
+            () =>
+              this.brainModel.chat(
+                [
+                  { role: 'system', content: DUAL_ARM_BRAIN_SYSTEM },
+                  { role: 'user', content: userParts },
+                ],
+                [],
+                AbortSignal.timeout(60_000),
+              ),
+            { images: snapshot.brainTriViewJpegB64 ? 1 : 0 },
+          )
+        : await this.brainModel.chat(
+            [
+              { role: 'system', content: DUAL_ARM_BRAIN_SYSTEM },
+              { role: 'user', content: userParts },
+            ],
+            [],
+            AbortSignal.timeout(60_000),
+          )
       const parsed = extractJsonObject(reply.content ?? '')
+      this.trace?.event('brain_plan', { wake, diagnosis: parsed?.diagnosis, queueOp: parsed?.queue_op, goalsCount: Array.isArray(parsed?.goals) ? parsed.goals.length : 0 })
       if (!parsed) {
         lastReason = 'invalid_brain_json'
         continue
