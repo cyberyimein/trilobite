@@ -19,6 +19,9 @@ HOME_TARGET_CM: tuple[float, float, float] = (0.0, 0.0, 20.0)
 POSITION_REACHED_TOL_CM: float = 0.35
 POSITION_SETTLE_TOL_CM: float = 0.15
 VELOCITY_SETTLE_TOL_CM_S: float = 2.5
+# Per-step displacement floor below which a stationary arm inside POSITION_REACHED_TOL_CM
+# is treated as settled in static equilibrium.
+SETTLE_STATIC_PROGRESS_TOL_CM: float = 0.02
 MAX_TRANSLATION_SETTLE_STEPS: int = 10
 
 # Rotation settling & completion tolerances (degrees)

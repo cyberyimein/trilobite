@@ -25,6 +25,7 @@ from ..config.motion import (
     POSITION_SETTLE_TOL_CM,
     ROTATION_REACHED_TOL_DEG,
     ROTATION_SETTLE_TOL_DEG,
+    SETTLE_STATIC_PROGRESS_TOL_CM,
     TOUCH_GUARD_HOLD_SPEED_SCALE,
     TOUCH_GUARD_LOW_SPEED_SCALE,
     TOUCH_GUARD_MAX_STEP_CM,
@@ -750,7 +751,7 @@ class MotionController:
                         if isinstance(post_vel, (tuple, list)) and len(post_vel) >= 3
                         else 0.0
                     )
-                    if post_vel_mag <= VELOCITY_SETTLE_TOL_CM_S and abs(step_act_cm) < 0.02:
+                    if post_vel_mag <= VELOCITY_SETTLE_TOL_CM_S and abs(step_act_cm) < SETTLE_STATIC_PROGRESS_TOL_CM:
                         break
                 else:
                     reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)

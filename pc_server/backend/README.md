@@ -1,8 +1,10 @@
 # PC Backend & Clock (`pc_server/backend/`)
 
 ## 1. Responsibilities & Entry Points
-- **Simulation backends & camera calibration** (`SimBackend`, `MockSimBackend`, `ManiSkillSimBackend`, `CameraCalibration` in [maniskill.py](maniskill.py)).
+- **Camera calibration & depth projection** (`CameraCalibration`, `depth_pixel_to_cm` in [calibration.py](calibration.py)).
 - **Simulation clock & step accounting** (`SimulationClock` in [clock.py](clock.py)).
+- **Backend protocol & offline mock** (`SimBackend`, `MockSimBackend` in [mock.py](mock.py)).
+- **ManiSkill3 adapter** (`ManiSkillBackend` in [maniskill.py](maniskill.py); deferred ManiSkill imports, re-exporting calibration & mock symbols for backwards compatibility).
 - Thin compatibility re-exports remain at `pc_server/maniskill_env.py` and `pc_server/simulation_clock.py`.
 
 ## 2. Inputs, Outputs & Units
@@ -20,7 +22,7 @@
 - Backend calibration & stepping parameters live in `pc_server/config/`.
 
 ## 6. Error Handling
-- Out-of-bounds pixels return `None` from calibrated depth samplers; missing ManiSkill dependencies fail cleanly when instantiating `ManiSkillSimBackend` while keeping `MockSimBackend` offline-usable.
+- Out-of-bounds pixels return `None` from calibrated depth samplers; missing ManiSkill dependencies fail cleanly when instantiating `ManiSkillBackend` while keeping `MockSimBackend` offline-usable.
 
 ## 7. Disabling & Scope
 - **Required module** for execution backend and clock domains (cannot be disabled).
