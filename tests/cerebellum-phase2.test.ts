@@ -619,3 +619,38 @@ test('stationary INSPECT goal with successChecks advances on done and escalates 
   assert.deepEqual(escalations, ['no_action'])
   schedulerFail.stop()
 })
+
+test('pre-satisfied HOLDING successCheck does not auto-advance on measure_pixel or partial move without explicit done', async () => {
+  const env = new MockRobotEnv()
+  const reset = await env.reset()
+  // Put MockRobotEnv into HOLDING state before starting the TRANSPORT/orient goal
+  env.setHoldState('HOLDING')
+  const orientGoal: Goal = {
+    ...makeGoal('G-orient', [{ field: 'holdState', op: 'eq', value: 'HOLDING' }]),
+    kind: 'TRANSPORT',
+    objective: 'Reorient the held peg vertically.',
+  }
+  const goals = new GoalQueue(reset.episodeId)
+  goals.replaceAll([orientGoal], 1)
+  goals.markGoalAck(await env.syncGoal(orientGoal, goals.goalSeq))
+  const submittedOps: string[] = []
+  let completedAtOpCount = -1
+  const scheduler = new DecisionScheduler({
+    goals,
+    perception: new PerceptionRouter('sensors'),
+    cerebellum: new Cerebellum(new ScriptModel([
+      'In the base view, the peg appears horizontal.\nmeasure_pixel base 128 128\n',
+      'In the base view, the peg still appears horizontal.\nmove_delta 0 0 1\n',
+      'In the base view, the peg now appears vertical after reorientation.\norient 90 0 90\ndone\n',
+    ])),
+    env,
+    onActionCompleted: (action) => { submittedOps.push(action.op) },
+    onPlanCompleted: () => { completedAtOpCount = submittedOps.length },
+  })
+  await scheduler.onTelemetry(env.latestTelemetry!)
+  await scheduler.idle()
+  assert.deepEqual(submittedOps, ['measure_pixel', 'move_delta', 'orient'])
+  assert.equal(completedAtOpCount, 3, 'must only complete after orient + explicit done, not after measure_pixel or partial move_delta')
+  assert.equal(goals.activeGoal, undefined)
+  scheduler.stop()
+})

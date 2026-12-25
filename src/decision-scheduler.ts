@@ -38,6 +38,8 @@ export class DecisionScheduler {
   private activeBatchId?: string
   private pendingVisualDone = false
   private pendingVisualGoalId?: string
+  private goalInitialChecksPassed?: boolean
+  private goalCheckedDoneRequested = false
   private lastMeasurement?: PixelMeasurement
   private recentGoalRegions: Array<{ epoch: number; goalId: string; region: import('./robot-types.ts').RegionMeasurement }> = []
   private lastVisualVerificationObservationId?: number
@@ -366,6 +368,14 @@ export class DecisionScheduler {
     }
     if (this.handleEmptyGrip(goal, frame)) return
 
+    if (this.goalInitialChecksPassed === undefined) {
+      if (goal.successChecks?.length) {
+        const initialCheck = evaluateSuccessChecks(goal.successChecks, frame.sensor)
+        this.goalInitialChecksPassed = initialCheck.valid && initialCheck.passed
+      } else {
+        this.goalInitialChecksPassed = false
+      }
+    }
     const capturedEpoch = queue.epoch
     const capturedGoalId = goal.goalId
     const capturedGeneration = this.dispatchGeneration
@@ -553,6 +563,9 @@ export class DecisionScheduler {
     }
     const visualOnlyDone = turn.control === 'done' && !goal.successChecks?.length
     const checkedStationaryDone = turn.control === 'done' && !turn.actions.length && Boolean(goal.successChecks?.length)
+    if (turn.control === 'done' && Boolean(goal.successChecks?.length)) {
+      this.goalCheckedDoneRequested = true
+    }
     if (turn.noAction) this.recordNoAction()
     else if (!checkedStationaryDone) this.noActionStreak = 0
     if (visualOnlyDone) {
@@ -608,6 +621,8 @@ export class DecisionScheduler {
 
   private canVerify(goal: Goal, frame: TelemetryFrame) {
     if (!goal.successChecks?.length || !this.lastReceipt || !this.lastAction || !this.lastActionFrame) return false
+    if (this.lastAction.op === 'measure_pixel' && !this.goalCheckedDoneRequested) return false
+    if (this.goalInitialChecksPassed && !this.goalCheckedDoneRequested) return false
     if (
       this.lastReceipt.status !== 'COMPLETED' ||
       this.lastReceipt.episodeId !== frame.episodeId ||
@@ -649,6 +664,8 @@ export class DecisionScheduler {
     if (receipt && !this.visualReceiptFrameMatches(receipt, frame)) return
     this.pendingVisualDone = false
     this.pendingVisualGoalId = undefined
+    this.goalInitialChecksPassed = undefined
+    this.goalCheckedDoneRequested = false
     this.lastVisualVerificationObservationId = frame.observationId
     if (this.options.onVisualVerify) this.options.onVisualVerify(goal, frame, receipt)
     else this.escalate('visual_verification_required', 'The visual-only Goal requested verification.')
@@ -703,6 +720,8 @@ export class DecisionScheduler {
     this.lastMeasurement = undefined
     this.pendingVisualDone = false
     this.pendingVisualGoalId = undefined
+    this.goalInitialChecksPassed = undefined
+    this.goalCheckedDoneRequested = false
     this.lastVisualVerificationObservationId = undefined
     this.p1Escalated = false
     this.waitingObservationId = undefined
