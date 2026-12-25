@@ -583,6 +583,9 @@ class ExploreSessionManager:
                 **({"surfaceId": ref["surfaceId"]} if "surfaceId" in ref else {}),
                 "posCm": [ref["xCm"], ref["yCm"], ref["surfaceZCm"]],
                 "confidence": ref.get("confidence", "unknown"),
+                **({"coverage": ref["coverage"]} if ref.get("coverage") is not None else {}),
+                **({"planeResidualCm": ref["planeResidualCm"]} if ref.get("planeResidualCm") is not None else {}),
+                **({"zRangeCm": ref["zRangeCm"]} if ref.get("zRangeCm") is not None else {}),
                 "observationId": ref.get("observationId"),
             })
 

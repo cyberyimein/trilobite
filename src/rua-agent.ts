@@ -70,6 +70,8 @@ export class RuaAgent {
   private brainValidationFailures = 0
   private consecutiveBaseDepthViews = 0
   private consecutiveMotionPreviews = 0
+  private consecutiveExplores = 0
+  private exploreSoftWarningPending = false
   private lookaheadRequestedForGoalId?: string
   private wakes = 0
   private done = false
@@ -124,6 +126,8 @@ export class RuaAgent {
     this.brainValidationFailures = 0
     this.consecutiveBaseDepthViews = 0
     this.consecutiveMotionPreviews = 0
+    this.consecutiveExplores = 0
+    this.exploreSoftWarningPending = false
 
     const terminal = new Promise<RuaResult>((resolve) => {
       this.finish = resolve
@@ -604,9 +608,36 @@ export class RuaAgent {
     this.consecutiveMotionPreviews = 0
     if (turn.plan.queue_op === 'EXPLORE') {
       this.brain.commitTurn(turn.rawText, turn.factsPatch)
+      if (this.consecutiveExplores >= 2 && !this.exploreSoftWarningPending) {
+        this.exploreSoftWarningPending = true
+        this.traceEvent('explore_soft_warning', {
+          consecutiveExplores: this.consecutiveExplores,
+          wakeGeneration: context.wakeGeneration,
+        })
+        const follow = await this.buildWakeBundle(
+          [
+            {
+              code: 'EXPLORE_CONFIRM_NEEDED',
+              priority: 'P2',
+              detail:
+                `You have already run ${this.consecutiveExplores} consecutive EXPLORE rounds without moving via a Goal (EXPLORE always returns to the starting pose). ` +
+                'Consider VIEW_BASE_DEPTH or an APPROACH Goal to change viewpoint permanently; if you still confirm another EXPLORE is needed, output queue_op: "EXPLORE" again.',
+            },
+          ],
+          context.signal,
+        )
+        if (context.isCurrent() && !this.terminalStarted) {
+          await this.handleBrainWake(follow, context)
+        }
+        return
+      }
+      this.exploreSoftWarningPending = false
+      this.consecutiveExplores++
       await this.runExploreSession(turn.plan.explore_objective ?? turn.plan.diagnosis, context)
       return
     }
+    this.consecutiveExplores = 0
+    this.exploreSoftWarningPending = false
     if (turn.plan.queue_op === 'TASK_DONE') {
       const terminal = this.beginTerminal('task_done')
       if (!terminal.claimed) {
@@ -769,15 +800,15 @@ export class RuaAgent {
     const collectedActions: Array<Record<string, unknown>> = []
     let endReason = 'evidence_collected'
 
-    for (let step = 0; step < 8; step++) {
+    for (let step = 0; step < 12; step++) {
       if (this.terminalStarted || !context.isCurrent()) {
         endReason = 'interrupted'
         break
       }
       const prompt = [
-        `EXPLORE session ${sessionId} (step ${step + 1}/8, native 512x512 HD, pixels u,v in 0..511 per tile).`,
+        `EXPLORE session ${sessionId} (step ${step + 1}/12, native 512x512 HD, pixels u,v in 0..511 per tile).`,
         `Objective: ${objective}`,
-        `Current observationId=${currentObsId}, pose=${JSON.stringify(currentObs?.sensor?.eePosCm)}, rpy=${JSON.stringify(currentObs?.sensor?.eeRpyDeg)}`,
+        `Current observationId=${currentObsId}, pose=${JSON.stringify(currentObs?.sensor?.eePosCm)}, rpy=${JSON.stringify(currentObs?.sensor?.eeRpyDeg)}, tcpSurfaceZCm=${JSON.stringify(currentObs?.sensor?.tcpSurfaceZCm ?? 'unknown')}, tcpClearanceCm=${JSON.stringify(currentObs?.sensor?.tcpClearanceCm ?? 'unknown')}`,
         collectedMeasurements.length ? `Measurements so far: ${JSON.stringify(collectedMeasurements.slice(-6))}` : '',
         collectedActions.length ? `Last action: ${JSON.stringify(collectedActions.at(-1))}` : '',
         `For a patch use measure_pixel args [camera,u,v,sidePx] with integer side ${REGION_MIN_SIDE_PX}..${REGION_MAX_SIDE_PX}. Each surface has its own measurementId. Validate identity before use.`,

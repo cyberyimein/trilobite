@@ -1406,11 +1406,27 @@ class ActionExecutor:
             if region:
                 region["captureMonoMs"] = obs["captureMonoMs"]
                 region["actionId"] = int(action_id)
+                unknown_frac = float(region.get("unknownFraction", 1.0))
                 for surface in region["surfaces"]:
                     x, y, z = surface["posCm"]
+                    cov = float(surface.get("coverage", 0.0))
+                    rms = surface.get("planeResidualCm")
+                    if cov >= 0.5 and unknown_frac <= 0.1 and (rms is None or float(rms) <= 0.25):
+                        reg_conf = "high"
+                    elif cov >= 0.25 and unknown_frac <= 0.25:
+                        reg_conf = "medium"
+                    else:
+                        reg_conf = "low"
                     surface["measurementId"] = self.explore.register_measurement({
-                        "camera": region["camera"], "surfaceId": surface["id"],
-                        "xCm": x, "yCm": y, "surfaceZCm": z,
+                        "camera": region["camera"],
+                        "surfaceId": surface["id"],
+                        "xCm": x,
+                        "yCm": y,
+                        "surfaceZCm": z,
+                        "confidence": reg_conf,
+                        "coverage": surface.get("coverage"),
+                        "planeResidualCm": rms,
+                        "zRangeCm": surface.get("zRangeCm"),
                     }, observation_id)
 
             actual_delta = [round(cur_pos[i] - prev_pos[i], 3) for i in range(3)]

@@ -197,6 +197,11 @@ def measure_region(obs, cal, camera, u, v, side, mask=None):
         points = [point_at(cal, *p, depths[p]) for p in group]
         angle, axis3d, inclination_deg, z_range, normal, rms = _shape(points)
         xyz = point_at(cal, *sample, depths[sample])
+        if normal is not None:
+            cam_origin = (cal.T_base_cam[0][3], cal.T_base_cam[1][3], cal.T_base_cam[2][3])
+            view_vec = (cam_origin[0] - xyz[0], cam_origin[1] - xyz[1], cam_origin[2] - xyz[2])
+            if sum(a * b for a, b in zip(normal, view_vec)) < 0.0:
+                normal = [round(-val, 5) for val in normal]
         surfaces.append(
             {
                 "id": sid,

@@ -251,6 +251,39 @@ class MotionPreviewTests(unittest.TestCase):
         self.assertTrue(end["ok"])
         self.assertEqual(end["returnResult"], "VERIFIED")
 
+    def test_explore_region_measurement_records_real_confidence_and_camera_facing_normal(self):
+        executor = ActionExecutor(self.backend)
+        ep = executor.reset("ep-exp-reg")["episodeId"]
+        start = executor.explore_start("req-reg", ep, 1, "G1", "Measure region confidence", True)
+        self.assertTrue(start["ok"])
+        sid = start["sessionId"]
+        obs_id = start["startObservationId"]
+
+        ack = executor.explore_action(sid, ep, 1, 1, obs_id, "measure_pixel", ["wrist", 256, 256, 12])
+        self.assertEqual(ack["status"], "COMPLETED")
+        region = ack.get("regionMeasurement")
+        self.assertIsNotNone(region)
+        self.assertTrue(region["surfaces"])
+        surf = region["surfaces"][0]
+        self.assertIsNotNone(surf.get("normalBase"))
+        # Flat tabletop/cube top viewed from above must point +Z toward camera, never -Z
+        self.assertGreater(surf["normalBase"][2], 0.9)
+        mid = surf["measurementId"]
+
+        end = executor.explore_end(sid, "end-reg", "done")
+        self.assertTrue(end["ok"])
+        summary_ack = executor.explore_summary({
+            "sessionId": sid,
+            "episodeId": ep,
+            "observations": [{"object": "surface_a", "measurementId": mid}],
+        })
+        self.assertTrue(summary_ack["ok"])
+        obs_list = summary_ack["summary"]["observations"]
+        self.assertEqual(len(obs_list), 1)
+        self.assertIn(obs_list[0]["confidence"], ("high", "medium", "low"))
+        self.assertNotEqual(obs_list[0]["confidence"], "unknown")
+        self.assertIn("coverage", obs_list[0])
+
 
 if __name__ == "__main__":
     unittest.main()

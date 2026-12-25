@@ -279,3 +279,59 @@ test('EXPLORE step parses preview_motion with candidates or args and dispatches 
   assert.equal(step.actions[0].op, 'preview_motion')
   assert.equal(step.actions[0].args.length, 1)
 })
+
+test('RuaAgent soft-warns on 3rd consecutive EXPLORE and allows it if Brain confirms', async () => {
+  const env = new MockRobotEnv()
+  let exploreStarts = 0
+  const origStart = env.exploreStart.bind(env)
+  env.exploreStart = async (req) => {
+    exploreStarts++
+    return origStart(req)
+  }
+  const explorePlan = JSON.stringify({
+    diagnosis: 'Need HD inspect.',
+    queue_op: 'EXPLORE',
+    explore_objective: 'Check target',
+    request_recovery: false,
+    goals: [],
+  })
+  const endExplore = JSON.stringify({ thought: 'Done.', end: true, reason: 'done' })
+  const reviewExplore = JSON.stringify({ readiness: 'INCOMPLETE', inferences: ['partial'] })
+  const donePlan = JSON.stringify({
+    diagnosis: 'Finish.',
+    queue_op: 'TASK_DONE',
+    request_recovery: false,
+    goals: [],
+  })
+
+  // Sequence:
+  // 1) EXPLORE #1 (plan + step + review)
+  // 2) EXPLORE #2 (plan + step + review)
+  // 3) EXPLORE #3 -> triggers EXPLORE_CONFIRM_NEEDED soft warning
+  // 4) Brain confirms EXPLORE #3 (plan + step + review) -> allowed!
+  // 5) TASK_DONE
+  const scripted = [
+    explorePlan, endExplore, reviewExplore,
+    explorePlan, endExplore, reviewExplore,
+    explorePlan, // triggers soft warning
+    explorePlan, endExplore, reviewExplore, // confirmed 3rd EXPLORE
+    donePlan,
+  ]
+  const seenPrompts: string[] = []
+  let idx = 0
+  const agent = new RuaAgent({
+    env,
+    brainModel: {
+      async chat(messages) {
+        seenPrompts.push(JSON.stringify(messages.at(-1)?.content))
+        return { content: scripted[Math.min(idx++, scripted.length - 1)] }
+      },
+    },
+    cerebellumModel: deterministicCerebellum(),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 5000,
+  })
+  await agent.run('Test explore soft confirm', 'PegInsertionSide-v1')
+  assert.equal(exploreStarts, 3)
+  assert.ok(seenPrompts.some((p) => p.includes('EXPLORE_CONFIRM_NEEDED')))
+})
