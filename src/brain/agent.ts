@@ -206,10 +206,17 @@ function validateSuccessChecks(value: unknown, goalId: string) {
 function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal {
   if (!isRecord(value)) throw new Error('Invalid Brain response: every goal must be an object.')
   assertAllowedKeys(value, [
-    'goalId', 'kind', 'objective', 'visualAnchor', 'relevantFacts', 'approxTargetCm', 'approachHint',
+    'goalId', 'armId', 'kind', 'objective', 'visualAnchor', 'relevantFacts', 'approxTargetCm', 'approachHint',
     'constraints', 'successCriteria', 'successChecks', 'abortConditions', 'timeoutMs',
   ], 'goal')
   const goalId = nonEmptyString(value.goalId, 'goalId', 100)
+  let armId: Goal['armId']
+  if (value.armId !== undefined) {
+    if (value.armId !== 'left' && value.armId !== 'right') {
+      throw new Error('Invalid Brain response: armId must be "left" or "right".')
+    }
+    armId = value.armId
+  }
   if (usedIds.has(goalId)) throw new Error('Invalid Brain response: duplicate goalId ' + goalId + '.')
   usedIds.add(goalId)
   if (typeof value.kind !== 'string' || !goalKinds.has(value.kind as GoalKind)) {
@@ -252,6 +259,7 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal
   }
   return {
     goalId,
+    ...(armId && { armId }),
     epoch,
     kind: value.kind as GoalKind,
     objective,

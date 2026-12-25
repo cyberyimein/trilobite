@@ -97,6 +97,62 @@ class MockSimBackend:
         self.control_history: list[dict[str, Any]] = []
         self.width_contraction_rate_cm_s = 0.0
         self._preview_ik_fn: Any = None
+        self.is_dual_arm = False
+        self.active_arm_id = "arm"
+        self.arm_ids: tuple[str, ...] = ("arm",)
+        self._arm_states: dict[str, dict[str, Any]] = {}
+        self.env_step_count = 0
+
+    def enable_dual_arm(self) -> None:
+        self.is_dual_arm = True
+        self.arm_ids = ("left", "right")
+        self.active_arm_id = "left"
+        self._arm_states = {
+            "left": {"ee_pos_cm": (-3.8, -12.3, 18.2), "ee_rpy_deg": (180.0, 0.0, 90.0), "grip_width_cm": 8.0, "grasped": False},
+            "right": {"ee_pos_cm": (3.8, 12.3, 18.2), "ee_rpy_deg": (180.0, 0.0, -90.0), "grip_width_cm": 8.0, "grasped": False},
+        }
+        self._load_arm_state("left")
+
+    def _save_arm_state(self, arm_id: str) -> None:
+        if arm_id in self._arm_states:
+            self._arm_states[arm_id] = {
+                "ee_pos_cm": self.ee_pos_cm,
+                "ee_rpy_deg": self.ee_rpy_deg,
+                "grip_width_cm": self.grip_width_cm,
+                "grasped": self.grasped,
+            }
+
+    def _load_arm_state(self, arm_id: str) -> None:
+        st = self._arm_states.get(arm_id)
+        if st:
+            self.ee_pos_cm = st["ee_pos_cm"]
+            self.ee_rpy_deg = st["ee_rpy_deg"]
+            self.grip_width_cm = st["grip_width_cm"]
+            self.grasped = st["grasped"]
+
+    def select_active_arm(self, arm_id: str) -> None:
+        if not self.is_dual_arm:
+            return
+        if arm_id not in self._arm_states:
+            raise ValueError(f"unknown_arm_id:{arm_id}")
+        self._save_arm_state(self.active_arm_id)
+        self.active_arm_id = arm_id
+        self._load_arm_state(arm_id)
+
+    def get_arms_summary(self) -> dict[str, dict[str, Any]]:
+        if not self.is_dual_arm:
+            return {}
+        self._save_arm_state(self.active_arm_id)
+        return {
+            aid: {
+                "armId": aid,
+                "agentUid": f"mock-{aid}",
+                "tcpWorldCm": [round(float(v), 2) for v in st["ee_pos_cm"]],
+                "gripWidthCm": round(float(st["grip_width_cm"]), 2),
+                "grasped": bool(st["grasped"]),
+            }
+            for aid, st in self._arm_states.items()
+        }
 
     def reset(self, episode_id: str, seed: int | None = None) -> dict[str, Any]:
         if seed is not None:

@@ -402,6 +402,7 @@ export class ManiSkillRobotEnv implements RobotEnv {
         epoch: goal.epoch,
         goalSeq,
         goalId: goal.goalId,
+        ...(goal.armId ? { armId: goal.armId } : {}),
         constraints: goal.constraints,
       }),
     )

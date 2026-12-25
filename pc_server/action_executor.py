@@ -97,6 +97,9 @@ class ActionExecutor:
         self.last_contact_stop_active = False
         self.spatial_memory = DynamicSpatialMemory()
         self.body_memory = BodyMemory()
+        self._arm_body_memories: dict[str, BodyMemory] = {}
+        self.active_arm_id: str = str(getattr(self.backend, "active_arm_id", "arm"))
+        self.world_revision: int = 0
         self.explore = ExploreSessionManager()
         self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
         self._last_client_heartbeat_ms: float | None = None
@@ -171,6 +174,9 @@ class ActionExecutor:
             self.last_contact_stop_active = False
             self.spatial_memory.reset()
             self.body_memory.reset()
+            self._arm_body_memories.clear()
+            self.active_arm_id = str(getattr(self.backend, "active_arm_id", "arm"))
+            self.world_revision = 0
             self.explore.reset()
             self._published_event_cursor = 0
             self.reflex.reset_episode()
@@ -222,6 +228,21 @@ class ActionExecutor:
     def _is_strict_integer(value: Any) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
 
+    def _select_arm(self, arm_id: str | None) -> tuple[bool, str | None]:
+        if not getattr(self.backend, "is_dual_arm", False):
+            return True, None
+        valid_arms = tuple(getattr(self.backend, "arm_ids", ("left", "right")))
+        if not arm_id or str(arm_id) not in valid_arms:
+            return False, "missing_or_invalid_arm_id"
+        target_arm = str(arm_id)
+        if target_arm != self.active_arm_id:
+            self._arm_body_memories[self.active_arm_id] = self.body_memory
+            self.active_arm_id = target_arm
+            self.backend.select_active_arm(target_arm)  # type: ignore[attr-defined]
+            self.body_memory = self._arm_body_memories.setdefault(target_arm, BodyMemory())
+            self.reflex.hold_state = HoldState.HOLDING if bool(getattr(self.backend, "grasped", False)) else HoldState.OPEN
+        return True, None
+
     def sync_goal(
         self,
         request_id: str,
@@ -230,6 +251,7 @@ class ActionExecutor:
         goal_seq: int,
         goal_id: str,
         constraints: dict[str, Any] | None = None,
+        arm_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             request_id = str(request_id)
@@ -265,6 +287,7 @@ class ActionExecutor:
                 "goalSeq": parsed_goal_seq,
                 "goalId": str(goal_id),
                 "constraints": constraints or {},
+                **({"armId": str(arm_id)} if getattr(self.backend, "is_dual_arm", False) else {}),
             }
             signature = self._canonical(payload)
             if request_id in self._sync_requests:
@@ -294,6 +317,9 @@ class ActionExecutor:
                 applied = self.reflex.apply_goal_constraints(constraints or {})
             except (TypeError, ValueError) as error:
                 return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": str(error)}
+            arm_ok, arm_err = self._select_arm(arm_id)
+            if not arm_ok:
+                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": arm_err or "missing_or_invalid_arm_id"}
             self._cancel_queued_for_replaced_goal(parsed_epoch, str(goal_id))
             self.active_epoch = parsed_epoch
             self.active_goal_seq = parsed_goal_seq
@@ -319,6 +345,7 @@ class ActionExecutor:
                     "zCm": [max(self.reflex.workspace[2][0], self.reflex.z_table_cm + TABLE_CLEARANCE_FLOOR_CM), self.reflex.workspace[2][1]],
                 },
                 "locked": self.reflex.locked,
+                **({"armId": self.active_arm_id} if getattr(self.backend, "is_dual_arm", False) else {}),
             }
             self._sync_requests[request_id] = (signature, ack)
             return dict(ack)
@@ -453,6 +480,13 @@ class ActionExecutor:
 
             if epoch != self.active_epoch or str(command.get("goalId")) != self.active_goal_id:
                 return self._store_receipt(key, signature, command, "STALE", "goal_version_mismatch")
+            if getattr(self.backend, "is_dual_arm", False):
+                cmd_arm = command.get("armId")
+                valid_arms = tuple(getattr(self.backend, "arm_ids", ("left", "right")))
+                if not cmd_arm or str(cmd_arm) not in valid_arms:
+                    return self._store_receipt(key, signature, command, "FAILED", "missing_or_invalid_arm_id")
+                if str(cmd_arm) != self.active_arm_id:
+                    return self._store_receipt(key, signature, command, "STALE", "arm_mismatch")
             if self.idle_ready:
                 return self._store_receipt(key, signature, command, "STALE", "goal_ack_required")
 
@@ -491,6 +525,7 @@ class ActionExecutor:
             self.motion.last_path_check = None
             try:
                 result = self._execute(command, observation, cancel_event)
+                self.world_revision += 1
                 if command.get("op") in MOTION_OPERATIONS and self.motion.last_feedback and getattr(self.backend, "observation_mode", None) != "vision":
                     result["motionFeedback"] = self.motion.last_feedback
                 if "regionMeasurement" in result:
@@ -1168,6 +1203,10 @@ class ActionExecutor:
             return observation
         observation["_snapshotEpoch"] = self.active_epoch
         observation["_snapshotGoalId"] = self.active_goal_id or ""
+        if getattr(self.backend, "is_dual_arm", False):
+            observation["_snapshotArmId"] = self.active_arm_id
+            observation["_snapshotWorldRevision"] = self.world_revision
+            observation["_snapshotArms"] = self.backend.get_arms_summary()  # type: ignore[attr-defined]
         observation["_snapshotHoldState"] = self.reflex.hold_state.value
         observation["_snapshotHoldProfile"] = self.reflex.hold_profile
         observation["_snapshotLocked"] = bool(self.reflex.locked)
@@ -1719,5 +1758,6 @@ class ActionExecutor:
             "activeAction": self._active_action_context is not None,
             "backend": self.backend_mode,
             "reflexMode": "control_step_baseline",
+            **({"arms": list(getattr(self.backend, "arm_ids", ())), "activeArmId": self.active_arm_id, "worldRevision": self.world_revision} if getattr(self.backend, "is_dual_arm", False) else {}),
             "clock": self.backend.clock.snapshot(),
         }

@@ -1037,3 +1037,85 @@ test('RUA-02: exploreAction transport error reconciles PC explore state before r
   }
   assert.equal(resumeCalls, 0, 'Mac must NOT resumeFromExplore when PC explore release cannot be confirmed')
 })
+
+test('D2 backbone: RuaAgent routes dual-arm goals to isolated left/right Cerebellums and tags trace spans with armId', async () => {
+  const env = new MockRobotEnv()
+  const origReset = env.reset.bind(env)
+  const origSync = env.syncGoal.bind(env)
+  const origSubmit = env.submitOpcode.bind(env)
+  const syncedArms: Array<string | undefined> = []
+  const submittedArms: Array<string | undefined> = []
+
+  env.reset = async (task?: string) => {
+    const res = await origReset(task)
+    return { ...res, arms: ['left', 'right'] }
+  }
+  env.syncGoal = async (goal, seq) => {
+    syncedArms.push(goal.armId)
+    return origSync(goal, seq)
+  }
+  env.submitOpcode = async (action) => {
+    submittedArms.push(action.armId)
+    return origSubmit(action)
+  }
+
+  const tracedEvents: Array<Record<string, unknown>> = []
+  const { Trace } = await import('../src/observability/trace.ts')
+  const trace = new Trace(undefined, 'dual-arm-smoke', (ev) => tracedEvents.push(ev))
+
+  const brainReplies = [
+    JSON.stringify({
+      diagnosis: 'Assign right arm then left arm in turn-taking order.',
+      queue_op: 'REPLACE_ALL',
+      request_recovery: false,
+      goals: [
+        {
+          goalId: 'G_RIGHT',
+          armId: 'right',
+          kind: 'ALIGN',
+          objective: 'Move right arm over green cube.',
+          visualAnchor: 'green cube',
+          constraints: { maxStepCm: 6, speedScale: 0.5, includeBaseDepth: false },
+          successCriteria: 'Aligned.',
+          abortConditions: [],
+          timeoutMs: 10_000,
+        },
+        {
+          goalId: 'G_LEFT',
+          armId: 'left',
+          kind: 'ALIGN',
+          objective: 'Move left arm over blue cube.',
+          visualAnchor: 'blue cube',
+          constraints: { maxStepCm: 6, speedScale: 0.5, includeBaseDepth: true },
+          successCriteria: 'Aligned.',
+          abortConditions: [],
+          timeoutMs: 10_000,
+        },
+      ],
+    }),
+    response('TASK_DONE'),
+  ]
+
+  const cerebellumModel: Model = {
+    async chat() { return { content: 'done\n' } },
+    async chatStream(_messages, { onDelta }) {
+      onDelta('Moving arm slightly.\nmove_delta 1 0 0\ndone\n')
+      return {}
+    },
+  }
+
+  const agent = new RuaAgent({
+    env,
+    brainModel: scriptedBrain(brainReplies),
+    cerebellumModel,
+    trace,
+    timeoutMs: 5000,
+    coalesceMs: { P0: 0, P1: 10, P2: 10 },
+  })
+  const result = await agent.run('Stack cubes with two arms.', 'TwoRobotStackCube-v1')
+  assert.equal(result.status, 'done')
+  assert.deepEqual(syncedArms, ['right', 'left'])
+  assert.deepEqual(submittedArms, ['right', 'left'])
+  const cerebStarts = tracedEvents.filter((e) => e.event === 'inference_start' && e.layer === 'cerebellum')
+  assert.deepEqual(cerebStarts.map((e) => e.armId), ['right', 'left'])
+})

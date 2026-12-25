@@ -90,6 +90,8 @@ export class RuaAgent {
   private lastSavedFrameImage?: Buffer
   private unsubscribeTraceTelemetry?: () => void
   private finalTraceRecorded = false
+  private cerebellumByArm?: Record<string, Cerebellum>
+  private isDualArm = false
 
   private readonly bodyConfig: BodyConfig
 
@@ -167,7 +169,22 @@ export class RuaAgent {
       this.goals.reset(reset.episodeId)
       this.perception.route(reset.observation ?? this.options.env.latestTelemetry ?? this.emptyFrame(reset.episodeId))
       this.cerebellum.reset()
-      this.brain.reset(task, {
+      const resetArms = Array.isArray((reset as Record<string, unknown>).arms)
+        ? ((reset as Record<string, unknown>).arms as unknown[]).filter((a): a is string => a === 'left' || a === 'right')
+        : []
+      this.isDualArm = resetArms.length >= 2
+      if (this.isDualArm) {
+        this.cerebellumByArm = {
+          left: new Cerebellum(this.options.cerebellumModel, { opcodeOnly: this.options.opcodeOnly, bodyConfig: this.bodyConfig }),
+          right: new Cerebellum(this.options.cerebellumModel, { opcodeOnly: this.options.opcodeOnly, bodyConfig: this.bodyConfig }),
+        }
+      } else {
+        this.cerebellumByArm = undefined
+      }
+      const effectiveTask = this.isDualArm
+        ? `${task}\n[DUAL-ARM MODE: arms=left,right in shared WORLD frame. Every goal MUST include "armId": "left" or "right". Each arm has its own Cerebellum seeing [WRIST | BASE] (set constraints.includeBaseDepth=true when you want the 3rd BASE DEPTH Z tile).]`
+        : task
+      this.brain.reset(effectiveTask, {
         episodeId: reset.episodeId,
         task: reset.task,
         clock: reset.clock,
@@ -257,6 +274,7 @@ export class RuaAgent {
       goals: this.goals,
       perception: this.perception,
       cerebellum: this.cerebellum,
+      ...(this.cerebellumByArm ? { cerebellumByArm: this.cerebellumByArm } : {}),
       env: this.options.env,
       bodyConfig: this.bodyConfig,
       ...(actionValidForMs !== undefined && { actionValidForMs }),
@@ -279,12 +297,16 @@ export class RuaAgent {
           latencyMs: extended.latencyMs,
         })
       },
-      inferCerebellum: async (request, frame) => {
+      inferCerebellum: async (request, frame, armId) => {
         const trace = this.options.trace
         if (!trace) return request()
         const hasImage = !!frame.mosaicJpegB64 || !!frame.mosaicJpeg
-        const turn = await trace.inferLayer('cerebellum', request, { images: hasImage ? 1 : 0 })
+        const turn = await trace.inferLayer('cerebellum', request, {
+          images: hasImage ? 1 : 0,
+          ...(armId ? { armId } : {}),
+        })
         trace.event('cerebellum_output', {
+          ...(armId ? { armId } : {}),
           goalId: frame.goalId,
           observationId: frame.observationId,
           output: turn.rawText,

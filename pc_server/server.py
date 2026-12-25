@@ -319,6 +319,7 @@ def build_telemetry_message(
         "physicsStep": wire.get("physicsStep", executor.backend.clock.physics_steps),
         "sensor": sensor,
         "reflexMetrics": executor.reflex.get_metrics(),
+        **({"armId": raw_dict.get("_snapshotArmId", executor.active_arm_id), "worldRevision": raw_dict.get("_snapshotWorldRevision", executor.world_revision), "arms": raw_dict.get("_snapshotArms", executor.backend.get_arms_summary())} if getattr(executor.backend, "is_dual_arm", False) else {}),
         "mosaicJpegB64": _mosaic_jpeg_b64(
             observation or wire,
             sensor=sensor,
@@ -409,10 +410,11 @@ def _create_service(
         if max_control_steps is not None:
             mock_kwargs["clock"] = SimulationClock(max_control_steps=max_control_steps)
         return ActionExecutor(MockSimBackend(**mock_kwargs))
+    resolved_robot_uids = None if (task.startswith("TwoRobot") and robot_uids == "panda_wristcam") else robot_uids
     backend_options: dict[str, Any] = {
         "sim_backend": sim_backend,
         "render_backend": render_backend,
-        "robot_uids": robot_uids,
+        "robot_uids": resolved_robot_uids,
     }
     backend_options = {key: value for key, value in backend_options.items() if value}
     if max_control_steps is not None:
@@ -745,6 +747,7 @@ def create_app(
                         (
                             payload.get("requestId", ""), payload.get("episodeId", ""), payload.get("epoch", -1),
                             payload.get("goalSeq", -1), payload.get("goalId", ""), payload.get("constraints", {}),
+                            payload.get("armId"),
                         ),
                         previous,
                     ))

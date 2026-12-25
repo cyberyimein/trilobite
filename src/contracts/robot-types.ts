@@ -26,6 +26,7 @@ export type SuccessCheck =
 
 export type Goal = {
   goalId: string
+  armId?: ArmId
   epoch: number
   kind: GoalKind
   objective: string
@@ -51,6 +52,7 @@ export type Goal = {
 export type RobotAction = {
   type: 'opcode'
   episodeId: string
+  armId?: ArmId
   epoch: number
   goalId: string
   batchId: string
@@ -400,6 +402,9 @@ export type RawSummary = {
 
 export type TelemetryFrame = {
   episodeId: string
+  armId?: ArmId
+  worldRevision?: number
+  arms?: Record<string, unknown>
   epoch: number
   goalId: string
   observationId: number
@@ -417,6 +422,8 @@ export type TelemetryFrame = {
 
 export type ActionReceipt = {
   episodeId: string
+  armId?: ArmId
+  worldRevision?: number
   epoch: number
   goalId: string
   id: number
