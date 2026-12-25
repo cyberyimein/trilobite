@@ -20,6 +20,7 @@ from .config.motion import (
     PREVIEW_ROT_STEP_DEG,
 )
 from .joint_guard import check_margins
+from .rotation_utils import rotation_error_deg, rpy_to_matrix, slerp_rpy_deg, wrap_angle_deg
 
 
 def _wrap_angle_deg(angle_deg: float) -> float:
@@ -206,8 +207,12 @@ def _preview_one_candidate(
                 break
 
         pos_dist = math.dist(cur_pos, target_pos)
-        rot_deltas = tuple(_angle_diff_deg(target_rpy[i], cur_rpy[i]) for i in range(3))
-        max_rot = max(abs(d) for d in rot_deltas)
+        if op == "orient":
+            max_rot = rotation_error_deg(cur_rpy, target_rpy)
+            rot_deltas = (0.0, 0.0, 0.0)
+        else:
+            rot_deltas = tuple(_angle_diff_deg(target_rpy[i], cur_rpy[i]) for i in range(3))
+            max_rot = max(abs(d) for d in rot_deltas)
         n_sub = max(
             1,
             math.ceil(pos_dist / PREVIEW_POS_STEP_CM) if pos_dist > 1e-6 else 1,
@@ -225,7 +230,11 @@ def _preview_one_candidate(
         for k in range(1, n_sub + 1):
             frac = k / n_sub
             sub_pos = tuple(seg_start_pos[i] + (target_pos[i] - seg_start_pos[i]) * frac for i in range(3))
-            sub_rpy = tuple(_wrap_angle_deg(seg_start_rpy[i] + rot_deltas[i] * frac) for i in range(3))
+            sub_rpy = (
+                slerp_rpy_deg(seg_start_rpy, target_rpy, frac)
+                if op == "orient"
+                else tuple(_wrap_angle_deg(seg_start_rpy[i] + rot_deltas[i] * frac) for i in range(3))
+            )
             step_out = backend.step_kinematic_preview(v_state, cur_pos, cur_rpy, sub_pos, sub_rpy)
             total_substeps += 1
             if step_out is None:

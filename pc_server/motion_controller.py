@@ -36,6 +36,7 @@ from .config.perception import (
 from .config.timing import DEFAULT_OBSERVATION_AGE_MS, PAUSED_MIN_VALIDITY_MS
 from .maniskill_env import CameraCalibration
 from .reflex_engine import ReflexEngine
+from .rotation_utils import rotation_error_deg, slerp_rpy_deg
 
 
 class MotionError(ValueError):
@@ -511,22 +512,22 @@ class MotionController:
                     target_rpy[2],
                 )
             shortest_deltas = tuple(((target_rpy[axis] - current_rpy[axis] + 180.0) % 360.0) - 180.0 for axis in range(3))
-            maximum_axis_delta = max(abs(value) for value in shortest_deltas)
+            geodesic_deg = rotation_error_deg(current_rpy, target_rpy)
             feedback.update(executed=False, requestedRpyDeltaDeg=list(shortest_deltas))
-            # Scale completion tolerance from the commanded rotation magnitude (like translation's
-            # Euclidean distance) so tiny sensor noise on unchanged axes (e.g. 0.0003 deg) does not
-            # produce a sub-millidegree tolerance that falsely rejects converged 3D orient motions.
-            orient_tol = tolerance(maximum_axis_delta, ROTATION_REACHED_TOL_DEG) if maximum_axis_delta else ROTATION_REACHED_TOL_DEG
+            # Use exact SO(3) geodesic rotation error (gimbal-lock invariant at pitch = +/-90 deg)
+            # instead of per-axis Euler angle differences, so reaching vertical pitch never falsely
+            # triggers orientation_not_reached due to roll/yaw coupling.
+            orient_tol = tolerance(geodesic_deg, ROTATION_REACHED_TOL_DEG) if geodesic_deg > 1e-3 else ROTATION_REACHED_TOL_DEG
             orient_settle_tol = min(orient_tol, ROTATION_SETTLE_TOL_DEG)
             angle_step_deg = math.degrees(PD_ACTION_ROT_SCALE_RAD)
-            steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(maximum_axis_delta / angle_step_deg))
-            max_steps = max(steps, math.ceil(maximum_axis_delta / YAW_TRACK_DEG_PER_STEP)) + MAX_ORIENT_SETTLE_EXTRA_STEPS
+            steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(geodesic_deg / angle_step_deg))
+            max_steps = max(steps, math.ceil(geodesic_deg / YAW_TRACK_DEG_PER_STEP)) + MAX_ORIENT_SETTLE_EXTRA_STEPS
             for index in range(1, max_steps + 1):
                 if index <= steps:
-                    intermediate = tuple(current_rpy[axis] + shortest_deltas[axis] * index / steps for axis in range(3))
+                    intermediate = slerp_rpy_deg(current_rpy, target_rpy, index / steps)
                 else:
                     actual_now = tuple(float(value) for value in backend.ee_rpy_deg)
-                    if all(abs((actual_now[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) <= orient_settle_tol for axis in range(3)):
+                    if rotation_error_deg(actual_now, target_rpy) <= orient_settle_tol:
                         break
                     intermediate = target_rpy
                 controlled_rpy = reflex.correct_level_orientation(intermediate) if reflex.keep_level else intermediate
@@ -538,7 +539,7 @@ class MotionController:
                 update_hold_state()
             maintain_grip_after_motion()
             actual_rpy = tuple(float(value) for value in backend.ee_rpy_deg)
-            if any(abs((actual_rpy[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) > orient_tol for axis in range(3)):
+            if rotation_error_deg(actual_rpy, target_rpy) > orient_tol:
                 raise MotionError("orientation_not_reached")
             return {"note": "COMPLETED", "deltaCm": measured_delta(), "_completedAtSeal": bool(backend.clock.sealed)}
         else:

@@ -60,6 +60,28 @@ class MotionReliability(unittest.TestCase):
         self.assertEqual(res["note"], "COMPLETED")
         self.assertAlmostEqual(b.ee_rpy_deg[1], 80.0, delta=1.5)
 
+    def test_orient_at_pitch_90_gimbal_lock_uses_so3_geodesic_error(self):
+        b = self.b
+        # Exact reproduction of LiftPegUpright ACT #45:
+        # target=(-175, 90, 94), actual=(-91.80, 89.90, 177.24) => yaw - roll matches within 0.04 deg (SO(3) err ~0.11 deg)
+        b.ee_rpy_deg = (-167.13, 76.22, 102.21)
+
+        def gimbal_lock_orient(rpy, control=None):
+            if not b.clock.step_control():
+                return False
+            b.ee_rpy_deg = (-91.80, 89.90, 177.24)
+            return True
+
+        b.orient_tcp = gimbal_lock_orient  # type: ignore[method-assign]
+        res = self.m.execute("orient", [-175.0, 90.0, 94.0], b, ReflexEngine())
+        self.assertEqual(res["note"], "COMPLETED")
+
+        # Genuinely unreached pitch (70 deg vs 90 deg => 20 deg SO(3) error) must still fail
+        b.ee_rpy_deg = (-167.13, 70.0, 102.21)
+        b.orient_tcp = lambda rpy, control=None: b.clock.step_control()  # type: ignore[method-assign]
+        with self.assertRaises(MotionError):
+            self.m.execute("orient", [-175.0, 90.0, 94.0], b, ReflexEngine())
+
     def test_failed_receipt_preserves_actual_rotational_drift(self):
         e = ActionExecutor(self.b)
         ep = e.reset("test")["episodeId"]

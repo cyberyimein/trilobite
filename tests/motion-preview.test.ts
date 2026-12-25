@@ -84,6 +84,20 @@ test('Brain schema validates PREVIEW_MOTION and rejects invalid preview payloads
     () => badBrain2.plan({ episodeId: 'ep-3', epoch: 0, events: [{ code: 'TASK_START', priority: 'P2' }] }),
     /PREVIEW_MOTION requires/i,
   )
+
+  // Empty preview_candidates on non-PREVIEW_MOTION plan should be ignored gracefully
+  const emptyOnReplace = JSON.stringify({
+    diagnosis: 'Normal plan with empty preview_candidates array.',
+    queue_op: 'REPLACE_ALL',
+    preview_candidates: [],
+    request_recovery: false,
+    goals: [makeGoal('G1', 'APPROACH')],
+  })
+  const okBrain = new Brain(scriptedBrain([emptyOnReplace]))
+  okBrain.reset('Test', { episodeId: 'ep-4' })
+  const okTurn = await okBrain.plan({ episodeId: 'ep-4', epoch: 0, events: [{ code: 'TASK_START', priority: 'P2' }] })
+  assert.equal(okTurn.plan.queue_op, 'REPLACE_ALL')
+  assert.equal(okTurn.plan.preview_candidates, undefined)
 })
 
 test('RuaAgent runs PREVIEW_MOTION, feeds results back to Brain, and completes chosen plan', async () => {

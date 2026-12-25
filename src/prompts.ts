@@ -139,9 +139,7 @@ Output ONLY a single valid JSON object (no markdown fences, no trailing commenta
   },
   "queue_op": "REPLACE_ALL" | "PREEMPT_INSERT" | "APPEND" | "EXPLORE" | "VIEW_BASE_DEPTH" | "PREVIEW_MOTION" | "TASK_DONE" | "TASK_FAIL",
   "explore_objective": "<optional string, only when queue_op is EXPLORE>",
-  "preview_candidates": [
-    { "id": "<candidate_id>", "steps": [{ "op": "move_delta|move_to|move_ee|descend|rotate|orient", "args": [0, 0, 0] }] }
-  ],
+  "preview_candidates": "<optional array of 1..4 {id, steps} objects; omit unless queue_op is PREVIEW_MOTION>",
   "preview_keep_level": false,
   "request_recovery": false,
   "fail_reason": "<optional string, only when queue_op is TASK_FAIL>",

@@ -391,7 +391,11 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
   const factsPatch = value.facts_patch === undefined ? undefined : stringArray(value.facts_patch, 'facts_patch', 60, 1000)
   const spatialMemoryPatch = validateSpatialMemoryPatch(value.spatial_memory_patch)
   const exploreObjective = optionalString(value.explore_objective, 'explore_objective', 1000)
-  const previewCandidates = validatePreviewCandidates(value.preview_candidates)
+  const rawPreviewCandidates =
+    queueOp !== 'PREVIEW_MOTION' && Array.isArray(value.preview_candidates) && value.preview_candidates.length === 0
+      ? undefined
+      : value.preview_candidates
+  const previewCandidates = validatePreviewCandidates(rawPreviewCandidates)
   if (value.preview_keep_level !== undefined && typeof value.preview_keep_level !== 'boolean') {
     throw new Error('Invalid Brain response: preview_keep_level must be a boolean.')
   }
