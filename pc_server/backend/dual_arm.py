@@ -12,6 +12,43 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .clock import SimulationClock
+from ..body.display import TINY_JPEG_B64, height_colormap_rgb
+
+
+def _encode_jpeg_tiles(tiles: list[tuple[str, Any]], tile_size: int = 256) -> str:
+    """Encode 1..4 labeled RGB numpy tiles horizontally into a single JPEG base64 string."""
+    try:
+        import base64
+        from io import BytesIO
+        import numpy as np
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return TINY_JPEG_B64
+    if not tiles:
+        return TINY_JPEG_B64
+    rendered: list[Any] = []
+    for label, arr in tiles:
+        if arr is None:
+            img = Image.new("RGB", (tile_size, tile_size), (24, 28, 34))
+        else:
+            np_arr = np.asarray(arr)
+            if np_arr.ndim == 4:
+                np_arr = np_arr[0]
+            if np_arr.dtype != np.uint8:
+                np_arr = np.clip(np_arr, 0, 255).astype(np.uint8)
+            img = Image.fromarray(np_arr[..., :3], mode="RGB")
+            if img.size != (tile_size, tile_size):
+                img = img.resize((tile_size, tile_size), Image.Resampling.BILINEAR)
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, tile_size, 18), fill=(16, 20, 26))
+        draw.text((6, 3), label, fill=(235, 240, 245))
+        rendered.append(img)
+    canvas = Image.new("RGB", (tile_size * len(rendered), tile_size))
+    for i, img in enumerate(rendered):
+        canvas.paste(img, (i * tile_size, 0))
+    buf = BytesIO()
+    canvas.save(buf, format="JPEG", quality=82)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def quat_wxyz_to_matrix(q: tuple[float, float, float, float]) -> tuple[tuple[float, float, float], ...]:
@@ -279,6 +316,27 @@ class DualArmMockBackend:
 
         return True
 
+    def measure_pixel_world(self, arm_id: str, camera: str, u: float, v: float) -> dict[str, Any] | None:
+        del u, v
+        tel = self.get_arm_telemetry(arm_id)
+        return {
+            "camera": camera,
+            "xCm": round(tel.tcp_world_cm[0], 2),
+            "yCm": round(tel.tcp_world_cm[1], 2),
+            "surfaceZCm": 4.0,
+            "tcpZCm": round(tel.tcp_world_cm[2], 2),
+            "verticalGapCm": round(tel.tcp_world_cm[2] - 4.0, 2),
+            "confidence": "high",
+        }
+
+    def render_arm_mosaic_b64(self, arm_id: str, *, include_base_depth: bool = False) -> str:
+        del arm_id, include_base_depth
+        return TINY_JPEG_B64
+
+    def render_brain_triview_b64(self, *, include_base_depth: bool = False) -> str:
+        del include_base_depth
+        return TINY_JPEG_B64
+
     def evaluate(self) -> dict[str, Any]:
         ca = self.objects["cubeA"]["posWorldCm"]
         cb = self.objects["cubeB"]["posWorldCm"]
@@ -453,6 +511,145 @@ class DualArmManiSkillBackend:
         if term or trunc:
             self.clock.seal(terminated=term, truncated=trunc, reason="terminated" if term else "truncated")
         return True
+
+    def _extract_camera_rgb(self, cam_uid: str | None) -> Any:
+        if not cam_uid or not isinstance(self._last_obs, dict):
+            return None
+        sd = self._last_obs.get("sensor_data", {})
+        entry = sd.get(cam_uid)
+        if not isinstance(entry, dict) or "rgb" not in entry:
+            return None
+        rgb = entry["rgb"]
+        return rgb.cpu().numpy() if hasattr(rgb, "cpu") else rgb
+
+    def _render_base_depth_rgb(self) -> Any:
+        if not isinstance(self._last_obs, dict):
+            return None
+        sd = self._last_obs.get("sensor_data", {})
+        base = sd.get("base_camera")
+        if not isinstance(base, dict) or "depth" not in base:
+            return None
+        depth = base["depth"]
+        arr = depth.cpu().numpy() if hasattr(depth, "cpu") else self._np.asarray(depth)
+        if arr.ndim == 4:
+            arr = arr[0]
+        if arr.ndim == 3 and arr.shape[-1] == 1:
+            arr = arr[..., 0]
+        arr = arr.astype(self._np.float32)
+        if float(self._np.nanmax(arr)) > 50.0:
+            depth_m = arr / 1000.0
+        else:
+            depth_m = arr
+        valid = self._np.isfinite(depth_m) & (depth_m > 0.02) & (depth_m < 3.0)
+        sp = self._last_obs.get("sensor_param", {}).get("base_camera")
+        z_cm = None
+        if isinstance(sp, dict) and "intrinsic_cv" in sp and "cam2world_gl" in sp:
+            try:
+                K = sp["intrinsic_cv"]
+                c2w = sp["cam2world_gl"]
+                K = K.cpu().numpy() if hasattr(K, "cpu") else self._np.asarray(K)
+                c2w = c2w.cpu().numpy() if hasattr(c2w, "cpu") else self._np.asarray(c2w)
+                if K.ndim == 3:
+                    K = K[0]
+                if c2w.ndim == 3:
+                    c2w = c2w[0]
+                h, w = depth_m.shape
+                u = self._np.arange(w, dtype=self._np.float32)[None, :]
+                v = self._np.arange(h, dtype=self._np.float32)[:, None]
+                x_cv = (u - float(K[0, 2])) * depth_m / max(float(K[0, 0]), 1e-6)
+                y_cv = (v - float(K[1, 2])) * depth_m / max(float(K[1, 1]), 1e-6)
+                z_world_m = (
+                    float(c2w[2, 0]) * x_cv
+                    + float(c2w[2, 1]) * (-y_cv)
+                    + float(c2w[2, 2]) * (-depth_m)
+                    + float(c2w[2, 3])
+                )
+                z_cm = z_world_m * 100.0
+            except Exception:
+                z_cm = None
+        if z_cm is None:
+            z_cm = self._np.where(valid, (1.2 - depth_m) * 30.0, 0.0)
+        return height_colormap_rgb(z_cm, valid)
+
+    def measure_pixel_world(self, arm_id: str, camera: str, u: float, v: float) -> dict[str, Any] | None:
+        """Deproject pixel (u, v) in 256x256 tile coordinates to WORLD 3D coordinates using real RGB-D."""
+        if not isinstance(self._last_obs, dict):
+            return None
+        desc = self.arm_descriptors[arm_id]
+        cam_uid = "base_camera" if camera == "base" else desc.wrist_camera_uid
+        if not cam_uid:
+            return None
+        sd = self._last_obs.get("sensor_data", {}).get(cam_uid)
+        sp = self._last_obs.get("sensor_param", {}).get(cam_uid)
+        if not isinstance(sd, dict) or "depth" not in sd or not isinstance(sp, dict):
+            return None
+        depth = sd["depth"]
+        arr = depth.cpu().numpy() if hasattr(depth, "cpu") else self._np.asarray(depth)
+        if arr.ndim == 4:
+            arr = arr[0]
+        if arr.ndim == 3 and arr.shape[-1] == 1:
+            arr = arr[..., 0]
+        arr = arr.astype(self._np.float32)
+        h, w = arr.shape
+        px = max(0, min(w - 1, int(round(float(u) * w / 256.0))))
+        py = max(0, min(h - 1, int(round(float(v) * h / 256.0))))
+        patch = arr[max(0, py - 2):min(h, py + 3), max(0, px - 2):min(w, px + 3)]
+        if float(self._np.nanmax(arr)) > 50.0:
+            patch = patch / 1000.0
+        valid = patch[self._np.isfinite(patch) & (patch > 0.02) & (patch < 3.0)]
+        if valid.size == 0:
+            return None
+        d_m = float(self._np.median(valid))
+        K = sp["intrinsic_cv"]
+        c2w = sp["cam2world_gl"]
+        K = K.cpu().numpy() if hasattr(K, "cpu") else self._np.asarray(K)
+        c2w = c2w.cpu().numpy() if hasattr(c2w, "cpu") else self._np.asarray(c2w)
+        if K.ndim == 3:
+            K = K[0]
+        if c2w.ndim == 3:
+            c2w = c2w[0]
+        x_cv = (px - float(K[0, 2])) * d_m / max(float(K[0, 0]), 1e-6)
+        y_cv = (py - float(K[1, 2])) * d_m / max(float(K[1, 1]), 1e-6)
+        p_gl = self._np.array([x_cv, -y_cv, -d_m, 1.0], dtype=self._np.float64)
+        p_world_m = c2w @ p_gl
+        xw, yw, zw = float(p_world_m[0]) * 100.0, float(p_world_m[1]) * 100.0, float(p_world_m[2]) * 100.0
+        tel = self.get_arm_telemetry(arm_id)
+        return {
+            "camera": camera,
+            "u": round(float(u), 1),
+            "v": round(float(v), 1),
+            "xCm": round(xw, 2),
+            "yCm": round(yw, 2),
+            "surfaceZCm": round(zw, 2),
+            "tcpZCm": round(tel.tcp_world_cm[2], 2),
+            "verticalGapCm": round(tel.tcp_world_cm[2] - zw, 2),
+            "confidence": "high",
+        }
+
+    def render_arm_mosaic_b64(self, arm_id: str, *, include_base_depth: bool = False) -> str:
+        desc = self.arm_descriptors[arm_id]
+        base_rgb = self._extract_camera_rgb("base_camera")
+        wrist_rgb = self._extract_camera_rgb(desc.wrist_camera_uid)
+        tiles: list[tuple[str, Any]] = [
+            ("BASE", base_rgb),
+            (f"{arm_id.upper()} WRIST", wrist_rgb),
+        ]
+        if include_base_depth:
+            tiles.append(("BASE DEPTH Z", self._render_base_depth_rgb()))
+        return _encode_jpeg_tiles(tiles, tile_size=256)
+
+    def render_brain_triview_b64(self, *, include_base_depth: bool = False) -> str:
+        base_rgb = self._extract_camera_rgb("base_camera")
+        left_rgb = self._extract_camera_rgb(self.arm_descriptors["left"].wrist_camera_uid)
+        right_rgb = self._extract_camera_rgb(self.arm_descriptors["right"].wrist_camera_uid)
+        tiles: list[tuple[str, Any]] = [
+            ("BASE", base_rgb),
+            ("LEFT WRIST", left_rgb),
+            ("RIGHT WRIST", right_rgb),
+        ]
+        if include_base_depth:
+            tiles.append(("BASE DEPTH Z", self._render_base_depth_rgb()))
+        return _encode_jpeg_tiles(tiles, tile_size=256)
 
     def evaluate(self) -> dict[str, Any]:
         raw = self.env.unwrapped.evaluate()

@@ -547,6 +547,8 @@ export type ArmStateSnapshot = {
   epoch: number
   goalId?: string | null
   locked: boolean
+  includeBaseDepth?: boolean
+  mosaicJpegB64?: string
   intent: ArmIntent
 }
 
@@ -566,11 +568,13 @@ export type WorldSnapshot = {
   frame: 'WORLD'
   worldLocked: boolean
   worldLockReason?: string | null
+  brainTriViewJpegB64?: string
   arms: Record<DualArmId, ArmStateSnapshot>
   objects: Record<string, SharedObjectSnapshot>
 }
 
 export type DualArmGoal = Goal & {
+  episodeId?: string
   armId: DualArmId
   dependsOnGoalIds?: string[]
 }

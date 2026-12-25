@@ -49,6 +49,22 @@ def main() -> int:
         assert left_drift < 0.1, f"left arm drifted while right moved: {left_drift}"
         assert backend.env_step_count == backend.clock.control_steps
 
+        # 3) Verify per-arm 2-tile (512x256) vs Brain-delegated 3-tile (768x256 with BASE DEPTH Z) mosaic JPEGs
+        import base64
+        from io import BytesIO
+        from PIL import Image
+
+        ex.sync_goal(arm_id="left", request_id="gl2", episode_id=ep, epoch=2, goal_seq=2, goal_id="G_L2", constraints={"includeBaseDepth": True})
+        ex.sync_goal(arm_id="right", request_id="gr2", episode_id=ep, epoch=2, goal_seq=2, goal_id="G_R2", constraints={"includeBaseDepth": False})
+        snap = ex.capture_world_snapshot(include_images=True)
+        left_img = Image.open(BytesIO(base64.b64decode(snap["arms"]["left"]["mosaicJpegB64"])))
+        right_img = Image.open(BytesIO(base64.b64decode(snap["arms"]["right"]["mosaicJpegB64"])))
+        brain_img = Image.open(BytesIO(base64.b64decode(snap["brainTriViewJpegB64"])))
+        print(f"D1_MOSAICS: left(depth=True)={left_img.size} right(depth=False)={right_img.size} brain={brain_img.size}", flush=True)
+        assert left_img.size == (768, 256), f"Expected 3-tile (768, 256) for left with depth, got {left_img.size}"
+        assert right_img.size == (512, 256), f"Expected 2-tile (512, 256) for right without depth, got {right_img.size}"
+        assert brain_img.size == (1024, 256), f"Expected 4-tile (1024, 256) for brain triview+depth, got {brain_img.size}"
+
         print("D1_MANISKILL_PASS", flush=True)
         return 0
     finally:
