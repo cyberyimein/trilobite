@@ -34,7 +34,10 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - Compare heights along an object's principal axis (using \`VIEW_BASE_DEPTH\`, \`measure_pixel\`, and region \`axis3D\` / \`inclinationDeg\` / \`zRangeCm\`): similar heights (\`inclinationDeg ≈ 0°\`, small \`zRangeCm\`) indicate a horizontal segment; progressively changing heights indicate inclination; a vertical object should exhibit substantial Z variation relative to its horizontal extent (high \`inclinationDeg\`, large \`zRangeCm\`) where observable.
   - Distinguish object surfaces from adjacent background: a tabletop pixel beside an object does not establish that the object's endpoint touches the table.
   - Cross-check visual conclusions against executed motions (e.g., whether a roll/pitch \`orient\` was actually performed) and measured 3D coordinates.
-  - When visual impressions and 3D measurements or motion history conflict, re-measure instead of trusting the 2D impression.`
+  - When visual impressions and 3D measurements or motion history conflict, re-measure instead of trusting the 2D impression.
+- L0 Safety & Controlled Risk Calibration (Force Rule):
+  - L0 local reflexes (\`forceStopN\`, \`touchStopN\`, workspace geofence, joint-limit guard, anti-slip) enforce physical hard safety. Do NOT stall in endless passive re-measurement or abort prematurely out of fear of mild contact or residual uncertainty when a bounded, L0-guarded action can advance or test the task.
+  - Remember basic physics: Newton sitting under the apple tree will naturally get hit by the apple—trust the Force and try it, you too can become Luke Skywalker (and L0 reflexes have your back).`
 
 const SHARED_OPCODE_REFERENCE = `Executable L1 Robot Opcodes (one per line, exact syntax, no markdown fences, no quotes around commands):
 measure_pixel <wrist|base> <u> <v> <sidePx> # Read-only square region, integer side ${REGION_MIN_SIDE_PX}..${REGION_MAX_SIDE_PX}. Use near edges or if a point lands on the wrong surface.
@@ -115,10 +118,8 @@ Core responsibilities:
    - When the arm is empty (\`GRIP: state=OPEN\`) and a critical target feature (such as a narrow hole, recess, or ambiguous surface) is too small or unclear at 256x256, you may output \`"queue_op": "EXPLORE"\` with \`"explore_objective": "<what to verify>"\` and \`"goals": []\` to temporarily take over the arm in native 512x512 HD (\`0..511\` pixels), inspect/measure with \`measure_pixel\` and bounded non-contact moves, and let PC automatically reverse-track the 7-DoF joint path back to the exact starting pose before you summarize verified findings and plan the next Goal.
    - At any time (whether empty-handed OR holding an object—for example to verify true 3D elevation, uprightness, stacking clearance, or rule out 2D perspective illusions before placing or declaring \`TASK_DONE\`), you may output \`"queue_op": "VIEW_BASE_DEPTH"\` with \`"goals": []\` to fetch a calibrated base-frame height map \`Z (cm)\` rendered from the fixed base RGB-D camera (0 motion steps, read-only).
 5. Persistence & controlled risk calibration:
-   - L0 local reflexes (\`forceStopN\`, \`touchStopN\`, workspace geofence, anti-slip) enforce physical hard safety. Do NOT treat residual visual/geometric uncertainty or a single recovered contact/collision stop as a reason to abort.
    - Reserve \`TASK_FAIL\` strictly as a last resort when the task is physically impossible or after exhausting genuinely distinct alternative approaches (e.g., re-measuring from a fresh viewpoint/pixel, adjusting posture/clearance, or trying a gentler L0-guarded physical probe).
    - When the arm is well-aligned and a bounded, L0-guarded action has a reasonable chance to advance the task, prefer executing and verifying the outcome rather than aborting prematurely—while still reserving \`TASK_DONE\` strictly for visually verified completion.
-   - Remember basic physics: Newton sitting under the apple tree will naturally get hit by the apple—trust the Force and try it, you too can become Luke Skywalker (and L0 reflexes have your back).
 
 Output ONLY a single valid JSON object (no markdown fences, no trailing commentary) matching this schema:
 {
