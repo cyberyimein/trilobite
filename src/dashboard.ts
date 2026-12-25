@@ -192,9 +192,26 @@ function computeOverlap(
 }
 
 function parseMetaFromId(id: string): { mode: string; task: string } {
-  const match = id.match(/^[^_]+_(mode\d+)_(.*)$/)
+  const match = id.match(/^[^_]+_(rua|mode\d+)_(.*)$/)
   if (match) return { mode: match[1], task: match[2].replaceAll('_', ' ') }
   return { mode: 'unknown', task: id }
+}
+
+/**
+ * Shared robot-run recognition rule used by list, detail, and frame endpoints.
+ * Prefers explicit `mode` in trace events; falls back to runId only when mode is absent.
+ * Unknown runs return false and are skipped cleanly.
+ */
+export function isRobotRun(id: string, events: TraceEvent[]): boolean {
+  let explicitMode: string | undefined
+  for (const ev of events) {
+    if ((ev.event === 'start' || ev.event === 'summary' || ev.event === 'error') && typeof ev.mode === 'string' && ev.mode) {
+      explicitMode = ev.mode
+      if (ev.event === 'start') break
+    }
+  }
+  if (explicitMode !== undefined) return explicitMode === 'rua'
+  return parseMetaFromId(id).mode === 'rua'
 }
 
 function summarizeRun(id: string, events: TraceEvent[]): { meta: RunSummary; spans: RunSpans } {
@@ -303,6 +320,7 @@ export function listRuns(runsDir = 'runs'): RunSummary[] {
     const tracePath = join(runsDir, entry.name, 'trace.jsonl')
     if (!existsSync(tracePath)) continue
     const events = parseTraceFile(tracePath)
+    if (!isRobotRun(entry.name, events)) continue
     summaries.push(summarizeRun(entry.name, events).meta)
   }
   summaries.sort((a, b) => b.id.localeCompare(a.id))
@@ -314,6 +332,7 @@ export function getRunDetail(runsDir = 'runs', id: string): RunDetail | null {
   const tracePath = join(runsDir, id, 'trace.jsonl')
   if (!existsSync(tracePath)) return null
   const events = parseTraceFile(tracePath)
+  if (!isRobotRun(id, events)) return null
   const { meta, spans } = summarizeRun(id, events)
   const frames: RunFrame[] = []
   for (const ev of events) {
@@ -561,6 +580,11 @@ export class DashboardServer {
         const n = decodeSegment(parts[2])
         if (!id || !n || !isValidRunId(id) || !/^[1-9]\d*$/.test(n)) {
           sendJson(res, 400, { error: 'Invalid run id or frame number' })
+          return
+        }
+        const tracePath = join(this.runsDir, id, 'trace.jsonl')
+        if (!existsSync(tracePath) || !isRobotRun(id, parseTraceFile(tracePath))) {
+          sendJson(res, 404, { error: 'Run not found' })
           return
         }
         const framePath = join(this.runsDir, id, 'frames', n + '.jpg')

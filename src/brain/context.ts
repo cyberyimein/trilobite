@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import sharp from 'sharp'
 import { filterSensorByBodyConfig, getBodyConfig, type BodyConfig } from '../body-config.ts'
 import { compactEpochMessages, pruneOldImages, type Message } from '../llm.ts'
-import { mergeFacts } from '../mode2-agent.ts'
+import { mergeFacts } from './facts.ts'
 import {
   assembleOrderedFragments,
   assertBoolean,

@@ -1,7 +1,12 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import type { Stats } from './llm.ts'
-import type { Action } from './opcode.ts'
-import type { DesktopEnv, Frame } from './env.ts'
+
+export type TraceFrame = {
+  jpeg: Buffer
+  cursor?: string
+  width?: number
+  height?: number
+}
 
 export type InferenceLayer = 'brain' | 'cerebellum'
 
@@ -157,59 +162,11 @@ export class Trace {
       appendFileSync(this.dir + '/trace.jsonl', JSON.stringify({ t, event, ...data }) + '\n')
     this.onEvent?.({ runId: this.id, t, event, ...data })
   }
-  frame(frame: Frame, text: string) {
+  frame(frame: TraceFrame, text: string) {
     this.frames++
     if (this.dir) writeFileSync(this.dir + '/frames/' + this.frames + '.jpg', frame.jpeg)
     this.firstFrame ??= this.elapsed()
     this.event('frame', { id: this.frames, text })
-  }
-  validation(ok: boolean, detail: unknown) {
-    if (ok) this.valid++
-    else this.invalid++
-    this.event('validation', { ok, detail })
-  }
-  memory(recap: string[], plan: string[], facts: string[] = []) {
-    if (!recap.length && !plan.length && !facts.length) return
-    this.event('memory', { recap, plan, ...(facts.length && { facts }) })
-  }
-  guard(
-    kind: 'verify_done' | 'stuck' | 'loop' | 'duplicate_turn' | 'policy_retry' | 'zoom' | 'inspect' | 'poll_retry',
-    detail: string,
-  ) {
-    if (kind === 'zoom') this.zooms++
-    else if (kind === 'inspect') this.inspects++
-    else if (kind === 'verify_done') this.verifyIntercepts++
-    else if (kind === 'stuck') this.stuckWarnings++
-    else if (kind === 'loop') this.loopDetections++
-    else if (kind === 'duplicate_turn') this.duplicateTurnAborts++
-    this.event('guard', { kind, detail })
-  }
-  async infer<T extends Stats>(request: () => Promise<T>) {
-    const start = this.elapsed()
-    this.inferenceCalls++
-    this.event('inference_start')
-    try {
-      const result = await request()
-      const { usage, provider, ttftMs, totalMs } = result
-      if (usage && typeof usage === 'object') {
-        this.usageCalls++
-        const promptTokens = measured(usage.prompt_tokens)
-        const completionTokens = measured(usage.completion_tokens)
-        const reasoningTokens = measured(usage.completion_tokens_details?.reasoning_tokens) ?? measured(usage.reasoning_tokens)
-        const cachedTokens = measured(usage.prompt_tokens_details?.cached_tokens)
-        const usd = measured(usage.cost)
-        if (promptTokens !== undefined) { this.promptTokens += promptTokens; this.promptTokenCalls++ }
-        if (completionTokens !== undefined) { this.completionTokens += completionTokens; this.completionTokenCalls++ }
-        if (reasoningTokens !== undefined) { this.reasoningTokens += reasoningTokens; this.reasoningTokenCalls++ }
-        if (cachedTokens !== undefined) { this.cachedTokens += cachedTokens; this.cachedTokenCalls++ }
-        if (usd !== undefined) { this.usd += usd; this.costCalls++ }
-      }
-      this.event('usage', { usage, ...(provider && { provider }), ttftMs, totalMs })
-      return result
-    } finally {
-      this.inference.push([start, this.elapsed()])
-      this.event('inference_end')
-    }
   }
 
   async inferLayer<T extends Stats>(
@@ -445,41 +402,6 @@ export class Trace {
         ...this.clock,
         measuredRate,
       },
-    }
-  }
-  async execute(env: DesktopEnv, action: Action, signal: AbortSignal) {
-    signal.throwIfAborted()
-    const start = this.elapsed()
-    this.firstAction ??= start
-    this.event('action_start', { action })
-    try {
-      await env.executeAction(action, signal)
-    } catch (error) {
-      this.event('action_error', { error: String(error) })
-      throw error
-    } finally {
-      this.execution.push([start, this.elapsed()])
-      this.event('action_end', { action })
-    }
-  }
-  async executeBatch(env: DesktopEnv, actions: Action[], signal: AbortSignal) {
-    if (actions.length <= 1 || !env.executeBatch) {
-      for (const a of actions) await this.execute(env, a, signal)
-      return
-    }
-    signal.throwIfAborted()
-    const start = this.elapsed()
-    this.firstAction ??= start
-    this.batchesMerged++
-    this.event('action_start', { action: { op: 'batch', actions } })
-    try {
-      await env.executeBatch(actions, signal)
-    } catch (error) {
-      this.event('action_error', { error: String(error) })
-      throw error
-    } finally {
-      this.execution.push([start, this.elapsed()])
-      this.event('action_end', { action: { op: 'batch', count: actions.length } })
     }
   }
   summary() {

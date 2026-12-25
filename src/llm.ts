@@ -1,6 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { config } from './config.ts'
-import type { Frame } from './env.ts'
 export type Call = { id: string; type: 'function'; function: { name: string; arguments: string } }
 type Part = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
 export type Message = {
@@ -49,59 +48,6 @@ export function pruneOldImages(messages: Message[], limit = config.history) {
         p.type === 'image_url' && remaining-- <= 0 ? { type: 'text', text: '[image omitted]' } : p,
       )
   }
-}
-export function estimateTextChars(messages: Message[]): number {
-  let total = 0
-  for (let i = 2; i < messages.length; i++) {
-    const c = messages[i].content
-    if (typeof c === 'string') total += c.length
-    else if (Array.isArray(c)) {
-      for (const p of c) if (p.type === 'text') total += p.text.length
-    }
-  }
-  return total
-}
-export function countUserTurns(messages: Message[]): number {
-  let count = 0
-  for (let i = 2; i < messages.length; i++) {
-    const m = messages[i]
-    if (m.role === 'user' && !(typeof m.content === 'string' && m.content.startsWith('[EPISODE_MEMORY]'))) {
-      count++
-    }
-  }
-  return count
-}
-export function sanitizeLatestInspectOutput(messages: Message[]) {
-  for (let i = messages.length - 1; i >= 2; i--) {
-    const m = messages[i]
-    if (m.role !== 'user') continue
-    const strip = (t: string) => {
-      const idx = t.indexOf('[INSPECT_OUTPUT]')
-      if (idx < 0) return t
-      return (
-        t.slice(0, idx) +
-        '[INSPECT_OUTPUT omitted after upstream safety filter; re-query a smaller targeted slice if needed]'
-      )
-    }
-    if (typeof m.content === 'string') m.content = strip(m.content)
-    else if (Array.isArray(m.content)) {
-      m.content = m.content.map((p) => (p.type === 'text' ? { ...p, text: strip(p.text) } : p))
-    }
-    break
-  }
-}
-export function appendFrame(messages: Message[], frame: Frame, text: string, prune = true) {
-  messages.push({
-    role: 'user',
-    content: [
-      { type: 'text', text },
-      {
-        type: 'image_url',
-        image_url: { url: 'data:image/jpeg;base64,' + frame.jpeg.toString('base64') },
-      },
-    ],
-  })
-  if (prune) pruneOldImages(messages, config.history)
 }
 export function stripRecapSection(text: string): string {
   const lines = text.split('\n')
