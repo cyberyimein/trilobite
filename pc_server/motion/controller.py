@@ -25,6 +25,7 @@ from ..config.motion import (
     POSITION_SETTLE_TOL_CM,
     ROTATION_REACHED_TOL_DEG,
     ROTATION_SETTLE_TOL_DEG,
+    TOUCH_GUARD_HOLD_SPEED_SCALE,
     TOUCH_GUARD_LOW_SPEED_SCALE,
     TOUCH_GUARD_MAX_STEP_CM,
     VELOCITY_SETTLE_TOL_CM_S,
@@ -620,10 +621,20 @@ class MotionController:
         if operation == "descend":
             settle_step_cap = DESCEND_MAX_STEP_CM
             steps = max(steps, math.ceil(abs(bounded_delta[2]) / DESCEND_MAX_STEP_CM))
-        elif touch_guard_enabled and distance > 1e-6 and motion_speed <= TOUCH_GUARD_LOW_SPEED_SCALE:
-            # Fine-step slow tactile-probe moves (speed <= 0.2) so compliant directional
-            # CONTACT_STOP triggers cleanly below the 15N COLLISION_ESTOP ceiling without
-            # burning control-step budget on fast open-air transport moves.
+        elif touch_guard_enabled and distance > 1e-6 and (
+            motion_speed <= TOUCH_GUARD_LOW_SPEED_SCALE
+            or (
+                motion_speed <= TOUCH_GUARD_HOLD_SPEED_SCALE
+                and reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+            )
+            or (
+                motion_speed < TOUCH_GUARD_HOLD_SPEED_SCALE
+                and getattr(backend, "backend_name", "") == "maniskill"
+            )
+        ):
+            # Fine-step tactile-probe (<=0.2) and controlled holding/ManiSkill approach moves (<=0.5)
+            # so compliant directional CONTACT_STOP triggers cleanly below the 15N COLLISION_ESTOP
+            # ceiling without burning control-step budget on fast open-air transport moves.
             settle_step_cap = TOUCH_GUARD_MAX_STEP_CM
             steps = max(steps, math.ceil(distance / TOUCH_GUARD_MAX_STEP_CM))
         if reflex.keep_level:
@@ -729,9 +740,22 @@ class MotionController:
                     break
                 step_cmd_cm = math.dist(step_start_pos, settle_waypoint)
                 step_act_cm = step_cmd_cm - math.dist(settle_waypoint, final_position)
-                reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)
-                if reflex.locked:
-                    raise MotionError(reflex.lock_reason or "HARD_STALL")
+                post_err = math.dist(final_position, target)
+                if post_err <= reached_tol:
+                    # Already within reached tolerance: settling tail is bonus damping only,
+                    # never escalate static equilibrium / gravity sag into a false HARD_STALL.
+                    post_vel = getattr(backend, "ee_vel_cm_s", (0.0, 0.0, 0.0))
+                    post_vel_mag = (
+                        math.sqrt(sum(float(v) * float(v) for v in post_vel))
+                        if isinstance(post_vel, (tuple, list)) and len(post_vel) >= 3
+                        else 0.0
+                    )
+                    if post_vel_mag <= VELOCITY_SETTLE_TOL_CM_S and abs(step_act_cm) < 0.02:
+                        break
+                else:
+                    reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)
+                    if reflex.locked:
+                        raise MotionError(reflex.lock_reason or "HARD_STALL")
         maintain_grip_after_motion()
         # If home was requested on a backend with a reference home_rpy_deg, unwind wrist yaw
         # toward home_rpy_deg so joint7 limit lockouts are cleared cleanly.

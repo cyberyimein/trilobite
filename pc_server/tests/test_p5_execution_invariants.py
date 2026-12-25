@@ -192,6 +192,47 @@ class P5ExecutionInvariantsTests(unittest.TestCase):
         self.assertEqual(backend.clock.physics_steps, steps_before)
         self.assertEqual(len(executor.actions), actions_before)
 
+    def test_fine_step_touch_guard_covers_holding_approach_speeds_up_to_0_5(self) -> None:
+        """Bug 1 regression: HOLDING moves at speed=0.2/0.35/0.45/0.5 must use fine 0.3 cm steps + gentleTouch."""
+        for speed in (0.2, 0.35, 0.45, 0.5):
+            backend = MockSimBackend()
+            controller = MotionController()
+            reflex = ReflexEngine()
+            reflex.hold_state = HoldState.HOLDING
+            backend.grasped = True
+            backend.grip_width_cm = 3.0
+            recorded_controls: list[dict] = []
+            orig_move = backend.move_tcp
+
+            def spy_move(target, control=None):
+                recorded_controls.append(dict(control or {}))
+                return orig_move(target, control)
+
+            backend.move_tcp = spy_move  # type: ignore[method-assign]
+            res = controller.execute("move_delta", [0.0, 2.0, 0.0, speed], backend, reflex)
+            self.assertEqual(res["note"], "COMPLETED")
+            self.assertGreaterEqual(len(recorded_controls), 7, f"speed={speed} must use <=0.3cm fine steps")
+            self.assertTrue(all(c.get("gentleTouch") is True for c in recorded_controls))
+
+    def test_settling_tail_static_gravity_sag_within_reached_tol_never_false_hard_stalls(self) -> None:
+        """Bug 2 regression: static 0.20 cm Z sag within reached_tol (0.35 cm) must complete without HARD_STALL."""
+        backend = MockSimBackend()
+        controller = MotionController()
+        reflex = ReflexEngine()
+        orig_move = backend.move_tcp
+
+        def saggy_move(target, control=None):
+            # Simulate 0.20 cm steady-state gravity sag in Z (> settle_tol 0.15 cm, <= reached_tol 0.35 cm)
+            ok = orig_move((target[0], target[1], target[2] - 0.20), control)
+            backend.ee_vel_cm_s = (0.0, 0.0, 0.0)
+            return ok
+
+        backend.move_tcp = saggy_move  # type: ignore[method-assign]
+        res = controller.execute("move_delta", [0.0, -2.0, 0.0, 0.2], backend, reflex)
+        self.assertEqual(res["note"], "COMPLETED")
+        self.assertFalse(reflex.locked, "Static sag within reached_tol must never trigger HARD_STALL lock")
+        self.assertFalse(any(ev.get("code") in {"MOTION_STALL", "HARD_STALL"} for ev in reflex.events))
+
 
 if __name__ == "__main__":
     unittest.main()

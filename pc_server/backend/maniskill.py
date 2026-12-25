@@ -254,6 +254,8 @@ class SimBackend(Protocol):
 class MockSimBackend:
     """Pure-Python deterministic tabletop robot with a pinhole wrist camera."""
 
+    backend_name: str = "mock"
+
     def __init__(
         self,
         seed: int = 0,
@@ -897,6 +899,8 @@ class MockSimBackend:
 
 class ManiSkillBackend:
     """Thin adapter for a ManiSkill3 environment installed on the PC host."""
+
+    backend_name: str = "maniskill"
 
     def __init__(self, task: str = "PickCube-v1", observation_mode: str = "sensors", **env_options: Any) -> None:
         try:
@@ -1693,7 +1697,13 @@ class ManiSkillBackend:
         pos = []
         for axis, value in enumerate(delta_cm):
             if gentle:
-                gain = PD_LOW_DESCENT_GAIN if (axis == 2 and float(value) < 0.0) else PD_GENTLE_TOUCH_GAIN
+                if axis == 2:
+                    # Keep full anti-gravity Z stiffness when holding altitude or lifting (+Z)
+                    # so gentle horizontal/slow moves do not suffer steady-state gravity sag;
+                    # soften only downward (-Z) descent to prevent tabletop impact spikes.
+                    gain = PD_LOW_DESCENT_GAIN if float(value) < 0.0 else PD_POS_GAIN
+                else:
+                    gain = PD_GENTLE_TOUCH_GAIN
             elif axis == 2 and float(value) < 0.0 and self.ee_pos_cm[2] < PD_LOW_DESCENT_Z_CM:
                 gain = PD_LOW_DESCENT_GAIN
             else:
