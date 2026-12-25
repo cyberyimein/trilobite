@@ -1,4 +1,4 @@
-import type { Goal, PixelMeasurement, RawSummary, RegionMeasurement, SensorPacket, TelemetryFrame } from './robot-types.ts'
+import type { Goal, MotionPreviewResult, PixelMeasurement, RawSummary, RegionMeasurement, SensorPacket, TelemetryFrame } from './robot-types.ts'
 
 export type WakePriority = 'P0' | 'P1' | 'P2'
 
@@ -23,6 +23,7 @@ export type WakeBundle = {
   recentMeasurements?: PixelMeasurement[]
   recentRegions?: RegionMeasurement[]
   exploreSummaries?: Record<string, unknown>[]
+  motionPreview?: MotionPreviewResult
   highResSnapshot?: import('./robot-types.ts').HighResSnapshot
   snapshotError?: string
   [key: string]: unknown

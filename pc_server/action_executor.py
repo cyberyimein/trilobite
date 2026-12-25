@@ -36,6 +36,7 @@ from .joint_guard import guarded_move
 from .explore_session import ExploreSessionManager
 from .maniskill_env import MockSimBackend, SimBackend
 from .motion_controller import MotionController, MotionError
+from .motion_preview import preview_motion_candidates
 from .reflex_engine import HoldState, ReflexEngine
 from .spatial_memory import DynamicSpatialMemory
 
@@ -1347,10 +1348,24 @@ class ActionExecutor:
 
             self.motion.last_feedback = {}
             self.motion.last_path_check = None
+            preview_result: dict[str, Any] | None = None
             try:
-                result = self.motion.execute(op_name, list(args), self.backend, self.reflex, exec_obs)
-                status = "COMPLETED"
-                note = str(result.get("note", "COMPLETED"))
+                if op_name == "preview_motion":
+                    preview_result = preview_motion_candidates(
+                        self.backend,
+                        self.reflex,
+                        list(args),
+                        keep_level=False,
+                        episode_id=session.episode_id,
+                        observation_id=int(observation_id),
+                    )
+                    result = {"note": "PREVIEWED", "_readOnly": True}
+                    status = "COMPLETED"
+                    note = "PREVIEWED"
+                else:
+                    result = self.motion.execute(op_name, list(args), self.backend, self.reflex, exec_obs)
+                    status = "COMPLETED"
+                    note = str(result.get("note", "COMPLETED"))
             except (MotionError, ValueError, RuntimeError, TypeError) as error:
                 result = {}
                 status = "FAILED"
@@ -1374,7 +1389,11 @@ class ActionExecutor:
                 session.actions_executed += 1
                 self.spatial_memory.observe_motion_segment(prev_pos, cur_pos, holding=False)
 
-            new_obs = self._capture_with_size(EXPLORE_IMAGE_SIZE)
+            new_obs = (
+                session.current_obs
+                if (op_name == "preview_motion" and session.current_obs is not None)
+                else self._capture_with_size(EXPLORE_IMAGE_SIZE)
+            )
             session.current_obs = new_obs
             session.current_obs_id = int(new_obs.get("observationId", 0))
             measurement = result.get("measurement")
@@ -1424,6 +1443,7 @@ class ActionExecutor:
                 **({"motionFeedback": self.motion.last_feedback} if is_motion and getattr(self.backend,"observation_mode",None) != "vision" else {}),
                 **({"pathCheck": self.motion.last_path_check} if is_motion and self.motion.last_path_check else {}),
                 **({"regionMeasurement": region} if region else {}),
+                **({"motionPreview": preview_result} if preview_result is not None else {}),
                 **({"measurement": measurement, "measurementId": measurement_id} if measurement is not None else {}),
             }
             session.action_receipts[int(action_id)] = dict(ack)
@@ -1448,6 +1468,52 @@ class ActionExecutor:
     def explore_summary(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             return self.explore.submit_summary(payload)
+
+    def preview_motion(
+        self,
+        episode_id: str,
+        candidates: Any,
+        keep_level: bool | None = None,
+    ) -> dict[str, Any]:
+        """Read-only multi-step kinematic preview (0 physics steps, zero state mutation)."""
+        with self._lock:
+            obs_id = (
+                int(self.last_observation.get("observationId", 0))
+                if isinstance(self.last_observation, dict)
+                else 0
+            )
+            if episode_id and self._episode_id and str(episode_id) != self._episode_id:
+                return {
+                    "type": "preview_motion_result",
+                    "ok": False,
+                    "episodeId": str(self._episode_id),
+                    "observationId": obs_id,
+                    "physicsStep": int(self.backend.clock.physics_steps),
+                    "collisionChecked": False,
+                    "reason": "episode_mismatch",
+                    "results": [],
+                }
+            effective_keep_level = self.reflex.keep_level if keep_level is None else bool(keep_level)
+            try:
+                return preview_motion_candidates(
+                    self.backend,
+                    self.reflex,
+                    candidates,
+                    keep_level=effective_keep_level,
+                    episode_id=self._episode_id or str(episode_id),
+                    observation_id=obs_id,
+                )
+            except (ValueError, RuntimeError, TypeError) as error:
+                return {
+                    "type": "preview_motion_result",
+                    "ok": False,
+                    "episodeId": str(self._episode_id or episode_id),
+                    "observationId": obs_id,
+                    "physicsStep": int(self.backend.clock.physics_steps),
+                    "collisionChecked": False,
+                    "reason": str(error),
+                    "results": [],
+                }
 
     def get_health(self) -> dict[str, Any]:
         return {

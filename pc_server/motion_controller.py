@@ -520,7 +520,8 @@ class MotionController:
             orient_settle_tol = min(orient_tol, ROTATION_SETTLE_TOL_DEG)
             angle_step_deg = math.degrees(PD_ACTION_ROT_SCALE_RAD)
             steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(maximum_axis_delta / angle_step_deg))
-            for index in range(1, steps + MAX_ORIENT_SETTLE_EXTRA_STEPS + 1):
+            max_steps = max(steps, math.ceil(maximum_axis_delta / YAW_TRACK_DEG_PER_STEP)) + MAX_ORIENT_SETTLE_EXTRA_STEPS
+            for index in range(1, max_steps + 1):
                 if index <= steps:
                     intermediate = tuple(current_rpy[axis] + shortest_deltas[axis] * index / steps for axis in range(3))
                 else:

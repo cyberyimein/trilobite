@@ -8,13 +8,16 @@ import type {
   Goal,
   GoalKind,
   HighResSnapshot,
+  MotionPreviewCandidate,
+  MotionPreviewOp,
+  MotionPreviewStep,
   SpatialMemoryPatch,
   SpatialMemoryUpsert,
   TelemetryFrame,
 } from './robot-types.ts'
 import type { WakeBundle } from './wake-manager.ts'
 
-export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'EXPLORE' | 'VIEW_BASE_DEPTH' | 'TASK_DONE' | 'TASK_FAIL'
+export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'EXPLORE' | 'VIEW_BASE_DEPTH' | 'PREVIEW_MOTION' | 'TASK_DONE' | 'TASK_FAIL'
 
 export type GoalPlan = {
   diagnosis: string
@@ -22,6 +25,8 @@ export type GoalPlan = {
   spatial_memory_patch?: SpatialMemoryPatch
   queue_op: QueueOperation
   explore_objective?: string
+  preview_candidates?: MotionPreviewCandidate[]
+  preview_keep_level?: boolean
   request_recovery: boolean
   fail_reason?: string
   goals: Goal[]
@@ -31,7 +36,7 @@ export type ExploreStepDecision = {
   thought?: string
   end: boolean
   reason?: string
-  actions: Array<{ op: string; args: (number | string)[] }>
+  actions: Array<{ op: string; args: unknown[] }>
   rawText: string
   usage?: Stats['usage']
 }
@@ -89,7 +94,10 @@ const goalKinds = new Set<GoalKind>([
   'APPROACH', 'ALIGN', 'GRASP', 'TRANSPORT', 'PLACE', 'PUSH', 'INSPECT', 'RECOVER',
 ])
 const queueOperations = new Set<QueueOperation>([
-  'REPLACE_ALL', 'PREEMPT_INSERT', 'APPEND', 'EXPLORE', 'VIEW_BASE_DEPTH', 'TASK_DONE', 'TASK_FAIL',
+  'REPLACE_ALL', 'PREEMPT_INSERT', 'APPEND', 'EXPLORE', 'VIEW_BASE_DEPTH', 'PREVIEW_MOTION', 'TASK_DONE', 'TASK_FAIL',
+])
+const previewAllowedOps = new Set<MotionPreviewOp>([
+  'move_delta', 'move_to', 'move_ee', 'descend', 'rotate', 'orient',
 ])
 const holdProfiles = new Set(['off', 'fragile', 'normal', 'firm'])
 const approachHints = new Set(['top_down', 'front', 'side', 'any'])
@@ -312,9 +320,66 @@ function validateSpatialMemoryPatch(value: unknown): SpatialMemoryPatch | undefi
   return (patch.upsert?.length || patch.delete?.length) ? patch : undefined
 }
 
+function validatePreviewCandidates(value: unknown): MotionPreviewCandidate[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length < 1 || value.length > 4) {
+    throw new Error('Invalid Brain response: preview_candidates must be an array with 1 to 4 entries.')
+  }
+  const usedIds = new Set<string>()
+  return value.map((cand, idx): MotionPreviewCandidate => {
+    if (!isRecord(cand)) throw new Error(`Invalid Brain response: preview_candidates[${idx}] must be an object.`)
+    assertAllowedKeys(cand, ['id', 'steps'], `preview_candidates[${idx}]`)
+    const id = nonEmptyString(cand.id, `preview_candidates[${idx}].id`, 64)
+    if (usedIds.has(id)) throw new Error(`Invalid Brain response: duplicate preview candidate id ${id}.`)
+    usedIds.add(id)
+    if (!Array.isArray(cand.steps) || cand.steps.length < 1 || cand.steps.length > 8) {
+      throw new Error(`Invalid Brain response: preview_candidates[${idx}].steps must have 1 to 8 entries.`)
+    }
+    const steps = cand.steps.map((step, sIdx): MotionPreviewStep => {
+      if (!isRecord(step)) throw new Error(`Invalid Brain response: preview_candidates[${idx}].steps[${sIdx}] must be an object.`)
+      assertAllowedKeys(step, ['op', 'args'], `preview_candidates[${idx}].steps[${sIdx}]`)
+      if (typeof step.op !== 'string' || !previewAllowedOps.has(step.op as MotionPreviewOp)) {
+        throw new Error(`Invalid Brain response: unsupported preview op ${String(step.op)}.`)
+      }
+      const op = step.op as MotionPreviewOp
+      if (!Array.isArray(step.args)) {
+        throw new Error(`Invalid Brain response: preview step ${op} args must be an array.`)
+      }
+      const nums = step.args.map((v, aIdx) => {
+        if (typeof v !== 'number' || !Number.isFinite(v)) {
+          throw new Error(`Invalid Brain response: preview step ${op} args[${aIdx}] must be a finite number.`)
+        }
+        return v
+      })
+      if (op === 'move_delta' || op === 'move_to' || op === 'move_ee') {
+        if (nums.length !== 3 && nums.length !== 4) {
+          throw new Error(`Invalid Brain response: preview ${op} requires 3 or 4 numeric args.`)
+        }
+        if (nums.length === 4) boundedNumber(nums[3], `${op}.speed`, 0.05, 1)
+      } else if (op === 'descend') {
+        if (nums.length !== 1 && nums.length !== 2) {
+          throw new Error('Invalid Brain response: preview descend requires 1 or 2 numeric args.')
+        }
+        if (nums[0] < -30 || nums[0] >= 0) {
+          throw new Error('Invalid Brain response: preview descend dz must be in [-30, 0).')
+        }
+        if (nums.length === 2) boundedNumber(nums[1], 'descend.touch', 0.01, 20)
+      } else if (op === 'rotate') {
+        if (nums.length !== 1) throw new Error('Invalid Brain response: preview rotate requires 1 numeric arg.')
+        boundedNumber(nums[0], 'rotate.dyaw', -180, 180)
+      } else if (op === 'orient') {
+        if (nums.length !== 3) throw new Error('Invalid Brain response: preview orient requires 3 numeric args.')
+        nums.forEach((v, ci) => boundedNumber(v, `orient[${ci}]`, -360, 360))
+      }
+      return { op, args: nums }
+    })
+    return { id, steps }
+  })
+}
+
 function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): GoalPlan {
   if (!isRecord(value)) throw new Error('Invalid Brain response: expected a JSON object.')
-  assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'spatial_memory_patch', 'queue_op', 'explore_objective', 'request_recovery', 'fail_reason', 'goals'], 'plan')
+  assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'spatial_memory_patch', 'queue_op', 'explore_objective', 'preview_candidates', 'preview_keep_level', 'request_recovery', 'fail_reason', 'goals'], 'plan')
   const diagnosis = nonEmptyString(value.diagnosis, 'diagnosis')
   if (typeof value.queue_op !== 'string' || !queueOperations.has(value.queue_op as QueueOperation)) {
     throw new Error('Invalid Brain response: queue_op is unsupported.')
@@ -326,14 +391,21 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
   const factsPatch = value.facts_patch === undefined ? undefined : stringArray(value.facts_patch, 'facts_patch', 60, 1000)
   const spatialMemoryPatch = validateSpatialMemoryPatch(value.spatial_memory_patch)
   const exploreObjective = optionalString(value.explore_objective, 'explore_objective', 1000)
+  const previewCandidates = validatePreviewCandidates(value.preview_candidates)
+  if (value.preview_keep_level !== undefined && typeof value.preview_keep_level !== 'boolean') {
+    throw new Error('Invalid Brain response: preview_keep_level must be a boolean.')
+  }
   const failReason = optionalString(value.fail_reason, 'fail_reason', 1000)
   if (queueOp === 'TASK_FAIL' && !failReason) throw new Error('Invalid Brain response: TASK_FAIL requires fail_reason.')
+  if (queueOp === 'PREVIEW_MOTION' && !previewCandidates?.length) {
+    throw new Error('Invalid Brain response: PREVIEW_MOTION requires 1 to 4 preview_candidates.')
+  }
   if (!Array.isArray(value.goals) || value.goals.length > 40) {
     throw new Error('Invalid Brain response: goals must be an array with at most forty entries.')
   }
   const goals = value.goals.map((goal) => validateGoal(goal, epoch, usedIds))
-  if (queueOp === 'TASK_DONE' || queueOp === 'TASK_FAIL' || queueOp === 'EXPLORE' || queueOp === 'VIEW_BASE_DEPTH') {
-    if (goals.length) throw new Error('Invalid Brain response: terminal/explore/depth-view queue operations cannot include goals.')
+  if (queueOp === 'TASK_DONE' || queueOp === 'TASK_FAIL' || queueOp === 'EXPLORE' || queueOp === 'VIEW_BASE_DEPTH' || queueOp === 'PREVIEW_MOTION') {
+    if (goals.length) throw new Error('Invalid Brain response: terminal/explore/depth-view/preview queue operations cannot include goals.')
   } else if (!goals.length) {
     throw new Error('Invalid Brain response: queue operations require at least one goal.')
   }
@@ -343,6 +415,8 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
     ...(spatialMemoryPatch && { spatial_memory_patch: spatialMemoryPatch }),
     queue_op: queueOp,
     ...(exploreObjective && { explore_objective: exploreObjective }),
+    ...(previewCandidates && { preview_candidates: previewCandidates }),
+    ...(value.preview_keep_level !== undefined && { preview_keep_level: value.preview_keep_level }),
     request_recovery: value.request_recovery,
     ...(failReason && { fail_reason: failReason }),
     goals,
@@ -630,17 +704,26 @@ export class Brain {
       return { end: true, reason: 'explore_invalid_object', actions: [], rawText: response.content, usage: response.usage }
     }
     const end = parsed.end === true || String(parsed.op ?? parsed.action ?? '').toUpperCase() === 'END'
-    const actions: Array<{ op: string; args: (number | string)[] }> = []
+    const actions: Array<{ op: string; args: unknown[] }> = []
     if (!end) {
       if (Array.isArray(parsed.actions)) {
         for (const item of parsed.actions) {
-          if (isRecord(item) && typeof item.op === 'string' && Array.isArray(item.args)) {
-            actions.push({ op: item.op, args: item.args as (number | string)[] })
+          if (isRecord(item) && typeof item.op === 'string') {
+            const rawArgs = Array.isArray(item.args)
+              ? item.args
+              : item.op === 'preview_motion' && Array.isArray(item.candidates)
+                ? item.candidates
+                : undefined
+            if (rawArgs) actions.push({ op: item.op, args: rawArgs })
           }
         }
       } else if (typeof (parsed.op ?? parsed.action) === 'string') {
         const op = String(parsed.op ?? parsed.action)
-        const args = Array.isArray(parsed.args) ? (parsed.args as (number | string)[]) : []
+        const args = Array.isArray(parsed.args)
+          ? parsed.args
+          : op === 'preview_motion' && Array.isArray(parsed.candidates)
+            ? parsed.candidates
+            : []
         actions.push({ op, args })
       }
     }
@@ -733,6 +816,7 @@ export class Brain {
         ...(bundle.recentMeasurements?.length ? { recentMeasurements: bundle.recentMeasurements } : {}),
         ...(bundle.recentRegions?.length ? { recentRegions: bundle.recentRegions } : {}),
         ...(bundle.exploreSummaries?.length ? { exploreSummaries: bundle.exploreSummaries } : {}),
+        ...(bundle.motionPreview ? { motionPreview: bundle.motionPreview } : {}),
         snapshotError: bundle.snapshotError,
       }),
     ].join('\n')

@@ -10,6 +10,8 @@ import type {
   Goal,
   GoalAck,
   HighResSnapshot,
+  MotionPreviewCandidate,
+  MotionPreviewResult,
   PreemptAck,
   PreemptRequest,
   ReflexEvent,
@@ -45,10 +47,14 @@ export interface RobotEnv {
     actionId: number
     observationId: number
     op: string
-    args: (number | string)[]
+    args: unknown[]
   }): Promise<ExploreActionAck>
   exploreEnd?(req: { sessionId: string; requestId: string; reason: string }): Promise<ExploreResult>
   exploreSummary?(payload: ExploreSummaryPayload): Promise<ExploreSummaryAck>
+  previewMotion?(
+    req: { episodeId: string; candidates: MotionPreviewCandidate[]; keepLevel?: boolean },
+    signal?: AbortSignal,
+  ): Promise<MotionPreviewResult>
   submitOpcode(action: RobotAction): Promise<SubmitResult>
   requestRecovery(episodeId: string, requestId: string, lockId: string): Promise<RecoveryAck>
   preempt(req: PreemptRequest): Promise<PreemptAck>
@@ -522,7 +528,7 @@ export class ManiSkillRobotEnv implements RobotEnv {
     actionId: number
     observationId: number
     op: string
-    args: (number | string)[]
+    args: unknown[]
   }): Promise<ExploreActionAck> {
     const socket = await this.connect()
     const response = this.waitForWireMessage(
@@ -557,6 +563,17 @@ export class ManiSkillRobotEnv implements RobotEnv {
     )
     socket.send(JSON.stringify({ type: 'explore_summary', ...payload }))
     return (await response) as unknown as ExploreSummaryAck
+  }
+
+  async previewMotion(
+    req: { episodeId: string; candidates: MotionPreviewCandidate[]; keepLevel?: boolean },
+    signal?: AbortSignal,
+  ): Promise<MotionPreviewResult> {
+    return (await this.http('/preview/motion', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      ...(signal && { signal }),
+    })) as MotionPreviewResult
   }
 
   async highResSnapshot(signal?: AbortSignal, options?: { includeBaseDepth?: boolean }) {
@@ -816,7 +833,7 @@ export class MockRobotEnv implements RobotEnv {
     actionId: number
     observationId: number
     op: string
-    args: (number | string)[]
+    args: unknown[]
   }): Promise<ExploreActionAck> {
     if (!this.exploreActive || req.sessionId !== this.exploreSessionId) {
       return { type: 'explore_action_ack', sessionId: req.sessionId, actionId: req.actionId, status: 'FAILED', note: 'session_mismatch' }
@@ -827,13 +844,31 @@ export class MockRobotEnv implements RobotEnv {
     }
     const cur = this.position()
     const obs = { ...this.makeTelemetry(), imageSize: 512 }
+    if (req.op === 'preview_motion') {
+      const motionPreview = await this.previewMotion({
+        episodeId: req.episodeId,
+        candidates: req.args as MotionPreviewCandidate[],
+      })
+      return {
+        type: 'explore_action_ack',
+        sessionId: req.sessionId,
+        actionId: req.actionId,
+        op: req.op,
+        status: 'COMPLETED',
+        note: 'PREVIEWED',
+        state: 'EXPLORING',
+        observationId: obs.observationId,
+        observation: obs,
+        motionPreview,
+      }
+    }
     if (req.op === 'measure_pixel') {
       if (req.args.length === 4) {
         return {
           type: 'explore_action_ack', sessionId: req.sessionId, actionId: req.actionId,
           op: req.op, status: 'COMPLETED', note: 'UNKNOWN', state: 'EXPLORING',
           observationId: obs.observationId, observation: obs,
-          regionMeasurement: unknownRegion(req.episodeId, req.observationId, req.actionId, req.args, obs.imageSize),
+          regionMeasurement: unknownRegion(req.episodeId, req.observationId, req.actionId, req.args as (number | string)[], obs.imageSize),
         }
       }
       const cam = req.args.length === 3 ? String(req.args[0]) : 'wrist'
@@ -1211,6 +1246,38 @@ export class MockRobotEnv implements RobotEnv {
       ...(options?.includeBaseDepth && this.currentFrame?.mosaicJpegB64
         ? { baseHeightRgb: this.currentFrame.mosaicJpegB64 }
         : {}),
+    }
+  }
+
+  async previewMotion(
+    req: { episodeId: string; candidates: MotionPreviewCandidate[]; keepLevel?: boolean },
+  ): Promise<MotionPreviewResult> {
+    const startPos = Array.isArray(this.sensor.eePosCm) ? (this.sensor.eePosCm as [number, number, number]) : ([0, 0, 15] as [number, number, number])
+    const startRpy = Array.isArray(this.sensor.eeRpyDeg) ? (this.sensor.eeRpyDeg as [number, number, number]) : ([180, 0, 0] as [number, number, number])
+    return {
+      type: 'preview_motion_result',
+      ok: true,
+      episodeId: req.episodeId || this.episodeId,
+      observationId: this.currentFrame?.observationId ?? 0,
+      physicsStep: this.currentFrame?.physicsStep ?? 0,
+      startPosCm: startPos,
+      startRpyDeg: startRpy,
+      startMinJointMarginDeg: 25,
+      collisionChecked: false,
+      results: req.candidates.map((cand) => ({
+        id: cand.id,
+        reachable: true,
+        completedSteps: cand.steps.length,
+        totalSteps: cand.steps.length,
+        failedStepIndex: null,
+        blockedReason: null,
+        reachedPosCm: startPos,
+        reachedRpyDeg: startRpy,
+        reachedFraction: 1,
+        minJointMarginDeg: 20,
+        limitingJoint: { joint: 6, side: 'upper', marginDeg: 20 },
+        workspaceClamped: false,
+      })),
     }
   }
 

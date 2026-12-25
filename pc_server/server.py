@@ -1020,6 +1020,15 @@ def create_app(
     async def explore_summary_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(service.explore_summary, payload)
 
+    @app.post("/preview/motion", dependencies=auth_dependencies)
+    async def preview_motion_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            service.preview_motion,
+            str(payload.get("episodeId", service.episode_id or "")),
+            payload.get("candidates"),
+            payload.get("keepLevel"),
+        )
+
     @app.post("/spatial_memory", dependencies=auth_dependencies)
     async def spatial_memory_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(

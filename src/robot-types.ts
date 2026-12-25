@@ -215,6 +215,48 @@ export type ExploreStartAck = {
   startObservationId?: number
   observation?: TelemetryFrame
 }
+export type MotionPreviewOp = 'move_delta' | 'move_to' | 'move_ee' | 'descend' | 'rotate' | 'orient'
+export type MotionPreviewStep = {
+  op: MotionPreviewOp
+  args: number[]
+}
+export type MotionPreviewCandidate = {
+  id: string
+  steps: MotionPreviewStep[]
+}
+export type MotionPreviewCandidateResult = {
+  id: string
+  reachable: boolean
+  completedSteps: number
+  totalSteps: number
+  failedStepIndex: number | null
+  blockedReason: string | null
+  reachedPosCm: Vec3
+  reachedRpyDeg: Vec3
+  reachedFraction: number
+  minJointMarginDeg: number
+  limitingJoint: {
+    joint?: number
+    side?: 'lower' | 'upper'
+    marginDeg: number
+    predictedMarginDeg?: number
+    trend?: string
+  } | null
+  workspaceClamped: boolean
+}
+export type MotionPreviewResult = {
+  type?: 'preview_motion_result'
+  ok: boolean
+  episodeId?: string
+  observationId?: number
+  physicsStep?: number
+  startPosCm?: Vec3
+  startRpyDeg?: Vec3
+  startMinJointMarginDeg?: number
+  collisionChecked: boolean
+  reason?: string
+  results: MotionPreviewCandidateResult[]
+}
 export type ExploreActionAck = {
   type?: 'explore_action_ack'
   sessionId: string
@@ -231,6 +273,7 @@ export type ExploreActionAck = {
   observation?: TelemetryFrame
   regionMeasurement?: RegionMeasurement
   motionFeedback?: MotionFeedback
+  motionPreview?: MotionPreviewResult
   pathCheck?: PathCheck
   measurement?: PixelMeasurement & { measurementId?: number }
   measurementId?: number

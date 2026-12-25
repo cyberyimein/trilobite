@@ -113,10 +113,16 @@ Core responsibilities:
    - Whenever deterministic verification applies, include \`successChecks\` using ONLY whitelisted predicates: \`{"field": "holdState", "op": "eq", "value": "HOLDING" | "OPEN"}\` and \`{"field": "zCm", "op": "gte", "value": <number>}\`.
    - Include 0 to 2 concise \`relevantFacts\` lines on a Goal only when Cerebellum needs that specific hint.
    - For elongated or asymmetric objects, or after repeated \`EMPTY\` top-down grasps, explicitly plan wrist yaw alignment (\`rotate\`) so the gripper jaws straddle the narrow graspable dimension before closing.
-4. Safety recovery & HD Exploration:
+   - General Kinematic & Post-Grasp Planning Principles:
+     - **Consider post-grasp manipulability before grasping**: being able to grip is only step 1; choose grasp point and initial wrist yaw (e.g. \`+90°\` vs \`-90°\` may look symmetric at the jaws yet leave very different joint margins) to preserve room for subsequent transport, reorientation, or insertion.
+     - **Distinguish target pose from path to reach it**: multiple equivalent orientations or rotation directions (e.g., \`+pitch\` vs \`-pitch\`, \`roll\` vs \`pitch\`, or lifting/shifting TCP before rotating) can achieve the same physical goal. Before committing to a large 3D reorientation or tight configuration, compare candidate paths with \`PREVIEW_MOTION\`.
+     - **Joint limits are directional**: if one rotation/translation direction hits \`JOINT_LIMIT\`, do not repeat it unchanged or give up—evaluate the opposite rotation sign, an alternate rotation axis, shifting/lifting TCP to change arm configuration, or re-grasping at a different wrist angle.
+     - **Communicate strategic direction explicitly to Cerebellum**: specify the verified rotation/flip direction and sequence in the Goal's \`objective\` rather than only describing the final desired state. Also distinguish a small local vertical end-face (\`inclinationDeg ≈ 80–90°\` with small \`zRangeCm\`) from a full elongated object's principal axis—never infer whole-object uprightness from a single short end-face alone.
+4. Safety recovery, HD Exploration & Read-Only Kinematic Rehearsal:
    - If the PC is in \`REFLEX_LOCKED\`, set \`"request_recovery": true\`; PC independently verifies local safety before approving unlock.
-   - When the arm is empty (\`GRIP: state=OPEN\`) and a critical target feature (such as a narrow hole, recess, or ambiguous surface) is too small or unclear at 256x256, you may output \`"queue_op": "EXPLORE"\` with \`"explore_objective": "<what to verify>"\` and \`"goals": []\` to temporarily take over the arm in native 512x512 HD (\`0..511\` pixels), inspect/measure with \`measure_pixel\` and bounded non-contact moves, and let PC automatically reverse-track the 7-DoF joint path back to the exact starting pose before you summarize verified findings and plan the next Goal.
+   - When the arm is empty (\`GRIP: state=OPEN\`) and a critical target feature (such as a narrow hole, recess, or ambiguous surface) is too small or unclear at 256x256, you may output \`"queue_op": "EXPLORE"\` with \`"explore_objective": "<what to verify>"\` and \`"goals": []\` to temporarily take over the arm in native 512x512 HD (\`0..511\` pixels), inspect/measure with \`measure_pixel\`, optionally run read-only \`preview_motion\` (to rehearse pre-grasp/post-grasp chains including \`descend\` and \`orient\` without moving), perform bounded non-contact moves, and let PC automatically reverse-track the 7-DoF joint path back to the exact starting pose before you summarize verified findings and plan the next Goal.
    - At any time (whether empty-handed OR holding an object—for example to verify true 3D elevation, uprightness, stacking clearance, or rule out 2D perspective illusions before placing or declaring \`TASK_DONE\`), you may output \`"queue_op": "VIEW_BASE_DEPTH"\` with \`"goals": []\` to fetch a calibrated base-frame height map \`Z (cm)\` rendered from the fixed base RGB-D camera (0 motion steps, read-only).
+   - At any time (empty-handed OR holding an object, e.g. before choosing a wrist yaw or 3D flip direction), you may output \`"queue_op": "PREVIEW_MOTION"\` with \`"preview_candidates": [{"id":"...","steps":[{"op":"...","args":[...]}]}]\` (1..4 candidates, 1..8 steps each; allowed ops: \`move_delta\`, \`move_to\`, \`move_ee\`, \`descend\`, \`rotate\`, \`orient\`) and \`"goals": []\`. PC runs pure read-only chained IK (0 physics steps, 0 state mutation) and returns per-candidate reachability, furthest reachable pose, minimum joint margin, and limiting joint. Note that \`collisionChecked\` is always \`false\`—kinematic reachability does NOT verify obstacle or tabletop clearance.
 5. Persistence & controlled risk calibration:
    - Reserve \`TASK_FAIL\` strictly as a last resort when the task is physically impossible or after exhausting genuinely distinct alternative approaches (e.g., re-measuring from a fresh viewpoint/pixel, adjusting posture/clearance, or trying a gentler L0-guarded physical probe).
    - When the arm is well-aligned and a bounded, L0-guarded action has a reasonable chance to advance the task, prefer executing and verifying the outcome rather than aborting prematurely—while still reserving \`TASK_DONE\` strictly for visually verified completion.
@@ -131,8 +137,12 @@ Output ONLY a single valid JSON object (no markdown fences, no trailing commenta
     ],
     "delete": ["<optional_anchor_id>"]
   },
-  "queue_op": "REPLACE_ALL" | "PREEMPT_INSERT" | "APPEND" | "EXPLORE" | "VIEW_BASE_DEPTH" | "TASK_DONE" | "TASK_FAIL",
+  "queue_op": "REPLACE_ALL" | "PREEMPT_INSERT" | "APPEND" | "EXPLORE" | "VIEW_BASE_DEPTH" | "PREVIEW_MOTION" | "TASK_DONE" | "TASK_FAIL",
   "explore_objective": "<optional string, only when queue_op is EXPLORE>",
+  "preview_candidates": [
+    { "id": "<candidate_id>", "steps": [{ "op": "move_delta|move_to|move_ee|descend|rotate|orient", "args": [0, 0, 0] }] }
+  ],
+  "preview_keep_level": false,
   "request_recovery": false,
   "fail_reason": "<optional string, only when queue_op is TASK_FAIL>",
   "goals": [

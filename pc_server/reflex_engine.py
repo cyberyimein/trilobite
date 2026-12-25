@@ -577,7 +577,8 @@ class ReflexEngine:
         """Cancel arm movement while retaining the independent grip state."""
         return None
 
-    def guard_workspace(self, target_cm: tuple[float, float, float]) -> tuple[tuple[float, float, float], str | None]:
+    def check_workspace_readonly(self, target_cm: tuple[float, float, float]) -> tuple[tuple[float, float, float], str | None]:
+        """Pure read-only workspace check (never emits reflex events or mutates state)."""
         low_z = max(self.workspace[2][0], self.z_table_cm + TABLE_CLEARANCE_FLOOR_CM)
         limits = (self.workspace[0], self.workspace[1], (low_z, self.workspace[2][1]))
         target = tuple(float(value) for value in target_cm)
@@ -586,9 +587,14 @@ class ReflexEngine:
         if excess == 0:
             return clamped, None
         if excess <= WORKSPACE_CLAMP_TOLERANCE_CM:
-            self._emit("WORKSPACE_CLAMPED")
             return clamped, "WORKSPACE_CLAMPED"
         raise ValueError("WORKSPACE_REJECTED")
+
+    def guard_workspace(self, target_cm: tuple[float, float, float]) -> tuple[tuple[float, float, float], str | None]:
+        clamped, status = self.check_workspace_readonly(target_cm)
+        if status == "WORKSPACE_CLAMPED":
+            self._emit("WORKSPACE_CLAMPED")
+        return clamped, status
 
     def limit_step(self, delta_cm: tuple[float, float, float]) -> tuple[tuple[float, float, float], str | None]:
         delta = tuple(float(value) for value in delta_cm)

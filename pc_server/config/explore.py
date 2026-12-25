@@ -29,6 +29,6 @@ EXPLORE_FINAL_GRIP_DIFF_CM: float = 1.0
 EXPLORE_RETURN_SETTLE_STEPS: int = 15
 
 # Allowed opcodes during EXPLORE (Stage A read-only vs Stage C bounded motion)
-EXPLORE_READONLY_OPS = frozenset({"measure_pixel"})
+EXPLORE_READONLY_OPS = frozenset({"measure_pixel", "preview_motion"})
 EXPLORE_MOTION_OPS = frozenset({"move_delta", "move_ee", "move_to", "orient", "rotate", "align_pixel"})
 EXPLORE_FORBIDDEN_OPS = frozenset({"grip", "descend", "home"})

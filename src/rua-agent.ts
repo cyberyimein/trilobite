@@ -10,7 +10,7 @@ import { diff, grayscale } from './screen-watch.ts'
 import type { Trace } from './trace.ts'
 import { REGION_MAX_SIDE_PX, REGION_MIN_SIDE_PX } from './robot-opcode.ts'
 import type { RobotEnv } from './robot-env.ts'
-import type { EvaluateResult, Goal, LastActionFeedback, PathCheck, PixelMeasurement, RegionMeasurement, ReflexEvent, TelemetryFrame } from './robot-types.ts'
+import type { EvaluateResult, Goal, LastActionFeedback, MotionPreviewResult, PathCheck, PixelMeasurement, RegionMeasurement, ReflexEvent, TelemetryFrame } from './robot-types.ts'
 import { DeterministicDetector, translationOps, WakeManager, type WakeBundle, type WakeEvent, type WakeExecutionContext } from './wake-manager.ts'
 
 export type RuaResult = {
@@ -69,6 +69,7 @@ export class RuaAgent {
   private brainRetryTimer?: ReturnType<typeof setTimeout>
   private brainValidationFailures = 0
   private consecutiveBaseDepthViews = 0
+  private consecutiveMotionPreviews = 0
   private lookaheadRequestedForGoalId?: string
   private wakes = 0
   private done = false
@@ -122,6 +123,7 @@ export class RuaAgent {
     this.brainRetryTimer = undefined
     this.brainValidationFailures = 0
     this.consecutiveBaseDepthViews = 0
+    this.consecutiveMotionPreviews = 0
 
     const terminal = new Promise<RuaResult>((resolve) => {
       this.finish = resolve
@@ -377,7 +379,7 @@ export class RuaAgent {
   private async buildWakeBundle(
     events: WakeEvent[],
     wakeSignal?: AbortSignal,
-    options?: { includeBaseDepth?: boolean },
+    options?: { includeBaseDepth?: boolean; motionPreview?: MotionPreviewResult },
   ): Promise<WakeBundle> {
     let highResSnapshot
     let snapshotError: string | undefined
@@ -425,6 +427,7 @@ export class RuaAgent {
         ? { recentRegions: [...this.recentRegions] }
         : {}),
       ...(this.exploreSummaries.length ? { exploreSummaries: [...this.exploreSummaries] } : {}),
+      ...(options?.motionPreview ? { motionPreview: options.motionPreview } : {}),
       resetMetadata: this.resetMetadata,
     }
   }
@@ -533,6 +536,72 @@ export class RuaAgent {
       return
     }
     this.consecutiveBaseDepthViews = 0
+    if (turn.plan.queue_op === 'PREVIEW_MOTION') {
+      this.brain.commitTurn(turn.rawText, turn.factsPatch)
+      this.consecutiveMotionPreviews++
+      const disabledInVision = this.perception.mode === 'vision'
+      const unsupported = !this.options.env.previewMotion
+      const limitReached = this.consecutiveMotionPreviews > 2
+      if (disabledInVision || unsupported || limitReached) {
+        const reason = disabledInVision ? 'vision_mode_disabled' : unsupported ? 'preview_unsupported' : 'consecutive_limit'
+        const detail = disabledInVision
+          ? 'Kinematic motion preview is disabled in vision mode; proceed using RGB views only.'
+          : unsupported
+            ? 'Environment does not support PREVIEW_MOTION; proceed with normal Goal planning.'
+            : 'Kinematic motion preview was already run twice consecutively without moving; proceed with an actionable plan or terminal decision.'
+        this.traceEvent('motion_preview', { ok: false, reason, wakeGeneration: context.wakeGeneration })
+        const follow = await this.buildWakeBundle([{ code: 'PREVIEW_MOTION_UNAVAILABLE', priority: 'P2', detail }], context.signal)
+        if (context.isCurrent() && !this.terminalStarted) {
+          await this.handleBrainWake(follow, context)
+        }
+        return
+      }
+      let preview: MotionPreviewResult
+      try {
+        preview = await this.options.env.previewMotion!(
+          {
+            episodeId: this.episodeId,
+            candidates: turn.plan.preview_candidates ?? [],
+            ...(turn.plan.preview_keep_level !== undefined && { keepLevel: turn.plan.preview_keep_level }),
+          },
+          context.signal,
+        )
+      } catch (err) {
+        preview = {
+          type: 'preview_motion_result',
+          ok: false,
+          episodeId: this.episodeId,
+          collisionChecked: false,
+          reason: String(err),
+          results: [],
+        }
+      }
+      this.traceEvent('motion_preview', {
+        ok: preview.ok,
+        collisionChecked: preview.collisionChecked,
+        reason: preview.reason,
+        results: preview.results,
+        wakeGeneration: context.wakeGeneration,
+      })
+      const follow = await this.buildWakeBundle(
+        [
+          {
+            code: preview.ok ? 'PREVIEW_MOTION_READY' : 'PREVIEW_MOTION_UNAVAILABLE',
+            priority: 'P2',
+            detail: preview.ok
+              ? 'Read-only kinematic preview results attached (collisionChecked=false; 0 physics steps elapsed). Choose a reachable path or adjust strategy.'
+              : `Kinematic motion preview failed (${preview.reason ?? 'unknown'}); continue planning without preview.`,
+          },
+        ],
+        context.signal,
+        { motionPreview: preview },
+      )
+      if (context.isCurrent() && !this.terminalStarted) {
+        await this.handleBrainWake(follow, context)
+      }
+      return
+    }
+    this.consecutiveMotionPreviews = 0
     if (turn.plan.queue_op === 'EXPLORE') {
       this.brain.commitTurn(turn.rawText, turn.factsPatch)
       await this.runExploreSession(turn.plan.explore_objective ?? turn.plan.diagnosis, context)
@@ -712,7 +781,8 @@ export class RuaAgent {
         collectedMeasurements.length ? `Measurements so far: ${JSON.stringify(collectedMeasurements.slice(-6))}` : '',
         collectedActions.length ? `Last action: ${JSON.stringify(collectedActions.at(-1))}` : '',
         `For a patch use measure_pixel args [camera,u,v,sidePx] with integer side ${REGION_MIN_SIDE_PX}..${REGION_MAX_SIDE_PX}. Each surface has its own measurementId. Validate identity before use.`,
-        'Return ONLY a JSON object: either {"thought":"...","op":"measure_pixel","args":["base"|"wrist",u,v]} (or batch {"actions":[{"op":"measure_pixel","args":[...]}]}), or ONE bounded non-contact motion {"thought":"...","op":"move_delta"|"move_ee"|"move_to"|"orient"|"rotate"|"align_pixel","args":[...]}, or {"thought":"...","end":true,"reason":"..."} to return to start.',
+        'You may also run read-only multi-step kinematic rehearsal {"thought":"...","op":"preview_motion","args":[{"id":"plan_a","steps":[{"op":"rotate","args":[90]},{"op":"descend","args":[-8]},{"op":"move_delta","args":[0,0,12]},{"op":"orient","args":[180,-85,90]}]}]} (1..4 candidates; ops: move_delta/move_to/move_ee/descend/rotate/orient; 0 physics steps, does not consume EXPLORE motion budget; collisionChecked=false).',
+        'Return ONLY a JSON object: either {"thought":"...","op":"measure_pixel","args":["base"|"wrist",u,v]} or {"thought":"...","op":"preview_motion","args":[...]} (or read-only batch {"actions":[...]}), or ONE bounded non-contact motion {"thought":"...","op":"move_delta"|"move_ee"|"move_to"|"orient"|"rotate"|"align_pixel","args":[...]}, or {"thought":"...","end":true,"reason":"..."} to return to start.',
       ].filter(Boolean).join('\n')
       let decision
       try {
@@ -731,7 +801,7 @@ export class RuaAgent {
       let motionExecuted = false
       let hitRecovery = false
       for (const act of decision.actions) {
-        const isReadOnly = act.op === 'measure_pixel'
+        const isReadOnly = act.op === 'measure_pixel' || act.op === 'preview_motion'
         if (!isReadOnly && motionExecuted) break
         actionId++
         const ack = await this.options.env.exploreAction({
@@ -753,8 +823,22 @@ export class RuaAgent {
           collectedMeasurements.push({ ...ack.regionMeasurement })
           this.traceEvent('explore_region', { sessionId, actionId, region: ack.regionMeasurement })
         }
+        if (ack.motionPreview && this.perception.mode !== 'vision') {
+          this.traceEvent('explore_motion_preview', { sessionId, actionId, preview: ack.motionPreview })
+        }
         if (ack.measurement) collectedMeasurements.push(ack.measurement as unknown as Record<string, unknown>)
-        collectedActions.push({ actionId, op: act.op, status: ack.status, note: ack.note, actualDeltaCm: ack.actualDeltaCm, actualYawDeltaDeg: ack.actualYawDeltaDeg, motionFeedback: ack.motionFeedback, pathCheck: ack.pathCheck, observationId: currentObsId })
+        collectedActions.push({
+          actionId,
+          op: act.op,
+          status: ack.status,
+          note: ack.note,
+          actualDeltaCm: ack.actualDeltaCm,
+          actualYawDeltaDeg: ack.actualYawDeltaDeg,
+          motionFeedback: ack.motionFeedback,
+          ...(ack.motionPreview && this.perception.mode !== 'vision' ? { motionPreview: ack.motionPreview } : {}),
+          pathCheck: ack.pathCheck,
+          observationId: currentObsId,
+        })
         if (ack.status === 'STALE') {
           // Fresh HD observation is now loaded in currentObs/currentObsId; stop batch so Brain re-decides on the fresh frame.
           break

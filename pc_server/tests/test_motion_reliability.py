@@ -40,6 +40,26 @@ class MotionReliability(unittest.TestCase):
         res = self.m.execute("orient", [180.0, 10.0, 90.0], b, ReflexEngine())
         self.assertEqual(res["note"], "COMPLETED")
 
+    def test_orient_large_rotation_gets_pd_tracking_step_budget(self):
+        b = self.b
+        b.ee_rpy_deg = (180.0, 0.0, 90.0)
+
+        def pd_like_orient(rpy, control=None):
+            if not b.clock.step_control():
+                return False
+            # Simulate 20Hz PD controller moving ~2.2 deg/step toward commanded rpy
+            cur = list(b.ee_rpy_deg)
+            for i in range(3):
+                diff = ((rpy[i] - cur[i] + 180.0) % 360.0) - 180.0
+                cur[i] = ((cur[i] + max(-2.2, min(2.2, diff)) + 180.0) % 360.0) - 180.0
+            b.ee_rpy_deg = tuple(cur)
+            return True
+
+        b.orient_tcp = pd_like_orient  # type: ignore[method-assign]
+        res = self.m.execute("orient", [180.0, 80.0, 90.0], b, ReflexEngine())
+        self.assertEqual(res["note"], "COMPLETED")
+        self.assertAlmostEqual(b.ee_rpy_deg[1], 80.0, delta=1.5)
+
     def test_failed_receipt_preserves_actual_rotational_drift(self):
         e = ActionExecutor(self.b)
         ep = e.reset("test")["episodeId"]

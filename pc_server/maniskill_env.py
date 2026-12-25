@@ -308,6 +308,7 @@ class MockSimBackend:
         self.level_correction_count = 0
         self.control_history: list[dict[str, Any]] = []
         self.width_contraction_rate_cm_s = 0.0
+        self._preview_ik_fn: Any = None
 
     def reset(self, episode_id: str, seed: int | None = None) -> dict[str, Any]:
         if seed is not None:
@@ -478,6 +479,66 @@ class MockSimBackend:
         )
         qv7 = (self.ee_vel_cm_s[0] * 0.02, self.ee_vel_cm_s[1] * 0.02, self.ee_vel_cm_s[2] * 0.02, 0.0, 0.0, 0.0, 0.0)
         return (q7, qv7)
+
+    @staticmethod
+    def _default_mock_margins(
+        pos_cm: tuple[float, float, float],
+        rpy_deg: tuple[float, float, float],
+    ) -> list[tuple[float, float]]:
+        """Deterministic mock 7-DoF margins (lower, upper) in degrees for offline kinematic preview."""
+        radial_cm = math.hypot(pos_cm[0], pos_cm[1], pos_cm[2] - 15.0)
+        reach_margin = max(0.0, 65.0 - radial_cm)
+        pitch = ((float(rpy_deg[1]) + 180.0) % 360.0) - 180.0
+        yaw = ((float(rpy_deg[2]) + 180.0) % 360.0) - 180.0
+        return [
+            (90.0, 90.0),
+            (reach_margin, reach_margin),
+            (90.0, 90.0),
+            (reach_margin, reach_margin),
+            (90.0, 90.0),
+            (120.0 + pitch, 120.0 - pitch),
+            (165.0 + yaw, 165.0 - yaw),
+        ]
+
+    def begin_kinematic_preview(self) -> dict[str, Any]:
+        pos = tuple(float(v) for v in self.ee_pos_cm[:3])
+        rpy = tuple(float(v) for v in self.ee_rpy_deg[:3])
+        existing = getattr(self, "joint_margins_deg", None)
+        if existing:
+            margins = list(existing)
+        elif callable(self._preview_ik_fn):
+            seeded = self._preview_ik_fn(None, pos, rpy, pos, rpy)
+            if isinstance(seeded, tuple) and len(seeded) == 2 and isinstance(seeded[0], dict):
+                margins = list(seeded[1])
+            elif seeded is not None:
+                margins = list(seeded)
+            else:
+                margins = self._default_mock_margins(pos, rpy)
+        else:
+            margins = self._default_mock_margins(pos, rpy)
+        return {
+            "pos_cm": pos,
+            "rpy_deg": rpy,
+            "margins": margins,
+        }
+
+    def step_kinematic_preview(
+        self,
+        state: dict[str, Any],
+        cur_pos_cm: tuple[float, float, float],
+        cur_rpy_deg: tuple[float, float, float],
+        next_pos_cm: tuple[float, float, float],
+        next_rpy_deg: tuple[float, float, float],
+    ) -> tuple[dict[str, Any], list[tuple[float, float]]] | None:
+        if callable(self._preview_ik_fn):
+            result = self._preview_ik_fn(state, cur_pos_cm, cur_rpy_deg, next_pos_cm, next_rpy_deg)
+            if result is None:
+                return None
+            if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], dict):
+                return result
+            return ({"pos_cm": next_pos_cm, "rpy_deg": next_rpy_deg, "margins": result}, result)
+        next_margins = self._default_mock_margins(next_pos_cm, next_rpy_deg)
+        return ({"pos_cm": next_pos_cm, "rpy_deg": next_rpy_deg, "margins": next_margins}, next_margins)
 
     def capture_observation(self, image_size: int = NORMAL_IMAGE_SIZE) -> dict[str, Any]:
         self._next_observation_id += 1
@@ -1668,6 +1729,71 @@ class ManiSkillBackend:
             if predicted is None:
                 return None
             return margins_deg(self._unbatch(predicted), self.arm_limits)
+        except (ImportError, AttributeError, KeyError, TypeError, RuntimeError, ValueError) as error:
+            raise ValueError("joint_prediction_unavailable") from error
+
+    def begin_kinematic_preview(self) -> dict[str, Any]:
+        """Capture an immutable virtual kinematic state for read-only multi-step IK preview."""
+        try:
+            env = getattr(self.env, "unwrapped", self.env)
+            arm = env.agent.controller.controllers["arm"]
+            if not self.joint_margins_deg or not getattr(self, "arm_limits", None):
+                raise ValueError("joint_feedback_unavailable")
+            return {
+                "arm": arm,
+                "pose": arm.ee_pose_at_base,
+                "qpos": arm.articulation.get_qpos().clone(),
+                "margins": list(self.joint_margins_deg),
+            }
+        except (AttributeError, KeyError, TypeError, RuntimeError, ValueError) as error:
+            raise ValueError("joint_prediction_unavailable") from error
+
+    def step_kinematic_preview(
+        self,
+        state: dict[str, Any],
+        cur_pos_cm: tuple[float, float, float],
+        cur_rpy_deg: tuple[float, float, float],
+        next_pos_cm: tuple[float, float, float],
+        next_rpy_deg: tuple[float, float, float],
+    ) -> tuple[dict[str, Any], list[tuple[float, float]]] | None:
+        """Advance a virtual kinematic state by one unamplified geometric substep via pure IK."""
+        try:
+            import torch
+
+            arm = state["arm"]
+            delta_cm = tuple(float(next_pos_cm[i]) - float(cur_pos_cm[i]) for i in range(3))
+            rot_delta_deg = self._base_rot_delta_deg(cur_rpy_deg, next_rpy_deg)
+            # Construct pure geometric delta action (gain = 1.0, no PD amplification) matching
+            # PDEEPoseController's root_translation:root_aligned_body_rotation sign convention.
+            raw_pos = [max(-1.0, min(1.0, float(v) / PD_ACTION_POS_SCALE_CM)) for v in delta_cm]
+            raw_rot = [
+                max(-1.0, min(1.0, -math.radians(self._wrap_angle_deg(v)) / PD_ACTION_ROT_SCALE_RAD))
+                for v in rot_delta_deg
+            ]
+            action = arm._preprocess_action(
+                torch.as_tensor(raw_pos + raw_rot, device=arm.device, dtype=torch.float32).reshape(1, -1)
+            )
+            next_pose = arm.compute_target_pose(state["pose"], action)
+            predicted = arm.kinematics.compute_ik(
+                pose=next_pose,
+                q0=state["qpos"].clone(),
+                is_delta_pose=False,
+                current_pose=state["pose"],
+                solver_config=arm.config.delta_solver_config,
+            )
+            if predicted is None:
+                return None
+            next_margins = margins_deg(self._unbatch(predicted), self.arm_limits)
+            q_next = state["qpos"].clone()
+            active_idx = getattr(arm, "active_joint_indices", None)
+            if active_idx is not None:
+                q_next[:, active_idx] = predicted
+            else:
+                q_next[:, : predicted.shape[-1]] = predicted
+            return (
+                {"arm": arm, "pose": next_pose, "qpos": q_next, "margins": next_margins},
+                next_margins,
+            )
         except (ImportError, AttributeError, KeyError, TypeError, RuntimeError, ValueError) as error:
             raise ValueError("joint_prediction_unavailable") from error
 

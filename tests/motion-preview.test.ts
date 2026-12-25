@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { Brain, type BrainModel } from '../src/brain.ts'
+import { RuaAgent } from '../src/rua-agent.ts'
+import { MockRobotEnv } from '../src/robot-env.ts'
+import type { MotionPreviewCandidate, MotionPreviewResult } from '../src/robot-types.ts'
+import type { Model } from '../src/llm.ts'
+
+function scriptedBrain(outputs: string[]): BrainModel {
+  let index = 0
+  return {
+    async chat() {
+      const content = outputs[Math.min(index++, outputs.length - 1)]
+      return { content }
+    },
+  }
+}
+
+function makeGoal(goalId: string, kind = 'APPROACH') {
+  return {
+    goalId,
+    kind,
+    objective: 'Execute chosen motion path.',
+    visualAnchor: 'target object',
+    constraints: { maxStepCm: 8, speedScale: 0.6, holdProfile: 'off', keepLevel: false },
+    successCriteria: 'Reached pose.',
+    abortConditions: ['collision'],
+    timeoutMs: 10000,
+  }
+}
+
+function deterministicCerebellum(): Pick<Model, 'chatStream'> {
+  return {
+    async chatStream(_messages, { onDelta }) {
+      onDelta('In the wrist view, the target appears aligned.\ndone\n')
+      return {}
+    },
+  }
+}
+
+test('Brain schema validates PREVIEW_MOTION and rejects invalid preview payloads', async () => {
+  const validPreview = JSON.stringify({
+    diagnosis: 'Compare +pitch vs -pitch reachability before flipping.',
+    queue_op: 'PREVIEW_MOTION',
+    preview_candidates: [
+      { id: 'pitch_pos', steps: [{ op: 'orient', args: [180, 85, 90] }] },
+      { id: 'pitch_neg', steps: [{ op: 'move_delta', args: [0, 0, 5] }, { op: 'orient', args: [180, -85, 90] }] },
+    ],
+    request_recovery: false,
+    goals: [],
+  })
+  const brain = new Brain(scriptedBrain([validPreview]))
+  brain.reset('Stand up the peg', { episodeId: 'ep-1', task: 'LiftPegUpright-v1' })
+  const turn = await brain.plan({ episodeId: 'ep-1', epoch: 0, events: [{ code: 'TASK_START', priority: 'P2' }] })
+  assert.equal(turn.plan.queue_op, 'PREVIEW_MOTION')
+  assert.equal(turn.plan.preview_candidates?.length, 2)
+  assert.equal(turn.plan.goals.length, 0)
+
+  // Disallowed op (grip) inside preview_candidates must fail validation
+  const badGrip = JSON.stringify({
+    diagnosis: 'Invalid preview with grip.',
+    queue_op: 'PREVIEW_MOTION',
+    preview_candidates: [{ id: 'bad', steps: [{ op: 'grip', args: ['hold'] }] }],
+    request_recovery: false,
+    goals: [],
+  })
+  const badBrain = new Brain(scriptedBrain([badGrip, badGrip, badGrip]))
+  badBrain.reset('Test', { episodeId: 'ep-2' })
+  await assert.rejects(
+    () => badBrain.plan({ episodeId: 'ep-2', epoch: 0, events: [{ code: 'TASK_START', priority: 'P2' }] }),
+    /unsupported preview op/i,
+  )
+
+  // Missing preview_candidates must fail validation
+  const missingCands = JSON.stringify({
+    diagnosis: 'Missing candidates.',
+    queue_op: 'PREVIEW_MOTION',
+    request_recovery: false,
+    goals: [],
+  })
+  const badBrain2 = new Brain(scriptedBrain([missingCands, missingCands, missingCands]))
+  badBrain2.reset('Test', { episodeId: 'ep-3' })
+  await assert.rejects(
+    () => badBrain2.plan({ episodeId: 'ep-3', epoch: 0, events: [{ code: 'TASK_START', priority: 'P2' }] }),
+    /PREVIEW_MOTION requires/i,
+  )
+})
+
+test('RuaAgent runs PREVIEW_MOTION, feeds results back to Brain, and completes chosen plan', async () => {
+  const seenCandidates: MotionPreviewCandidate[][] = []
+  class PreviewMockEnv extends MockRobotEnv {
+    async previewMotion(req: { episodeId: string; candidates: MotionPreviewCandidate[]; keepLevel?: boolean }): Promise<MotionPreviewResult> {
+      seenCandidates.push(req.candidates)
+      return {
+        type: 'preview_motion_result',
+        ok: true,
+        episodeId: req.episodeId,
+        observationId: 1,
+        physicsStep: 0,
+        startPosCm: [0, 0, 15],
+        startRpyDeg: [180, 0, 90],
+        startMinJointMarginDeg: 25,
+        collisionChecked: false,
+        results: req.candidates.map((c) => ({
+          id: c.id,
+          reachable: c.id === 'pitch_neg',
+          completedSteps: c.id === 'pitch_neg' ? c.steps.length : 0,
+          totalSteps: c.steps.length,
+          failedStepIndex: c.id === 'pitch_neg' ? null : 0,
+          blockedReason: c.id === 'pitch_neg' ? null : 'JOINT_LIMIT',
+          reachedPosCm: [0, 0, 15],
+          reachedRpyDeg: c.id === 'pitch_neg' ? [180, -85, 90] : [180, 40, 90],
+          reachedFraction: c.id === 'pitch_neg' ? 1 : 0.47,
+          minJointMarginDeg: c.id === 'pitch_neg' ? 12.6 : 3.1,
+          limitingJoint: c.id === 'pitch_neg'
+            ? { joint: 4, side: 'lower', marginDeg: 12.6 }
+            : { joint: 6, side: 'upper', marginDeg: 3.1, predictedMarginDeg: -0.4 },
+          workspaceClamped: false,
+        })),
+      }
+    }
+    async evaluate() {
+      return { success: true, score: 1, terminated: true, truncated: false, raw: {} }
+    }
+  }
+
+  const env = new PreviewMockEnv()
+  const brainPrompts: string[] = []
+  const outputs = [
+    JSON.stringify({
+      diagnosis: 'Check +85 vs -85 pitch reachability.',
+      queue_op: 'PREVIEW_MOTION',
+      preview_candidates: [
+        { id: 'pitch_pos', steps: [{ op: 'orient', args: [180, 85, 90] }] },
+        { id: 'pitch_neg', steps: [{ op: 'orient', args: [180, -85, 90] }] },
+      ],
+      request_recovery: false,
+      goals: [],
+    }),
+    JSON.stringify({
+      diagnosis: 'pitch_neg is reachable with 12.6 deg margin; execute G1.',
+      queue_op: 'REPLACE_ALL',
+      request_recovery: false,
+      goals: [makeGoal('G1', 'APPROACH')],
+    }),
+    JSON.stringify({
+      diagnosis: 'Goal done.',
+      queue_op: 'TASK_DONE',
+      request_recovery: false,
+      goals: [],
+    }),
+  ]
+  let idx = 0
+  const brainModel: BrainModel = {
+    async chat(messages) {
+      const last = messages.at(-1)
+      const text = typeof last?.content === 'string'
+        ? last.content
+        : Array.isArray(last?.content)
+          ? last.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n')
+          : ''
+      brainPrompts.push(text)
+      return { content: outputs[Math.min(idx++, outputs.length - 1)] }
+    },
+  }
+
+  const agent = new RuaAgent({
+    env,
+    brainModel,
+    cerebellumModel: deterministicCerebellum(),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 3000,
+  })
+  const res = await agent.run('Stand up the peg', 'LiftPegUpright-v1')
+  assert.equal(res.status, 'done')
+  assert.equal(seenCandidates.length, 1)
+  assert.equal(seenCandidates[0].length, 2)
+  assert.ok(brainPrompts[1].includes('PREVIEW_MOTION_READY'))
+  assert.ok(brainPrompts[1].includes('"collisionChecked":false'))
+  assert.ok(brainPrompts[1].includes('JOINT_LIMIT'))
+  assert.ok(brainPrompts[1].includes('pitch_neg'))
+})
+
+test('RuaAgent blocks PREVIEW_MOTION in vision mode and caps consecutive previews at 2', async () => {
+  const env = new MockRobotEnv()
+  const prompts: string[] = []
+  const previewJson = JSON.stringify({
+    diagnosis: 'Try preview.',
+    queue_op: 'PREVIEW_MOTION',
+    preview_candidates: [{ id: 'p1', steps: [{ op: 'rotate', args: [45] }] }],
+    request_recovery: false,
+    goals: [],
+  })
+  const doneJson = JSON.stringify({
+    diagnosis: 'Done.',
+    queue_op: 'TASK_DONE',
+    request_recovery: false,
+    goals: [],
+  })
+
+  // Vision mode test
+  let i1 = 0
+  const agentVision = new RuaAgent({
+    env,
+    observationMode: 'vision',
+    brainModel: {
+      async chat(messages) {
+        prompts.push(JSON.stringify(messages.at(-1)?.content))
+        return { content: i1++ === 0 ? previewJson : doneJson }
+      },
+    },
+    cerebellumModel: deterministicCerebellum(),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 3000,
+  })
+  await agentVision.run('Test vision', 'PickCube-v1')
+  assert.ok(prompts[1].includes('PREVIEW_MOTION_UNAVAILABLE'))
+  assert.ok(prompts[1].includes('vision mode'))
+
+  // Consecutive cap test (3rd consecutive preview is rejected)
+  const capPrompts: string[] = []
+  let i2 = 0
+  const agentCap = new RuaAgent({
+    env,
+    observationMode: 'sensors',
+    brainModel: {
+      async chat(messages) {
+        capPrompts.push(JSON.stringify(messages.at(-1)?.content))
+        return { content: i2++ < 3 ? previewJson : doneJson }
+      },
+    },
+    cerebellumModel: deterministicCerebellum(),
+    coalesceMs: { P0: 1, P1: 1, P2: 1 },
+    timeoutMs: 3000,
+  })
+  await agentCap.run('Test cap', 'PickCube-v1')
+  assert.ok(capPrompts[1].includes('PREVIEW_MOTION_READY'))
+  assert.ok(capPrompts[2].includes('PREVIEW_MOTION_READY'))
+  assert.ok(capPrompts[3].includes('PREVIEW_MOTION_UNAVAILABLE'))
+  assert.ok(capPrompts[3].includes('twice consecutively'))
+})
+
+test('EXPLORE step parses preview_motion with candidates or args and dispatches as read-only', async () => {
+  const brain = new Brain(
+    scriptedBrain([
+      JSON.stringify({
+        thought: 'Rehearse pre-grasp + flip inside EXPLORE',
+        op: 'preview_motion',
+        candidates: [
+          {
+            id: 'c1',
+            steps: [
+              { op: 'rotate', args: [90] },
+              { op: 'descend', args: [-8] },
+            ],
+          },
+        ],
+      }),
+    ]),
+  )
+  brain.reset('Test explore preview', { episodeId: 'ep-exp' })
+  const step = await brain.exploreStep('EXPLORE step 1', undefined)
+  assert.equal(step.end, false)
+  assert.equal(step.actions.length, 1)
+  assert.equal(step.actions[0].op, 'preview_motion')
+  assert.equal(step.actions[0].args.length, 1)
+})

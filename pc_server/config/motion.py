@@ -43,3 +43,13 @@ GRIP_CONTROL_BUDGET = 12
 # Nominal yaw tracking budget at the simulation control rate (degrees per step).
 YAW_TRACK_DEG_PER_STEP = 2.0
 LEVEL_RAMP_STEPS = 3
+
+# Read-only multi-step kinematic motion preview (PREVIEW_MOTION)
+PREVIEW_MAX_CANDIDATES: int = 4
+PREVIEW_MAX_STEPS_PER_CANDIDATE: int = 8
+PREVIEW_MAX_SUBSTEPS_PER_CANDIDATE: int = 80
+PREVIEW_POS_STEP_CM: float = 2.0
+PREVIEW_ROT_STEP_DEG: float = 5.0
+PREVIEW_ALLOWED_OPS: frozenset[str] = frozenset(
+    {"move_delta", "move_to", "move_ee", "descend", "rotate", "orient"}
+)
