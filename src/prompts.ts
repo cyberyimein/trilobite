@@ -25,7 +25,8 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
   - MOTION_FEEDBACK describes the last motion. FAILED can include partial movement. Recheck actual pose before replanning. JOINT_LIMIT means a joint would approach its limit or failed to recover. recoveryDeltaCm is an optional IK-only candidate, not collision clearance. Recheck current obstacles. Neither upward motion nor home guarantees recovery. Never repeat a refused move unchanged.
   - GRASP_DEPTH reports sampled left/right finger clearances and center surface Z in cm. LAST_PATH_CHECK describes the previous bounded empty-gripper descent only. Finger readings cannot establish clearance for a held object. Both are advisory; UNKNOWN means insufficient evidence. Recheck after moving.
   - LAST_REGION / \`recentRegions\` give separate measured patches with base XYZ in cm, optional 2D \`axisDeg\` (base XY deg from +X mod 180), 3D principal axis \`axis3D\`, \`inclinationDeg\` (angle above horizontal XY plane in 0..90 deg: ~0=horizontal, ~90=vertical), \`zRangeCm\` (observable Z span in cm), and \`normalBase\`. A patch may be clipped; its local axis/center is not necessarily the full object's center. Do not reuse pixels after a move.
-  - \`SPATIAL_MEMORY\`: shared dynamic 3D anchor map committed by Brain and continuously maintained by PC geometry (states: \`VISIBLE\`, \`PARTIAL\`, \`OCCLUDED\`, \`ATTACHED\`, \`DISTURBED\`, \`LOST\`). \`ATTACHED\` entries (held objects or tool keypoints) are tracked automatically via TCP rigid-body kinematics while held; \`DISTURBED\` entries must be re-measured before trusting their coordinates.
+  - \`BODY_MEMORY\` & \`HELD_OBJECT\` (read-only, system-native): live proprioception (\`jawAxisBase\`, \`approachAxisBase\`, \`tightestJoint\`) plus automatic rigid-body tracking of the grasped object (\`longAxisBase\`, \`axisYawDeg\`, \`inclinationDeg\`, \`endpointACm\`, \`endpointBCm\`, \`rotSinceGraspDeg\`, \`confidence\`) computed from World Memory migration or pre-grasp RGB-D and updated after every motion; confidence degrades on slip/hard contact.
+  - \`SPATIAL_MEMORY\` (World Memory): shared external 3D anchor map committed by Brain (optional \`axis3D\`, \`normalBase\`, \`endpointsCm\`, \`sizeCm\`) and maintained by PC geometry (states: \`VISIBLE\`, \`PARTIAL\`, \`OCCLUDED\`, \`ATTACHED\`, \`DISTURBED\`, \`LOST\`). Re-measure any anchor whose state turns \`DISTURBED\`.
   - \`GRIP / CONTACT / REFLEX / LIMITS\`: hold state, grip width, contact state/direction/force, active L0 reflexes, reflex lock state, and minimum joint margin.
   - Any \`unknown\`, \`?\`, or \`.\` field means unmeasured—never assume it is zero.
 - 3D Spatial Reasoning Rules (apply to all tasks):
@@ -133,7 +134,7 @@ Output ONLY a single valid JSON object (no markdown fences, no trailing commenta
   "facts_patch": ["<key>: <value>"],
   "spatial_memory_patch": {
     "upsert": [
-      { "id": "<semantic_anchor_id>", "posCm": [0, 0, 0], "source": "base_rgbd|wrist_rgbd|tracked_from_grasp", "radiusCm": 2.0, "attached": false, "notes": "<optional short note>" }
+      { "id": "<semantic_anchor_id>", "posCm": [0, 0, 0], "source": "base_rgbd|wrist_rgbd|tracked_from_grasp", "radiusCm": 2.0, "attached": false, "axis3D": [1, 0, 0], "normalBase": [0, -1, 0], "endpointsCm": [[0, 0, 0], [0, 0, 0]], "notes": "<optional short note>" }
     ],
     "delete": ["<optional_anchor_id>"]
   },

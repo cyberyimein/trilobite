@@ -335,3 +335,69 @@ test('RuaAgent soft-warns on 3rd consecutive EXPLORE and allows it if Brain conf
   assert.equal(exploreStarts, 3)
   assert.ok(seenPrompts.some((p) => p.includes('EXPLORE_CONFIRM_NEEDED')))
 })
+
+test('Perception formats BODY_MEMORY and HELD_OBJECT and hides both in vision mode', async () => {
+  const { PerceptionRouter } = await import('../src/perception.ts')
+  const sensors = new PerceptionRouter('sensors')
+  const vision = new PerceptionRouter('vision')
+  const frame = {
+    episodeId: 'ep-bm',
+    epoch: 1,
+    goalId: 'G1',
+    observationId: 10,
+    captureMonoMs: 2000,
+    sensor: {
+      eePosCm: [-5.2, 3.1, 10.8] as [number, number, number],
+      eeRpyDeg: [180, 0, 90] as [number, number, number],
+      holdState: 'HOLDING' as const,
+      bodyMemory: {
+        tcpPosCm: [-5.2, 3.1, 10.8] as [number, number, number],
+        tcpRpyDeg: [180, 0, 90] as [number, number, number],
+        jawAxisBase: [1, 0, 0] as [number, number, number],
+        approachAxisBase: [0, 0, -1] as [number, number, number],
+        holding: true,
+        gripWidthCm: 3.8,
+        minJointMarginDeg: 24.5,
+        tightestJoint: { joint: 4, side: 'lower' as const, marginDeg: 24.5 },
+        heldObject: {
+          id: 'peg',
+          source: 'auto_wrist_rgbd',
+          shape: 'elongated',
+          confidence: 'HIGH' as const,
+          disturbed: false,
+          clipped: false,
+          graspObsId: 9,
+          rotSinceGraspDeg: 90,
+          tcpDeltaSinceGraspCm: [0, 0, 8] as [number, number, number],
+          longAxisBase: [0, 1, 0] as [number, number, number],
+          axisYawDeg: 90,
+          inclinationDeg: 0,
+          endpointACm: [-5.2, 11.1, 10.8] as [number, number, number],
+          endpointBCm: [-5.2, -4.9, 10.8] as [number, number, number],
+          lengthCm: 16,
+        },
+      },
+      spatialMemory: [
+        {
+          id: 'box_hole',
+          posCm: [-5.2, 20, 8] as [number, number, number],
+          state: 'VISIBLE' as const,
+          source: 'base_rgbd',
+          lastSeenObsId: 8,
+          uncertaintyCm: 0.4,
+          normalBase: [0, -1, 0] as [number, number, number],
+          axis3D: [0, 1, 0] as [number, number, number],
+        },
+      ],
+    },
+  }
+  const sensorText = sensors.format(frame)
+  assert.match(sensorText, /BODY_MEMORY: jaw_axis=\(1, 0, 0\) approach=\(0, 0, -1\) holding=true tightest_joint=J4_lower\(24\.5deg\)/)
+  assert.match(sensorText, /HELD_OBJECT: id=peg src=auto_wrist_rgbd shape=elongated conf=HIGH rot_since_grasp=90deg axis=\(0, 1, 0\) yaw=90deg incl=0deg endA=\(-5\.2, 11\.1, 10\.8\)cm endB=\(-5\.2, -4\.9, 10\.8\)cm len=16cm/)
+  assert.match(sensorText, /SPATIAL_MEMORY: box_hole:.*axis=\(0, 1, 0\) normal=\(0, -1, 0\)/)
+
+  const visionText = vision.format(frame)
+  assert.ok(!visionText.includes('BODY_MEMORY:'))
+  assert.ok(!visionText.includes('HELD_OBJECT:'))
+  assert.ok(!visionText.includes('box_hole'))
+})

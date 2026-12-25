@@ -172,6 +172,10 @@ export type SpatialMemoryEntry = {
   uncertaintyCm: number
   radiusCm?: number
   attached?: boolean
+  axis3D?: Vec3
+  normalBase?: Vec3
+  endpointsCm?: [Vec3, Vec3]
+  sizeCm?: Vec3
   notes?: string
 }
 export type SpatialMemoryUpsert = {
@@ -180,7 +184,41 @@ export type SpatialMemoryUpsert = {
   source?: string
   radiusCm?: number
   attached?: boolean
+  axis3D?: Vec3
+  normalBase?: Vec3
+  endpointsCm?: [Vec3, Vec3]
+  sizeCm?: Vec3
   notes?: string
+}
+export type HeldObjectMemory = {
+  id: string
+  source: string
+  shape: string
+  confidence: 'HIGH' | 'MEDIUM' | 'LOW' | string
+  disturbed: boolean
+  clipped: boolean
+  graspObsId: number
+  rotSinceGraspDeg: number
+  tcpDeltaSinceGraspCm: Vec3
+  centerCm?: Vec3
+  longAxisBase?: Vec3
+  axisYawDeg?: number
+  inclinationDeg?: number
+  endpointACm?: Vec3
+  endpointBCm?: Vec3
+  lengthCm?: number
+  notes?: string
+}
+export type BodyMemory = {
+  tcpPosCm: Vec3
+  tcpRpyDeg: Vec3
+  jawAxisBase: Vec3
+  approachAxisBase: Vec3
+  holding: boolean
+  gripWidthCm: number
+  minJointMarginDeg: number | null
+  tightestJoint: { joint: number; side: 'lower' | 'upper'; marginDeg: number } | null
+  heldObject: HeldObjectMemory | null
 }
 export type SpatialMemoryPatch = {
   upsert?: SpatialMemoryUpsert[]
@@ -333,6 +371,7 @@ export type SensorPacket = {
   lastPathCheck?: PathCheck
   lastMeasurement?: PixelMeasurement | 'unknown'
   lastAction?: LastActionFeedback
+  bodyMemory?: BodyMemory | 'unknown'
   spatialMemory?: SpatialMemoryEntry[] | 'unknown'
   holdState?: HoldState
   holdProfile?: HoldProfile | 'unknown'

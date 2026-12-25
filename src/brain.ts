@@ -291,7 +291,11 @@ function validateSpatialMemoryPatch(value: unknown): SpatialMemoryPatch | undefi
     }
     patch.upsert = value.upsert.map((entry, idx): SpatialMemoryUpsert => {
       if (!isRecord(entry)) throw new Error(`Invalid Brain response: spatial_memory_patch.upsert[${idx}] must be an object.`)
-      assertAllowedKeys(entry, ['id', 'posCm', 'source', 'radiusCm', 'attached', 'notes'], `spatial_memory_patch.upsert[${idx}]`)
+      assertAllowedKeys(
+        entry,
+        ['id', 'posCm', 'source', 'radiusCm', 'attached', 'axis3D', 'normalBase', 'endpointsCm', 'sizeCm', 'notes'],
+        `spatial_memory_patch.upsert[${idx}]`,
+      )
       const id = nonEmptyString(entry.id, `spatial_memory_patch.upsert[${idx}].id`, 64)
       if (!Array.isArray(entry.posCm) || entry.posCm.length !== 3) {
         throw new Error(`Invalid Brain response: spatial_memory_patch.upsert[${idx}].posCm must have 3 coordinates.`)
@@ -299,6 +303,26 @@ function validateSpatialMemoryPatch(value: unknown): SpatialMemoryPatch | undefi
       const posCm = entry.posCm.map((c, ci) =>
         boundedNumber(c, `spatial_memory_patch.upsert[${idx}].posCm[${ci}]`, -100, 100),
       ) as [number, number, number]
+      const vec3Opt = (raw: unknown, field: string, min: number, max: number): [number, number, number] | undefined => {
+        if (raw === undefined) return undefined
+        if (!Array.isArray(raw) || raw.length !== 3) {
+          throw new Error(`Invalid Brain response: spatial_memory_patch.upsert[${idx}].${field} must have 3 numbers.`)
+        }
+        return raw.map((c, ci) => boundedNumber(c, `${field}[${ci}]`, min, max)) as [number, number, number]
+      }
+      const axis3D = vec3Opt(entry.axis3D, 'axis3D', -1, 1)
+      const normalBase = vec3Opt(entry.normalBase, 'normalBase', -1, 1)
+      const sizeCm = vec3Opt(entry.sizeCm, 'sizeCm', 0.1, 100)
+      let endpointsCm: [[number, number, number], [number, number, number]] | undefined
+      if (entry.endpointsCm !== undefined) {
+        if (!Array.isArray(entry.endpointsCm) || entry.endpointsCm.length !== 2) {
+          throw new Error(`Invalid Brain response: spatial_memory_patch.upsert[${idx}].endpointsCm must have 2 3D points.`)
+        }
+        endpointsCm = [
+          vec3Opt(entry.endpointsCm[0], 'endpointsCm[0]', -100, 100)!,
+          vec3Opt(entry.endpointsCm[1], 'endpointsCm[1]', -100, 100)!,
+        ]
+      }
       const source = optionalString(entry.source, `spatial_memory_patch.upsert[${idx}].source`, 48)
       const notes = optionalString(entry.notes, `spatial_memory_patch.upsert[${idx}].notes`, 160)
       const radiusCm = entry.radiusCm === undefined
@@ -313,6 +337,10 @@ function validateSpatialMemoryPatch(value: unknown): SpatialMemoryPatch | undefi
         ...(source && { source }),
         ...(radiusCm !== undefined && { radiusCm }),
         ...(entry.attached !== undefined && { attached: entry.attached }),
+        ...(axis3D && { axis3D }),
+        ...(normalBase && { normalBase }),
+        ...(endpointsCm && { endpointsCm }),
+        ...(sizeCm && { sizeCm }),
         ...(notes && { notes }),
       }
     })
@@ -506,6 +534,7 @@ async function addFrameImage(parts: Array<TextPart | ImagePart>, frame: Telemetr
 function compactKeyframeSensor(sensor: TelemetryFrame['sensor'] | undefined) {
   if (!sensor || typeof sensor !== 'object') return sensor
   const {
+    bodyMemory: _bm,
     spatialMemory: _sm,
     localHeightmap: _hm,
     reflexState: _rs,

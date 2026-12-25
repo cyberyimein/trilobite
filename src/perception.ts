@@ -73,13 +73,45 @@ export function formatSensorPacket(frame: TelemetryFrame) {
     const deltaStr = Array.isArray(lastAction.deltaCm) && lastAction.deltaCm.length === 3 ? ` delta=(${vector(lastAction.deltaCm)})cm` : ''
     lines.push(`LAST_ACTION: ${lastAction.op}${argsStr} -> ${lastAction.status}${noteStr}${deltaStr}`)
   }
+  const bm = sensor.bodyMemory
+  if (bm && typeof bm === 'object') {
+    const tj = bm.tightestJoint
+      ? `J${bm.tightestJoint.joint}_${bm.tightestJoint.side}(${value(bm.tightestJoint.marginDeg, 'deg')})`
+      : UNKNOWN
+    lines.push(
+      `BODY_MEMORY: jaw_axis=(${vector(bm.jawAxisBase)}) approach=(${vector(bm.approachAxisBase)}) holding=${bm.holding} tightest_joint=${tj}`,
+    )
+    const ho = bm.heldObject
+    if (ho && typeof ho === 'object') {
+      const parts = [
+        `id=${ho.id}`,
+        `src=${ho.source}`,
+        `shape=${ho.shape}`,
+        `conf=${ho.confidence}${ho.disturbed ? '(DISTURBED)' : ''}${ho.clipped ? '(CLIPPED)' : ''}`,
+        `rot_since_grasp=${value(ho.rotSinceGraspDeg, 'deg')}`,
+      ]
+      if (ho.longAxisBase) {
+        parts.push(`axis=(${vector(ho.longAxisBase)}) yaw=${value(ho.axisYawDeg, 'deg')} incl=${value(ho.inclinationDeg, 'deg')}`)
+      }
+      if (ho.endpointACm && ho.endpointBCm) {
+        parts.push(`endA=(${vector(ho.endpointACm)})cm endB=(${vector(ho.endpointBCm)})cm`)
+      }
+      if (typeof ho.lengthCm === 'number') parts.push(`len=${value(ho.lengthCm, 'cm')}`)
+      lines.push(`HELD_OBJECT: ${parts.join(' ')}`)
+    }
+  }
   const sm = sensor.spatialMemory
   if (Array.isArray(sm) && sm.length > 0) {
     const entries = sm.map((e) => {
       const pos = Array.isArray(e.posCm) && e.posCm.length === 3 ? vector(e.posCm) : UNKNOWN
       const unc = value(e.uncertaintyCm, 'cm')
+      const axis = Array.isArray(e.axis3D) ? ` axis=(${vector(e.axis3D)})` : ''
+      const norm = Array.isArray(e.normalBase) ? ` normal=(${vector(e.normalBase)})` : ''
+      const ends = Array.isArray(e.endpointsCm) && e.endpointsCm.length === 2
+        ? ` ends=[(${vector(e.endpointsCm[0])}),(${vector(e.endpointsCm[1])})]cm`
+        : ''
       const note = e.notes ? ` note="${e.notes}"` : ''
-      return `${e.id}: pos=(${pos})cm state=${value(e.state)} src=${value(e.source)} seen=#${value(e.lastSeenObsId)} unc=±${unc}${note}`
+      return `${e.id}: pos=(${pos})cm state=${value(e.state)} src=${value(e.source)} seen=#${value(e.lastSeenObsId)} unc=±${unc}${axis}${norm}${ends}${note}`
     })
     lines.push(`SPATIAL_MEMORY: ${entries.join(' ; ')}`)
   }
@@ -205,6 +237,7 @@ export class PerceptionRouter {
         tcpClearanceCm: UNKNOWN,
         localHeightmap: UNKNOWN,
         lastMeasurement: UNKNOWN,
+        bodyMemory: UNKNOWN,
         spatialMemory: UNKNOWN,
         holdState: 'unknown',
         holdProfile: 'unknown',

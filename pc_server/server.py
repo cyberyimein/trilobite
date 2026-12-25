@@ -622,6 +622,7 @@ def build_telemetry_message(
     if mode != "vision" and snap_contact_stop and "contact_stop" not in signals:
         signals.append("contact_stop")
     snap_spatial_memory: Any = "unknown" if mode == "vision" else obs_dict.get("_snapshotSpatialMemory", sensor.get("spatialMemory", []))
+    snap_body_memory: Any = "unknown" if mode == "vision" else obs_dict.get("_snapshotBodyMemory", sensor.get("bodyMemory", "unknown"))
     sensor.update({
         "holdState": "unknown" if mode == "vision" else hold_state,
         "holdProfile": "unknown" if mode == "vision" else hold_profile,
@@ -629,6 +630,7 @@ def build_telemetry_message(
         "contactForceN": snap_contact_force,
         "contactDir": snap_contact_dir,
         "contactSurface": snap_contact_surface,
+        "bodyMemory": snap_body_memory,
         "spatialMemory": snap_spatial_memory,
         "reflexLocked": locked,
         "lockId": lock_id,

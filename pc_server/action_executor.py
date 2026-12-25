@@ -30,6 +30,7 @@ from .config.timing import (
     PAUSED_MIN_VALIDITY_MS,
     RECOVERY_OBS_MAX_AGE_MS,
 )
+from .body_memory import BodyMemory
 from .contact import estimate_contact
 from .depth_geometry import grasp_depth
 from .joint_guard import guarded_move
@@ -86,6 +87,7 @@ class ActionExecutor:
         self.last_touch_threshold_n: float | None = None
         self.last_contact_stop_active = False
         self.spatial_memory = DynamicSpatialMemory()
+        self.body_memory = BodyMemory()
         self.explore = ExploreSessionManager()
         self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
         self._last_client_heartbeat_ms: float | None = None
@@ -159,6 +161,7 @@ class ActionExecutor:
             self.last_touch_threshold_n = None
             self.last_contact_stop_active = False
             self.spatial_memory.reset()
+            self.body_memory.reset()
             self.explore.reset()
             self._published_event_cursor = 0
             self.reflex.reset_episode()
@@ -171,6 +174,20 @@ class ActionExecutor:
             # Reset precedes goal synchronization. Leave its epoch and reflex metadata live.
             if self.last_observation and getattr(self.backend, "observation_mode", None) != "vision":
                 self.last_observation["sensor"]["graspDepth"] = grasp_depth(self.last_observation)
+                self.body_memory.record_pregrasp_observation(self.last_observation, holding=False)
+                init_body = self.body_memory.build_snapshot(
+                    tcp_pos_cm=tuple(float(v) for v in self.backend.ee_pos_cm),
+                    tcp_rpy_deg=tuple(float(v) for v in self.backend.ee_rpy_deg),
+                    grip_width_cm=float(getattr(self.backend, "grip_width_cm", 0.0)),
+                    holding=False,
+                    hold_state=self.reflex.hold_state.value,
+                    contact_state="FREE",
+                    joint_margins_deg=getattr(self.backend, "joint_margins_deg", None),
+                    observation_id=int(self.last_observation.get("observationId", 0) or 0),
+                    world_memory=self.spatial_memory,
+                )
+                self.last_observation["_snapshotBodyMemory"] = init_body
+                self.last_observation["sensor"]["bodyMemory"] = init_body
             self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
             self._last_client_heartbeat_ms = None
             self._heartbeat_after_lock_id = None
@@ -768,6 +785,18 @@ class ActionExecutor:
                     width = float(getattr(self.backend, "grip_width_cm", width))
                     left_force, right_force = self.reflex.finger_forces(self.backend)
                     state = self.reflex.hold_state
+                if (
+                    state in {HoldState.HOLDING, HoldState.SLIP_COMPENSATING}
+                    and getattr(self.backend, "observation_mode", "sensors") != "vision"
+                ):
+                    self.body_memory.on_grasp_established(
+                        tcp_pos_cm=tuple(float(v) for v in self.backend.ee_pos_cm),
+                        tcp_rpy_deg=tuple(float(v) for v in self.backend.ee_rpy_deg),
+                        grip_width_cm=float(getattr(self.backend, "grip_width_cm", width)),
+                        observation_id=int((observation or {}).get("observationId", 0) or 0),
+                        world_memory=self.spatial_memory,
+                        z_table_cm=float(self.reflex.z_table_cm),
+                    )
                 return {"note": state.value}
             if verb == "release":
                 if len(args) != 1:
@@ -1091,6 +1120,13 @@ class ActionExecutor:
                 tcp_rpy_deg=tcp_rpy,
                 holding=holding,
             )
+            self.body_memory.enrich_held_from_patch(
+                patch or {},
+                tcp_pos_cm=tcp_pos,
+                tcp_rpy_deg=tcp_rpy,
+                holding=holding,
+                observation_id=obs_id,
+            )
             return {
                 "type": "spatial_memory_ack",
                 "requestId": req_id,
@@ -1140,24 +1176,41 @@ class ActionExecutor:
             tcp_pos = tuple(float(v) for v in self.backend.ee_pos_cm)
             tcp_rpy = tuple(float(v) for v in self.backend.ee_rpy_deg)
             holding = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+            eff_contact_state = "COLLISION" if self.reflex.locked else contact["contactState"]
+            self.body_memory.record_pregrasp_observation(observation, holding=holding)
+            body_snapshot = self.body_memory.build_snapshot(
+                tcp_pos_cm=tcp_pos,
+                tcp_rpy_deg=tcp_rpy,
+                grip_width_cm=float(getattr(self.backend, "grip_width_cm", 0.0)),
+                holding=holding,
+                hold_state=self.reflex.hold_state.value,
+                contact_state=eff_contact_state,
+                joint_margins_deg=getattr(self.backend, "joint_margins_deg", None),
+                observation_id=int(observation.get("observationId", 0) or 0),
+                world_memory=self.spatial_memory,
+            )
+            observation["_snapshotBodyMemory"] = body_snapshot
             spatial_snapshot = self.spatial_memory.update_from_observation(
                 observation,
                 tcp_pos_cm=tcp_pos,
                 tcp_rpy_deg=tcp_rpy,
                 holding=holding,
                 hold_state=self.reflex.hold_state.value,
-                contact_state="COLLISION" if self.reflex.locked else contact["contactState"],
+                contact_state=eff_contact_state,
             )
             observation["_snapshotSpatialMemory"] = spatial_snapshot
             if holding or self.reflex.hold_state == HoldState.OPEN:
                 sensor["graspDepth"] = grasp_depth(observation)
         else:
+            observation["_snapshotBodyMemory"] = None
             observation["_snapshotSpatialMemory"] = None
         if isinstance(observation.get("sensor"), dict):
             observation["sensor"]["contactState"] = contact["contactState"]
             observation["sensor"]["contactForceN"] = contact["contactForceN"]
             observation["sensor"]["contactDir"] = contact["contactDir"]
             observation["sensor"]["contactSurface"] = contact["contactSurface"]
+            if observation["_snapshotBodyMemory"] is not None:
+                observation["sensor"]["bodyMemory"] = observation["_snapshotBodyMemory"]
             if observation["_snapshotSpatialMemory"] is not None:
                 observation["sensor"]["spatialMemory"] = observation["_snapshotSpatialMemory"]
         return observation

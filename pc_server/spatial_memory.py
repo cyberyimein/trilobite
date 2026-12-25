@@ -82,6 +82,10 @@ class SpatialAnchor:
     radius_cm: float = SPATIAL_DEFAULT_ANCHOR_RADIUS_CM
     attached: bool = False
     tcp_local_offset_cm: tuple[float, float, float] | None = None
+    axis3d: tuple[float, float, float] | None = None
+    normal_base: tuple[float, float, float] | None = None
+    endpoints_cm: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+    size_cm: tuple[float, float, float] | None = None
     notes: str | None = None
 
     def to_wire(self) -> dict[str, Any]:
@@ -95,6 +99,17 @@ class SpatialAnchor:
             "radiusCm": round(float(self.radius_cm), 2),
             "attached": bool(self.attached),
         }
+        if self.axis3d is not None:
+            payload["axis3D"] = [round(v, 4) for v in self.axis3d]
+        if self.normal_base is not None:
+            payload["normalBase"] = [round(v, 4) for v in self.normal_base]
+        if self.endpoints_cm is not None:
+            payload["endpointsCm"] = [
+                [round(v, 2) for v in self.endpoints_cm[0]],
+                [round(v, 2) for v in self.endpoints_cm[1]],
+            ]
+        if self.size_cm is not None:
+            payload["sizeCm"] = [round(v, 2) for v in self.size_cm]
         if self.notes:
             payload["notes"] = self.notes
         return payload
@@ -156,6 +171,10 @@ class DynamicSpatialMemory:
                 source = str(entry.get("source") or "brain_recorded").strip()[:48] or "brain_recorded"
                 notes_val = entry.get("notes")
                 notes = str(notes_val).strip()[:160] if isinstance(notes_val, str) and notes_val.strip() else None
+                axis3d = self._parse_unit_vec3(entry.get("axis3D"))
+                normal_base = self._parse_unit_vec3(entry.get("normalBase"))
+                size_cm = self._parse_vec3(entry.get("sizeCm"))
+                endpoints_cm = self._parse_endpoints(entry.get("endpointsCm"))
                 attached = bool(entry.get("attached", False))
                 tcp_local: tuple[float, float, float] | None = None
                 state = "VISIBLE"
@@ -184,9 +203,89 @@ class DynamicSpatialMemory:
                     radius_cm=radius,
                     attached=attached,
                     tcp_local_offset_cm=tcp_local,
+                    axis3d=axis3d,
+                    normal_base=normal_base,
+                    endpoints_cm=endpoints_cm,
+                    size_cm=size_cm,
                     notes=notes,
                 )
         return self.snapshot()
+
+    @staticmethod
+    def _parse_vec3(raw: Any) -> tuple[float, float, float] | None:
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            return None
+        try:
+            vals = (float(raw[0]), float(raw[1]), float(raw[2]))
+        except (TypeError, ValueError):
+            return None
+        return vals if all(math.isfinite(v) for v in vals) else None
+
+    @classmethod
+    def _parse_unit_vec3(cls, raw: Any) -> tuple[float, float, float] | None:
+        vec = cls._parse_vec3(raw)
+        if vec is None:
+            return None
+        norm = math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
+        if norm <= 1e-6:
+            return None
+        return (vec[0] / norm, vec[1] / norm, vec[2] / norm)
+
+    @classmethod
+    def _parse_endpoints(cls, raw: Any) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+        if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+            return None
+        a = cls._parse_vec3(raw[0])
+        b = cls._parse_vec3(raw[1])
+        return (a, b) if (a is not None and b is not None) else None
+
+    def pop_nearest_for_grasp(
+        self,
+        tcp_pos_cm: tuple[float, float, float],
+        max_dist_cm: float = 8.0,
+    ) -> SpatialAnchor | None:
+        """Migrate the closest World Memory anchor near TCP into Body Memory on grasp."""
+        best_id: str | None = None
+        best_dist = float("inf")
+        for aid, anchor in self._anchors.items():
+            if anchor.attached:
+                return self._anchors.pop(aid)
+            if anchor.endpoints_cm is not None:
+                dist = _point_to_segment_distance_cm(tcp_pos_cm, anchor.endpoints_cm[0], anchor.endpoints_cm[1])
+            else:
+                dist = math.dist(tcp_pos_cm, anchor.pos_cm)
+            limit = max(max_dist_cm, anchor.radius_cm + 2.0)
+            if dist <= limit and dist < best_dist:
+                best_dist = dist
+                best_id = aid
+        return self._anchors.pop(best_id) if best_id is not None else None
+
+    def restore_released_anchor(
+        self,
+        *,
+        anchor_id: str,
+        pos_cm: tuple[float, float, float],
+        observation_id: int,
+        axis3d: tuple[float, float, float] | None = None,
+        endpoints_cm: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+        radius_cm: float = SPATIAL_DEFAULT_ANCHOR_RADIUS_CM,
+        notes: str | None = None,
+    ) -> None:
+        """Return a released held object back to World Memory at its last estimated base pose."""
+        self._anchors[anchor_id] = SpatialAnchor(
+            id=anchor_id,
+            pos_cm=pos_cm,
+            state="PARTIAL",
+            source="released_from_grasp",
+            last_seen_obs_id=int(observation_id),
+            uncertainty_cm=1.2,
+            radius_cm=radius_cm,
+            attached=False,
+            tcp_local_offset_cm=None,
+            axis3d=axis3d,
+            endpoints_cm=endpoints_cm,
+            notes=notes,
+        )
 
     def observe_motion_segment(
         self,
