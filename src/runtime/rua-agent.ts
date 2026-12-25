@@ -792,7 +792,9 @@ export class RuaAgent {
       return
     }
     await this.scheduler?.freezeForExplore()
-    const startReqId = 'exp-' + randomUUID().slice(0, 8)
+    let resumeObservation: TelemetryFrame | undefined = this.options.env.latestTelemetry
+    try {
+      const startReqId = 'exp-' + randomUUID().slice(0, 8)
     const startAck = await this.options.env.exploreStart({
       requestId: startReqId,
       episodeId: this.episodeId,
@@ -803,7 +805,6 @@ export class RuaAgent {
     })
     this.traceEvent('explore_start', { ok: startAck.ok, sessionId: startAck.sessionId, reason: startAck.reason, state: startAck.state })
     if (!startAck.ok || !startAck.sessionId) {
-      this.scheduler?.resumeFromExplore(this.options.env.latestTelemetry)
       this.requestWake({
         code: 'EXPLORE_REJECTED',
         priority: 'P1',
@@ -907,6 +908,7 @@ export class RuaAgent {
       requestId: 'end-' + randomUUID().slice(0, 8),
       reason: endReason,
     })
+    if (endResult.observation) resumeObservation = endResult.observation
     this.traceEvent('explore_result', {
       sessionId,
       ok: endResult.ok,
@@ -954,12 +956,15 @@ export class RuaAgent {
       await this.options.env.exploreSummary({ sessionId, episodeId: this.episodeId, inferences: ['summary_fallback: ' + String(err)] })
     }
 
-    this.scheduler?.resumeFromExplore(endResult.observation)
     this.requestWake({
       code: 'EXPLORE_COMPLETED',
       priority: 'P2',
       detail: `EXPLORE session ${sessionId} verified and summarized; plan next Goal using the new evidence.`,
     })
+    } finally {
+      // Always release exploreFrozen on every exit path (verified, blocked/recovery, rejected, or error).
+      this.scheduler?.resumeFromExplore(resumeObservation)
+    }
   }
 
   private async installPlan(plan: GoalPlan, recoveryApproved: boolean, isCurrent: () => boolean) {

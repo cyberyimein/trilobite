@@ -401,3 +401,63 @@ test('Perception formats BODY_MEMORY and HELD_OBJECT and hides both in vision mo
   assert.ok(!visionText.includes('HELD_OBJECT:'))
   assert.ok(!visionText.includes('box_hole'))
 })
+
+test('RuaAgent releases exploreFrozen and resumes normal execution after EXPLORE return BLOCKED', async () => {
+  const env = new MockRobotEnv()
+  const origEnd = env.exploreEnd.bind(env)
+  env.exploreEnd = async (req) => {
+    const res = await origEnd(req)
+    return {
+      ...res,
+      ok: false,
+      returnResult: 'BLOCKED',
+      state: 'RECOVERY_REQUIRED',
+      sceneCheck: 'UNVERIFIED',
+    }
+  }
+  let cerebellumCalls = 0
+  const cerebellumModel: Model = {
+    async chat() {
+      return { content: 'done\n' }
+    },
+    async chatStream(_messages, { onDelta }) {
+      cerebellumCalls++
+      onDelta('Looking at target.\ndone\n')
+      return {}
+    },
+  }
+  const brainModel = scriptedBrain([
+    JSON.stringify({
+      diagnosis: 'Start explore.',
+      queue_op: 'EXPLORE',
+      explore_objective: 'Check scene',
+      request_recovery: false,
+      goals: [],
+    }),
+    JSON.stringify({ thought: 'End explore.', end: true, reason: 'done' }),
+    JSON.stringify({
+      diagnosis: 'Explore return blocked; resume with normal approach goal.',
+      queue_op: 'REPLACE_ALL',
+      request_recovery: false,
+      goals: [makeGoal('G_AFTER_BLOCKED_EXPLORE', 'APPROACH')],
+    }),
+    JSON.stringify({
+      diagnosis: 'Goal completed cleanly after recovery.',
+      queue_op: 'TASK_DONE',
+      request_recovery: false,
+      goals: [],
+    }),
+  ])
+
+  const agent = new RuaAgent({
+    env,
+    brainModel,
+    cerebellumModel,
+    timeoutMs: 5000,
+    coalesceMs: { P0: 0, P1: 10, P2: 10 },
+  })
+  const result = await agent.run('Test blocked explore recovery', 'PickCube-v1')
+  assert.equal(result.status, 'done')
+  assert.ok(cerebellumCalls >= 1, 'Cerebellum must NOT remain stuck in exploreFrozen after EXPLORE return BLOCKED')
+  await env.close()
+})

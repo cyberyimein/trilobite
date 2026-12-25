@@ -674,6 +674,13 @@ class ReflexEngine:
         self._last_watchdog_lock = lock_id
         return self.events[-2]
 
+    def lock_explore_recovery(self, return_result: str, **details: Any) -> str:
+        """Synchronize ReflexEngine lock when EXPLORE enters RECOVERY_REQUIRED so recovery handshake can clear both."""
+        if self.locked and self.lock_id is not None:
+            self.active_lock_causes.add("EXPLORE_RETURN_FAILED")
+            return self.lock_id
+        return self._lock("EXPLORE_RETURN_FAILED", "CRITICAL", returnResult=str(return_result), **details)
+
     def evaluate_recovery(
         self,
         lock_id: str | None,

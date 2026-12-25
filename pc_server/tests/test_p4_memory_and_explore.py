@@ -166,6 +166,43 @@ class P4MemoryAndExploreBoundaryTests(unittest.TestCase):
         for i in range(3):
             self.assertAlmostEqual(obs_pos[i], actual_end_pos[i], places=2)
 
+        # State-machine round-trip: RECOVERY_REQUIRED must synchronize ReflexEngine lock so
+        # Brain sees locked=True, approves recovery, clears both states, and resumes normal execution!
+        self.assertTrue(executor.reflex.locked)
+        self.assertIsNotNone(executor.reflex.lock_id)
+        self.assertEqual(executor.reflex.lock_reason, "EXPLORE_RETURN_FAILED")
+
+        executor.heartbeat()
+        rec = executor.request_recovery(
+            request_id="rec-explore-1",
+            episode_id=ep_id,
+            lock_id=executor.reflex.lock_id,
+        )
+        self.assertTrue(rec["approved"], f"Expected recovery approval after blocked explore return: {rec}")
+        self.assertFalse(executor.reflex.locked)
+        self.assertEqual(executor.explore.state, "NORMAL")
+
+        # Subsequent normal goal & motion execute cleanly without permanent deadlock
+        sync = executor.sync_goal("req-post-rec", ep_id, 1, 1, "G_POST_REC", {"maxStepCm": 8.0})
+        self.assertEqual(sync["goalId"], "G_POST_REC")
+        fresh_obs = executor.capture_observation()
+        move_rcpt = executor.submit_opcode(
+            {
+                "type": "opcode",
+                "episodeId": ep_id,
+                "epoch": 1,
+                "goalId": "G_POST_REC",
+                "batchId": "b-post-rec",
+                "id": 99,
+                "observationId": fresh_obs["observationId"],
+                "validForMs": 5000,
+                "dependsOn": [],
+                "op": "move_delta",
+                "args": [-1.0, 0.0, 0.0],
+            }
+        )
+        self.assertEqual(move_rcpt["status"], "COMPLETED")
+
 
 if __name__ == "__main__":
     unittest.main()

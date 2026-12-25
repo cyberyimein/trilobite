@@ -508,9 +508,17 @@ class ExploreSessionManager:
             scene_check = "UNCHANGED_WITHIN_OBSERVED_AREA"
         else:
             self.state = "RECOVERY_REQUIRED"
-            resume_obs = capture_normal_obs()
             return_result = "BLOCKED" if return_blocked_reason else "VERIFICATION_FAILED"
             scene_check = "UNVERIFIED"
+            lock_fn = getattr(reflex, "lock_explore_recovery", None)
+            if callable(lock_fn):
+                lock_fn(
+                    return_result,
+                    finalPosErrCm=round(final_pos_err, 2),
+                    finalJointErrDeg=round(final_q_err, 2) if math.isfinite(final_q_err) else None,
+                    blockedReason=return_blocked_reason,
+                )
+            resume_obs = capture_normal_obs()
 
         result = {
             "type": "explore_result",
