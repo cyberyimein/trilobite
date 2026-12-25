@@ -25,6 +25,21 @@ class MotionReliability(unittest.TestCase):
             with self.subTest(op=op), self.assertRaises(MotionError):
                 self.m.execute(op, args, b, ReflexEngine())
 
+    def test_orient_stationary_axis_noise_does_not_falsely_reject_converged_rotation(self):
+        b = self.b
+        # Reproduce real ManiSkill3 MF #29: pitch +10 deg with 0.0028/0.0003 deg initial noise on roll/yaw
+        b.ee_rpy_deg = (179.9972, 0.0036, 89.9997)
+        orig_orient = b.orient_tcp
+
+        def slightly_noisy_orient(rpy, control=None):
+            ok = orig_orient(rpy, control)
+            b.ee_rpy_deg = (rpy[0] - 0.025, rpy[1] - 0.14, rpy[2] - 0.017)
+            return ok
+
+        b.orient_tcp = slightly_noisy_orient  # type: ignore[method-assign]
+        res = self.m.execute("orient", [180.0, 10.0, 90.0], b, ReflexEngine())
+        self.assertEqual(res["note"], "COMPLETED")
+
     def test_failed_receipt_preserves_actual_rotational_drift(self):
         e = ActionExecutor(self.b)
         ep = e.reset("test")["episodeId"]

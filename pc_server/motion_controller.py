@@ -513,7 +513,11 @@ class MotionController:
             shortest_deltas = tuple(((target_rpy[axis] - current_rpy[axis] + 180.0) % 360.0) - 180.0 for axis in range(3))
             maximum_axis_delta = max(abs(value) for value in shortest_deltas)
             feedback.update(executed=False, requestedRpyDeltaDeg=list(shortest_deltas))
-            angle_tols = [tolerance(d, ROTATION_REACHED_TOL_DEG) if d else ROTATION_REACHED_TOL_DEG for d in shortest_deltas]
+            # Scale completion tolerance from the commanded rotation magnitude (like translation's
+            # Euclidean distance) so tiny sensor noise on unchanged axes (e.g. 0.0003 deg) does not
+            # produce a sub-millidegree tolerance that falsely rejects converged 3D orient motions.
+            orient_tol = tolerance(maximum_axis_delta, ROTATION_REACHED_TOL_DEG) if maximum_axis_delta else ROTATION_REACHED_TOL_DEG
+            orient_settle_tol = min(orient_tol, ROTATION_SETTLE_TOL_DEG)
             angle_step_deg = math.degrees(PD_ACTION_ROT_SCALE_RAD)
             steps = max(1, math.ceil(1.0 / motion_speed), math.ceil(maximum_axis_delta / angle_step_deg))
             for index in range(1, steps + MAX_ORIENT_SETTLE_EXTRA_STEPS + 1):
@@ -521,7 +525,7 @@ class MotionController:
                     intermediate = tuple(current_rpy[axis] + shortest_deltas[axis] * index / steps for axis in range(3))
                 else:
                     actual_now = tuple(float(value) for value in backend.ee_rpy_deg)
-                    if all(abs((actual_now[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) <= min(angle_tols[axis],ROTATION_SETTLE_TOL_DEG) for axis in range(3)):
+                    if all(abs((actual_now[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) <= orient_settle_tol for axis in range(3)):
                         break
                     intermediate = target_rpy
                 controlled_rpy = reflex.correct_level_orientation(intermediate) if reflex.keep_level else intermediate
@@ -533,7 +537,7 @@ class MotionController:
                 update_hold_state()
             maintain_grip_after_motion()
             actual_rpy = tuple(float(value) for value in backend.ee_rpy_deg)
-            if any(abs((actual_rpy[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) > angle_tols[axis] for axis in range(3)):
+            if any(abs((actual_rpy[axis] - target_rpy[axis] + 180.0) % 360.0 - 180.0) > orient_tol for axis in range(3)):
                 raise MotionError("orientation_not_reached")
             return {"note": "COMPLETED", "deltaCm": measured_delta(), "_completedAtSeal": bool(backend.clock.sealed)}
         else:
