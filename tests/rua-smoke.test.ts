@@ -904,4 +904,34 @@ test('Brain can request VIEW_BASE_DEPTH on demand and vision mode blocks it clea
   assert.equal(visionResult.status, 'done')
   assert.equal(visionDepthRequested, 0)
   assert.match(visionSeen[1] ?? '', /BASE_DEPTH_UNAVAILABLE/)
+
+  // Brain can also set constraints.includeBaseDepth: true on a Goal (and invalid non-boolean is rejected)
+  const { Brain } = await import('../src/brain.ts')
+  let planCalls = 0
+  const b = new Brain({
+    async chat() {
+      planCalls++
+      return {
+        content: JSON.stringify({
+          diagnosis: 'Enable 3-tile base depth view for Cerebellum during uprighting.',
+          queue_op: 'REPLACE_ALL',
+          request_recovery: false,
+          goals: [{
+            goalId: 'G-depth-tile',
+            kind: 'PLACE',
+            objective: 'Place upright using live base height tile.',
+            visualAnchor: 'peg',
+            constraints: { maxStepCm: 5, speedScale: 0.5, holdProfile: 'normal', keepLevel: false, includeBaseDepth: planCalls === 1 ? ('yes' as unknown as boolean) : true },
+            successCriteria: 'Placed upright.',
+            abortConditions: [],
+            timeoutMs: 10000,
+          }],
+        }),
+      }
+    },
+  })
+  b.reset('Test includeBaseDepth constraint.', { episodeId: 'E-bd' })
+  const turn = await b.plan({ episodeId: 'E-bd', epoch: 0, events: [{ code: 'TASK_START', priority: 'P2' }] })
+  assert.equal(planCalls, 2)
+  assert.equal(turn.plan.goals[0].constraints.includeBaseDepth, true)
 })

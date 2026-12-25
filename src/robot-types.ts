@@ -38,6 +38,7 @@ export type Goal = {
     speedScale?: number
     holdProfile?: HoldProfile
     keepLevel?: boolean
+    includeBaseDepth?: boolean
     forceStopN?: number
     touchStopN?: number
   }

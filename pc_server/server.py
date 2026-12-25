@@ -289,8 +289,8 @@ def _height_colormap_rgb(z_cm: Any, valid: Any) -> Any:
     return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
 
 
-def render_base_height_jpeg_b64(raw_observation: dict[str, Any] | None) -> str | None:
-    """Render a calibrated base-frame Z height map (cm) from the fixed base RGB-D camera."""
+def _render_base_height_tile(raw_observation: dict[str, Any] | None, target_size: tuple[int, int] | None = None) -> Any | None:
+    """Render the bare RGB PIL tile of base-frame Z height (cm) from the fixed base RGB-D camera."""
     if not isinstance(raw_observation, dict):
         return None
     calibrations = raw_observation.get("calibrations")
@@ -299,14 +299,13 @@ def render_base_height_jpeg_b64(raw_observation: dict[str, Any] | None) -> str |
         return None
     try:
         import numpy as np
-        from PIL import Image, ImageDraw
+        from PIL import Image
 
         width = int(getattr(cal, "width", 0))
         height = int(getattr(cal, "height", 0))
         if width <= 0 or height <= 0:
             return None
 
-        # Fast vectorized path when raw numpy depth map is present in cameraViews
         depth_cm: Any = None
         views = raw_observation.get("cameraViews")
         if isinstance(views, dict):
@@ -360,7 +359,6 @@ def render_base_height_jpeg_b64(raw_observation: dict[str, Any] | None) -> str |
         )
         rgb = _height_colormap_rgb(z_base, valid)
 
-        # Crisp contour lines every BASE_HEIGHT_CONTOUR_STEP_CM (4 cm) on valid pixels
         step = float(BASE_HEIGHT_CONTOUR_STEP_CM)
         if step > 0:
             bins = np.floor(np.where(valid, z_base, 0.0) / step).astype(np.int32)
@@ -370,30 +368,53 @@ def render_base_height_jpeg_b64(raw_observation: dict[str, Any] | None) -> str |
             rgb[contour] = (rgb[contour].astype(np.float32) * 0.35).astype(np.uint8)
 
         tile = Image.fromarray(rgb, mode="RGB")
-        if tile.size != (NORMAL_IMAGE_SIZE, NORMAL_IMAGE_SIZE) and max(tile.size) < NORMAL_IMAGE_SIZE:
+        if target_size is not None and tile.size != target_size:
+            tile = tile.resize(target_size, Image.Resampling.NEAREST)
+        elif target_size is None and tile.size != (NORMAL_IMAGE_SIZE, NORMAL_IMAGE_SIZE) and max(tile.size) < NORMAL_IMAGE_SIZE:
             tile = tile.resize((NORMAL_IMAGE_SIZE, NORMAL_IMAGE_SIZE), Image.Resampling.NEAREST)
+        return tile
+    except Exception:
+        return None
+
+
+def _draw_base_height_legend(canvas: Any, hud: Any, x0: int, tile_w: int, tile_h: int) -> None:
+    """Draw the calibrated BASE HEIGHT Z legend bar inside the 48px bottom HUD strip."""
+    import numpy as np
+    from PIL import Image
+
+    step = int(BASE_HEIGHT_CONTOUR_STEP_CM)
+    hud.text((x0 + 6, tile_h + 4), f"BASE HEIGHT Z (cm) | CONTOUR={step}cm | BLACK=UNK", fill=(235, 245, 255))
+    bar_x0, bar_x1 = x0 + 8, x0 + tile_w - 8
+    bar_y0, bar_y1 = tile_h + 20, tile_h + 30
+    bar_w = max(1, bar_x1 - bar_x0)
+    grad_z = np.linspace(float(BASE_HEIGHT_MIN_CM), float(BASE_HEIGHT_MAX_CM), bar_w, dtype=np.float32)[None, :]
+    grad_rgb = _height_colormap_rgb(grad_z, np.ones_like(grad_z, dtype=bool))
+    bar_img = Image.fromarray(np.repeat(grad_rgb, bar_y1 - bar_y0, axis=0), mode="RGB")
+    canvas.paste(bar_img, (bar_x0, bar_y0))
+    hud.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline=(140, 155, 170), width=1)
+    for tick in (0, 4, 8, 12, 16, 20):
+        frac = (tick - float(BASE_HEIGHT_MIN_CM)) / max(float(BASE_HEIGHT_MAX_CM) - float(BASE_HEIGHT_MIN_CM), 1e-6)
+        tx = int(round(bar_x0 + frac * (bar_w - 1)))
+        label = f"{tick}+" if tick == 20 else str(tick)
+        lx = max(x0 + 2, min(x0 + tile_w - 20, tx - 4))
+        hud.text((lx, tile_h + 33), label, fill=(205, 220, 235))
+
+
+def render_base_height_jpeg_b64(raw_observation: dict[str, Any] | None) -> str | None:
+    """Render a standalone calibrated base-frame Z height map (cm) from the fixed base RGB-D camera."""
+    tile = _render_base_height_tile(raw_observation)
+    if tile is None:
+        return None
+    try:
+        from PIL import Image, ImageDraw
+
         tile_w, tile_h = tile.size
         hud_h = 48
         canvas = Image.new("RGB", (tile_w, tile_h + hud_h), (12, 16, 20))
         canvas.paste(tile, (0, 0))
         hud = ImageDraw.Draw(canvas)
         hud.line((0, tile_h, tile_w, tile_h), fill=(70, 82, 96), width=1)
-        hud.text((6, tile_h + 4), f"BASE HEIGHT Z (cm) | CONTOUR={int(step)}cm | BLACK=UNK", fill=(235, 245, 255))
-        bar_x0, bar_x1 = 8, tile_w - 8
-        bar_y0, bar_y1 = tile_h + 20, tile_h + 30
-        bar_w = max(1, bar_x1 - bar_x0)
-        grad_z = np.linspace(float(BASE_HEIGHT_MIN_CM), float(BASE_HEIGHT_MAX_CM), bar_w, dtype=np.float32)[None, :]
-        grad_rgb = _height_colormap_rgb(grad_z, np.ones_like(grad_z, dtype=bool))
-        bar_img = Image.fromarray(np.repeat(grad_rgb, bar_y1 - bar_y0, axis=0), mode="RGB")
-        canvas.paste(bar_img, (bar_x0, bar_y0))
-        hud.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline=(140, 155, 170), width=1)
-        ticks = [0, 4, 8, 12, 16, 20]
-        for tick in ticks:
-            frac = (tick - float(BASE_HEIGHT_MIN_CM)) / max(float(BASE_HEIGHT_MAX_CM) - float(BASE_HEIGHT_MIN_CM), 1e-6)
-            tx = int(round(bar_x0 + frac * (bar_w - 1)))
-            label = f"{tick}+" if tick == 20 else str(tick)
-            lx = max(2, min(tile_w - 20, tx - 4))
-            hud.text((lx, tile_h + 33), label, fill=(205, 220, 235))
+        _draw_base_height_legend(canvas, hud, 0, tile_w, tile_h)
         stream = BytesIO()
         canvas.save(stream, format="JPEG", quality=85)
         return base64.b64encode(stream.getvalue()).decode("ascii")
@@ -407,6 +428,7 @@ def _mosaic_jpeg_b64(
     raw_observation: dict[str, Any] | None = None,
     *,
     show_hud: bool = True,
+    include_base_depth: bool = False,
 ) -> str:
     """Build a wrist/base mosaic with projected TCP crosshair and a non-occluding bottom HUD bar."""
     views = observation.get("cameraViews") or {}
@@ -461,10 +483,14 @@ def _mosaic_jpeg_b64(
             images.append(image)
             view_extrinsics.append(view_ext)
         if images:
+            height_tile = _render_base_height_tile(raw_observation, (tile_w, tile_h)) if (include_base_depth and show_hud) else None
+            total_tiles = len(images) + (1 if height_tile is not None else 0)
             hud_h = 48 if (show_hud and isinstance(sensor, dict)) else 0
-            canvas = Image.new("RGB", (tile_w * len(images), tile_h + hud_h), (12, 16, 20))
+            canvas = Image.new("RGB", (tile_w * total_tiles, tile_h + hud_h), (12, 16, 20))
             for index, image in enumerate(images):
                 canvas.paste(image, (index * tile_w, 0))
+            if height_tile is not None:
+                canvas.paste(height_tile, (len(images) * tile_w, 0))
             if hud_h > 0 and isinstance(sensor, dict):
                 hud = ImageDraw.Draw(canvas)
                 ee_pos = sensor.get("eePosCm")
@@ -484,6 +510,10 @@ def _mosaic_jpeg_b64(
                     hud.text((tile_w + 6, tile_h + 24), "Base axes: +X:R +Y:G +Z:B", fill=(190, 210, 230))
                     if len(view_extrinsics) >= 2 and view_extrinsics[1] is not None:
                         _draw_base_axes_hud(hud, view_extrinsics[1], (tile_w * 2 - 26, tile_h + hud_h // 2), axis_len=13)
+                if height_tile is not None:
+                    hx0 = len(images) * tile_w
+                    hud.line((hx0, 0, hx0, tile_h + hud_h), fill=(70, 82, 96), width=1)
+                    _draw_base_height_legend(canvas, hud, hx0, tile_w, tile_h)
             stream = BytesIO()
             canvas.save(stream, format="JPEG", quality=75, optimize=True)
             return base64.b64encode(stream.getvalue()).decode("ascii")
@@ -629,6 +659,11 @@ def build_telemetry_message(
             sensor=sensor,
             raw_observation=observation,
             show_hud=(mode != "vision"),
+            include_base_depth=(
+                mode != "vision"
+                and bool(executor.active_constraints.get("includeBaseDepth", False))
+                and not executor.explore.active
+            ),
         ),
     }
     if mode == "oracle" and "rawSummary" in wire:

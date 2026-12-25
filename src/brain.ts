@@ -153,7 +153,7 @@ function boundedNumber(value: unknown, label: string, minimum: number, maximum: 
 
 function validateConstraints(value: unknown, goalId: string): Goal['constraints'] {
   if (!isRecord(value)) throw new Error('Invalid Brain response: constraints are required for goal ' + goalId + '.')
-  const allowed = new Set(['maxStepCm', 'speedScale', 'holdProfile', 'keepLevel', 'forceStopN', 'touchStopN'])
+  const allowed = new Set(['maxStepCm', 'speedScale', 'holdProfile', 'keepLevel', 'includeBaseDepth', 'forceStopN', 'touchStopN'])
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) throw new Error('Invalid Brain response: unsupported constraint ' + key + '.')
   }
@@ -169,6 +169,10 @@ function validateConstraints(value: unknown, goalId: string): Goal['constraints'
   if (value.keepLevel !== undefined) {
     if (typeof value.keepLevel !== 'boolean') throw new Error('Invalid Brain response: keepLevel must be a boolean.')
     constraints.keepLevel = value.keepLevel
+  }
+  if (value.includeBaseDepth !== undefined) {
+    if (typeof value.includeBaseDepth !== 'boolean') throw new Error('Invalid Brain response: includeBaseDepth must be a boolean.')
+    constraints.includeBaseDepth = value.includeBaseDepth
   }
   if (value.forceStopN !== undefined) constraints.forceStopN = boundedNumber(value.forceStopN, 'forceStopN', 0.1, 15)
   if (value.touchStopN !== undefined) constraints.touchStopN = boundedNumber(value.touchStopN, 'touchStopN', 0.1, 2.5)

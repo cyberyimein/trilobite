@@ -253,6 +253,40 @@ class DepthTests(unittest.TestCase):
         unk_rgb = img.getpixel((220, 220))
         self.assertLess(max(unk_rgb), 20)
 
+        # Verify 3-tile mosaic (WRIST | BASE | BASE HEIGHT Z) when includeBaseDepth=True,
+        # 2-tile mosaic when False, and strict blocking in vision mode
+        import numpy as np
+        from pc_server.server import build_telemetry_message
+
+        executor = ActionExecutor(self.arm)
+        ep = executor.reset("depth-3tile")["episodeId"]
+        rgb = np.full((64, 64, 3), 120, dtype=np.uint8)
+        obs_3 = dict(
+            obs,
+            episodeId=ep,
+            cameraViews={"hand_camera": {"rgb": rgb}, "base_camera": {"rgb": rgb}},
+            sensor=dict(eePosCm=[0, 0, 10], eeRpyDeg=[180, 0, 0], gripWidthCm=8, holdState="OPEN"),
+        )
+        executor.sync_goal("sg1", ep, 1, 1, "g1", {"includeBaseDepth": False})
+        m2 = build_telemetry_message(executor, obs_3)
+        img2 = Image.open(BytesIO(base64.b64decode(m2["mosaicJpegB64"])))
+        self.assertEqual(img2.size, (512, 304))
+
+        executor.sync_goal("sg2", ep, 1, 2, "g2", {"includeBaseDepth": True})
+        m3 = build_telemetry_message(executor, obs_3)
+        img3 = Image.open(BytesIO(base64.b64decode(m3["mosaicJpegB64"])))
+        self.assertEqual(img3.size, (768, 304))
+        # Third tile (x=512..767) shows elevated peg yellow at (512+220, 40)
+        peg3 = img3.getpixel((512 + 220, 40))
+        self.assertGreater(peg3[0], 200)
+        self.assertGreater(peg3[1], 180)
+
+        # Vision mode must NOT include the 3rd height tile even if includeBaseDepth=True
+        self.arm.set_observation_mode("vision")
+        mv = build_telemetry_message(executor, obs_3)
+        imgv = Image.open(BytesIO(base64.b64decode(mv["mosaicJpegB64"])))
+        self.assertEqual(imgv.size, (512, 256))
+
     def test_3d_principal_axis_inclination_and_z_range(self):
         # Side-looking camera along +Y (cam +X = base +X, cam +Y = base -Z, cam +Z = base +Y) at (0, -40, 10)
         T_side = (

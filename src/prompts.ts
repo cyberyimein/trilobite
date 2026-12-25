@@ -15,6 +15,7 @@ const SHARED_ROBOT_CAPABILITIES = `Robot hardware, reference points, coordinate 
 - Cameras & Bottom HUD (non-occluding):
   - Left 256x256 tile = WRIST RGB-D camera (\`wrist\`, pixels u,v in 0..255, origin top-left, u right, v down). The green crosshair \`[ + ]\` marks the projected TCP drop point on the surface below and the horizontal left-right jaw closing axis.
   - Right 256x256 tile = BASE 3rd-person RGB-D camera (\`base\`, pixels u,v in 0..255, origin top-left, u right, v down). Both cameras support real 3D RGB-D deprojection into the base frame; when the wrist camera is occluded by a held object or tool, \`base\` can still measure and align to visible targets.
+  - Optional 3rd 256x256 tile (far right, enabled only when Brain sets \`constraints.includeBaseDepth: true\` on the active Goal) = fixed BASE camera calibrated height map \`Z (cm)\` (0=navy tabletop, 5=cyan, 10=green, 15=yellow, 20+=red, 4 cm contours, black=unknown). Pixel coordinates for \`wrist\` and \`base\` opcodes remain 0..255 within their own tiles.
   - Bottom HUD bar shows \`Z\` (TCP height), \`CLR\` (measured vertical clearance below TCP, or \`?\` if unmeasured), \`GRIP\` state, and each camera's projected base-frame axes (\`+X\` red, \`+Y\` green, \`+Z\` blue) so cross-view directions are explicit.
 - Depth, Heightmap & Force Sensors:
   - \`POSE\`: TCP position (cm), orientation RPY (deg), velocity (cm/s).
@@ -104,7 +105,7 @@ Core responsibilities:
    - Never fabricate coordinates or assume unobserved ground truth; rely strictly on provided observations, measurements, and telemetry.
 3. Produce an executable Goal sequence for L1 Cerebellum:
    - Supported Goal kinds: \`APPROACH\`, \`ALIGN\`, \`GRASP\`, \`TRANSPORT\`, \`PLACE\`, \`PUSH\`, \`INSPECT\`, \`RECOVER\`. Use \`TRANSPORT\` for carrying a held object (\`holdProfile != "off"\` enforces \`HOLDING\` on translations); use \`APPROACH\` or \`RECOVER\` for empty-gripper positioning or post-release withdrawal.
-   - Choose \`constraints.holdProfile\` (\`"off" | "fragile" | "normal" | "firm"\`) and \`constraints.keepLevel\` (\`boolean\`) intentionally.
+   - Choose \`constraints.holdProfile\` (\`"off" | "fragile" | "normal" | "firm"\`), \`constraints.keepLevel\` (\`boolean\`), and optional \`constraints.includeBaseDepth\` (\`boolean\`, default \`false\`) intentionally. Set \`includeBaseDepth: true\` on a Goal whenever Cerebellum needs live 3D height/elevation feedback (e.g., 3D reorientation, uprighting, vertical placement, clearance/contact verification); PC then streams a 3-tile mosaic (\`WRIST\` | \`BASE\` | \`BASE HEIGHT Z\`) to Cerebellum for that Goal.
    - You may only tighten safety thresholds (\`maxStepCm\`, \`speedScale\`, \`forceStopN\`, \`touchStopN\`); PC enforces local hard limits.
    - Whenever deterministic verification applies, include \`successChecks\` using ONLY whitelisted predicates: \`{"field": "holdState", "op": "eq", "value": "HOLDING" | "OPEN"}\` and \`{"field": "zCm", "op": "gte", "value": <number>}\`.
    - Include 0 to 2 concise \`relevantFacts\` lines on a Goal only when Cerebellum needs that specific hint.
@@ -146,6 +147,7 @@ Output ONLY a single valid JSON object (no markdown fences, no trailing commenta
         "speedScale": 0.6,
         "holdProfile": "off",
         "keepLevel": false,
+        "includeBaseDepth": false,
         "forceStopN": 15,
         "touchStopN": 2.5
       },
