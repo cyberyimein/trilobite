@@ -198,6 +198,7 @@ class MotionPreviewTests(unittest.TestCase):
     def test_explore_readonly_preview_motion_allows_descend_and_orient_without_moving(self):
         executor = ActionExecutor(self.backend)
         ep = executor.reset("ep-exp")["episodeId"]
+        executor.sync_goal("sync-g1", ep, 1, 1, "G1", {"maxStepCm": 8.0})
         self.backend._preview_ik_fn = _make_pitch_j6_limit_ik(40.0)
         start = executor.explore_start("req-1", ep, 1, "G1", "Check grasp + flip kinematics", True)
         self.assertTrue(start["ok"])
@@ -254,6 +255,7 @@ class MotionPreviewTests(unittest.TestCase):
     def test_explore_region_measurement_records_real_confidence_and_camera_facing_normal(self):
         executor = ActionExecutor(self.backend)
         ep = executor.reset("ep-exp-reg")["episodeId"]
+        executor.sync_goal("sync-g1", ep, 1, 1, "G1", {"maxStepCm": 8.0})
         start = executor.explore_start("req-reg", ep, 1, "G1", "Measure region confidence", True)
         self.assertTrue(start["ok"])
         sid = start["sessionId"]

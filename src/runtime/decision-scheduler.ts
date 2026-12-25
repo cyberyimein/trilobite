@@ -24,7 +24,13 @@ type SchedulerOptions = {
   onVisualVerify?: (goal: Goal, frame: TelemetryFrame, receipt?: ActionReceipt) => void
   onPlanCompleted?: (frame: TelemetryFrame) => void
   onActionSubmitFailed?: (action: RobotAction, before: TelemetryFrame, error: unknown) => void
-  onActionCompleted?: (action: RobotAction, receipt: ActionReceipt, before: TelemetryFrame, after: TelemetryFrame) => void
+  onActionCompleted?: (
+    action: RobotAction,
+    receipt: ActionReceipt,
+    before: TelemetryFrame,
+    after: TelemetryFrame,
+    meta?: { stale?: boolean },
+  ) => void
   onCerebellumResult?: (result: { parseFailure: boolean; noAction: boolean; observation?: string; observationMissing?: boolean }) => void
   onGoalActivated?: (goal?: Goal, meta?: { advanced?: boolean }) => void
 }
@@ -243,6 +249,7 @@ export class DecisionScheduler {
       const accepted = this.options.goals.markGoalAck(ack)
       if (accepted) {
         this.reflexFrozen = ack.locked
+        if (!ack.locked) this.exploreFrozen = false
         const latest = this.options.env.latestTelemetry
         if (latest) await this.onTelemetry(latest)
       }
@@ -421,11 +428,23 @@ export class DecisionScheduler {
       } catch (error) {
         this.dependentActionInFlight = false
         completedAllActions = false
-        this.options.onActionSubmitFailed?.(action, actionFrame, error)
-        this.escalate('opcode_submit_failed', String(error))
+        if (this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
+          this.options.onActionSubmitFailed?.(action, actionFrame, error)
+          this.escalate('opcode_submit_failed', String(error))
+        }
         return
       }
       this.dependentActionInFlight = false
+      const sameEpisode = action.episodeId === queue.episodeId && result.telemetry.episodeId === queue.episodeId
+      if (sameEpisode) {
+        if (result.telemetry.sensor.reflexLocked === true) this.reflexFrozen = true
+        this.coalesced = this.newerOf(this.coalesced, this.options.perception.route(result.telemetry))
+      }
+      if (!sameEpisode || !this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
+        completedAllActions = false
+        this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry, { stale: true })
+        return
+      }
       this.lastReceipt = result.receipt
       this.lastAction = action
       this.lastActionFrame = actionFrame
@@ -438,9 +457,8 @@ export class DecisionScheduler {
         this.recentGoalRegions.push({ epoch: action.epoch, goalId: action.goalId, region: result.receipt.regionMeasurement })
         if (this.recentGoalRegions.length > 4) this.recentGoalRegions.shift()
       }
-      this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry)
+      this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry, { stale: false })
       previousId = action.id
-      this.coalesced = this.newerOf(this.coalesced, this.options.perception.route(result.telemetry))
       actionFrame = this.coalesced ?? result.telemetry
       if (result.receipt.status !== 'COMPLETED') {
         completedAllActions = false

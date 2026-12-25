@@ -935,3 +935,105 @@ test('Brain can request VIEW_BASE_DEPTH on demand and vision mode blocks it clea
   assert.equal(planCalls, 2)
   assert.equal(turn.plan.goals[0].constraints.includeBaseDepth, true)
 })
+
+test('RUA-02: exploreAction transport error reconciles PC explore state before resuming normal dispatch', async () => {
+  // Case 1: exploreAction throws lost-receipt error, but PC is still EXPLORING.
+  // Mac must query health(), call exploreEnd() + fallback exploreSummary(), and ONLY THEN resume normal dispatch.
+  const env = new MockRobotEnv()
+  let endCalls = 0
+  let summaryCalls = 0
+  let rejectedNormalDuringExplore = 0
+  const origAction = env.exploreAction.bind(env)
+  const origEnd = env.exploreEnd.bind(env)
+  const origSummary = env.exploreSummary.bind(env)
+  const origSubmit = env.submitOpcode.bind(env)
+
+  env.exploreAction = async (req) => {
+    await origAction(req) // PC executed it, then response was lost!
+    throw new Error('WebSocket closed before explore_action_ack')
+  }
+  env.exploreEnd = async (req) => {
+    endCalls++
+    return origEnd(req)
+  }
+  env.exploreSummary = async (payload) => {
+    summaryCalls++
+    return origSummary(payload)
+  }
+  env.submitOpcode = async (action) => {
+    const h = await env.health()
+    if (h.exploreState && h.exploreState !== 'NORMAL') {
+      rejectedNormalDuringExplore++
+    }
+    return origSubmit(action)
+  }
+
+  const brainReplies = [
+    JSON.stringify({
+      diagnosis: 'Start explore.',
+      queue_op: 'EXPLORE',
+      explore_objective: 'Check target',
+      request_recovery: false,
+      goals: [],
+    }),
+    JSON.stringify({ thought: 'Shift arm', op: 'move_delta', args: [2, 0, 0] }),
+    response('TASK_DONE'),
+  ]
+  const agent = new RuaAgent({
+    env,
+    brainModel: scriptedBrain(brainReplies),
+    cerebellumModel: deterministicCerebellum(),
+    timeoutMs: 5000,
+    coalesceMs: { P0: 0, P1: 10, P2: 10 },
+  })
+  const result = await agent.run('Test explore disconnect reconciliation.', 'PickCube-v1')
+  assert.equal(result.status, 'done')
+  assert.ok(endCalls >= 1, 'Mac must call exploreEnd to release PC explore session after exploreAction error')
+  assert.ok(summaryCalls >= 1, 'Mac must submit fallback exploreSummary to transition PC from REVIEWING to NORMAL')
+  assert.equal(rejectedNormalDuringExplore, 0, 'Mac must never dispatch normal opcodes while PC explore is still active')
+  const finalHealth = await env.health()
+  assert.equal(finalHealth.exploreState, 'NORMAL')
+
+  // Case 2: exploreAction throws AND PC health() is unreachable -> Mac must NOT call resumeFromExplore()
+  const env2 = new MockRobotEnv()
+  const origAction2 = env2.exploreAction.bind(env2)
+  env2.exploreAction = async (req) => {
+    await origAction2(req)
+    throw new Error('Link lost during exploreAction')
+  }
+  env2.health = async () => {
+    throw new Error('PC unreachable')
+  }
+  const agent2 = new RuaAgent({
+    env: env2,
+    brainModel: scriptedBrain([
+      JSON.stringify({
+        diagnosis: 'Start explore.',
+        queue_op: 'EXPLORE',
+        explore_objective: 'Check target',
+        request_recovery: false,
+        goals: [],
+      }),
+      JSON.stringify({ thought: 'Shift arm', op: 'move_delta', args: [2, 0, 0] }),
+      response('TASK_DONE'),
+    ]),
+    cerebellumModel: deterministicCerebellum(),
+    timeoutMs: 1500,
+    coalesceMs: { P0: 0, P1: 10, P2: 10 },
+  })
+  let resumeCalls = 0
+  const origRun = agent2.run.bind(agent2)
+  // Observe scheduler.resumeFromExplore via prototype spy for this test instance
+  const { DecisionScheduler } = await import('../src/runtime/decision-scheduler.ts')
+  const origResume = DecisionScheduler.prototype.resumeFromExplore
+  DecisionScheduler.prototype.resumeFromExplore = function (...args) {
+    resumeCalls++
+    return origResume.apply(this, args)
+  }
+  try {
+    await origRun('Test unreachable PC during explore.', 'PickCube-v1')
+  } finally {
+    DecisionScheduler.prototype.resumeFromExplore = origResume
+  }
+  assert.equal(resumeCalls, 0, 'Mac must NOT resumeFromExplore when PC explore release cannot be confirmed')
+})

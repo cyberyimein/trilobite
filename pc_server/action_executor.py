@@ -274,6 +274,18 @@ class ActionExecutor:
                 return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "request_conflict"}
             if str(episode_id) != self._episode_id:
                 return {"type": "goal_ack", "requestId": request_id, "status": "STALE", "note": "episode_mismatch"}
+            if self.explore.active:
+                return {
+                    "type": "goal_ack",
+                    "requestId": request_id,
+                    "episodeId": self._episode_id,
+                    "epoch": parsed_epoch,
+                    "goalSeq": parsed_goal_seq,
+                    "goalId": str(goal_id),
+                    "locked": self.reflex.locked,
+                    "status": "FAILED",
+                    "note": "explore_session_active",
+                }
             if parsed_epoch < self.active_epoch or (parsed_epoch == self.active_epoch and parsed_goal_seq < self.active_goal_seq):
                 return {"type": "goal_ack", "requestId": request_id, "status": "STALE", "note": "stale_goal_version"}
             if parsed_epoch == self.active_epoch and parsed_goal_seq == self.active_goal_seq and str(goal_id) != self.active_goal_id:
@@ -1268,6 +1280,54 @@ class ActionExecutor:
                     "state": self.explore.state,
                     "reason": "episode_mismatch",
                 }
+            if not self._is_strict_integer(epoch):
+                return {
+                    "type": "explore_start_ack",
+                    "requestId": str(request_id),
+                    "episodeId": str(episode_id),
+                    "ok": False,
+                    "state": self.explore.state,
+                    "reason": "invalid_goal_version",
+                }
+            parsed_goal_id = str(goal_id)
+            if self.active_epoch < 0 and self.active_goal_id is None:
+                if epoch not in (-1, 0) or parsed_goal_id != "":
+                    return {
+                        "type": "explore_start_ack",
+                        "requestId": str(request_id),
+                        "episodeId": str(episode_id),
+                        "ok": False,
+                        "state": self.explore.state,
+                        "reason": "goal_version_mismatch",
+                    }
+            else:
+                if epoch < self.active_epoch:
+                    return {
+                        "type": "explore_start_ack",
+                        "requestId": str(request_id),
+                        "episodeId": str(episode_id),
+                        "ok": False,
+                        "state": self.explore.state,
+                        "reason": "stale_goal_version",
+                    }
+                if epoch > self.active_epoch:
+                    return {
+                        "type": "explore_start_ack",
+                        "requestId": str(request_id),
+                        "episodeId": str(episode_id),
+                        "ok": False,
+                        "state": self.explore.state,
+                        "reason": "future_goal_version",
+                    }
+                if parsed_goal_id and parsed_goal_id != self.active_goal_id:
+                    return {
+                        "type": "explore_start_ack",
+                        "requestId": str(request_id),
+                        "episodeId": str(episode_id),
+                        "ok": False,
+                        "state": self.explore.state,
+                        "reason": "goal_version_mismatch",
+                    }
             return self.explore.start_session(
                 request_id=request_id,
                 episode_id=episode_id,
@@ -1302,8 +1362,39 @@ class ActionExecutor:
                     "status": "FAILED",
                     "note": "session_mismatch",
                 }
+            if str(episode_id) != self._episode_id or str(episode_id) != session.episode_id or int(epoch) != session.epoch:
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "STALE",
+                    "note": "session_version_mismatch",
+                }
+            if self.active_epoch >= 0 and (session.epoch != self.active_epoch or int(epoch) != self.active_epoch):
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "STALE",
+                    "note": "stale_goal_version",
+                }
+            action_sig = self._canonical({
+                "episodeId": str(episode_id),
+                "epoch": int(epoch),
+                "observationId": int(observation_id),
+                "op": str(op),
+                "args": list(args),
+            })
             if int(action_id) in session.action_receipts:
-                return dict(session.action_receipts[int(action_id)])
+                if session.action_payloads.get(int(action_id)) == action_sig:
+                    return dict(session.action_receipts[int(action_id)])
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "actionId": action_id,
+                    "status": "FAILED",
+                    "note": "action_id_conflict",
+                }
             if self.explore.state != "EXPLORING":
                 return {
                     "type": "explore_action_ack",
@@ -1311,14 +1402,6 @@ class ActionExecutor:
                     "actionId": action_id,
                     "status": "FAILED",
                     "note": f"invalid_state_{self.explore.state.lower()}",
-                }
-            if str(episode_id) != session.episode_id or int(epoch) != session.epoch:
-                return {
-                    "type": "explore_action_ack",
-                    "sessionId": str(session_id),
-                    "actionId": action_id,
-                    "status": "STALE",
-                    "note": "session_version_mismatch",
                 }
             op_name = str(op)
             if op_name in EXPLORE_FORBIDDEN_OPS or op_name not in (EXPLORE_READONLY_OPS | EXPLORE_MOTION_OPS):
@@ -1369,7 +1452,15 @@ class ActionExecutor:
 
             is_motion = op_name in EXPLORE_MOTION_OPS
             if is_motion:
-                affordable, budget_reason = self.explore.can_afford_motion(self.backend)
+                est_steps = self.explore.estimate_forward_steps(
+                    op_name,
+                    list(args),
+                    max_step_cm=self.motion.max_step_cm,
+                    speed_scale=self.reflex.speed_scale,
+                    current_pos_cm=tuple(float(v) for v in self.backend.ee_pos_cm[:3]),
+                    current_rpy_deg=tuple(float(v) for v in self.backend.ee_rpy_deg[:3]),
+                )
+                affordable, budget_reason = self.explore.can_afford_motion(self.backend, estimated_forward_steps=est_steps)
                 if not affordable:
                     return {
                         "type": "explore_action_ack",
@@ -1386,19 +1477,35 @@ class ActionExecutor:
             orig_rot_tcp = getattr(self.backend, "rotate_tcp", None)
             orig_ori_tcp = getattr(self.backend, "orient_tcp", None)
             used_env_step_hook = False
+
+            def _guard_before_step() -> None:
+                ok_step, step_reason = self.explore.can_afford_next_step(self.backend)
+                if not ok_step:
+                    raise MotionError(step_reason or "explore_budget_exhausted")
+
+            def _record_after_step() -> None:
+                if not self.explore.record_point(self.backend, int(action_id)):
+                    self.explore.mark_recovery_required("explore_trajectory_incomplete")
+                    lock_fn = getattr(self.reflex, "lock_explore_recovery", None)
+                    if callable(lock_fn):
+                        lock_fn("TRAJECTORY_INCOMPLETE", blockedReason="explore_trajectory_incomplete")
+                    raise MotionError("explore_trajectory_incomplete")
+
             if is_motion and callable(orig_env_step):
                 used_env_step_hook = True
                 def _rec_env_step(*s_args: Any, **s_kwargs: Any) -> bool:
+                    _guard_before_step()
                     ok = orig_env_step(*s_args, **s_kwargs)
                     if ok:
-                        self.explore.record_point(self.backend, int(action_id))
+                        _record_after_step()
                     return ok
                 self.backend._env_step_action = _rec_env_step  # type: ignore[method-assign]
             elif is_motion:
                 def _wrap_mock(fn: Any) -> Any:
                     def _wrapped(*m_args: Any, **m_kwargs: Any) -> Any:
+                        _guard_before_step()
                         res = fn(*m_args, **m_kwargs)
-                        self.explore.record_point(self.backend, int(action_id))
+                        _record_after_step()
                         return res
                     return _wrapped
                 if callable(orig_move_tcp):
@@ -1525,6 +1632,7 @@ class ActionExecutor:
                 **({"measurement": measurement, "measurementId": measurement_id} if measurement is not None else {}),
             }
             session.action_receipts[int(action_id)] = dict(ack)
+            session.action_payloads[int(action_id)] = action_sig
             return ack
 
     def explore_end(

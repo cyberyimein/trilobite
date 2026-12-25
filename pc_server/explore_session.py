@@ -85,6 +85,7 @@ class ExploreSession:
     measurements: dict[int, dict[str, Any]] = field(default_factory=dict)
     action_records: dict[int, dict[str, Any]] = field(default_factory=dict)
     action_receipts: dict[int, dict[str, Any]] = field(default_factory=dict)
+    action_payloads: dict[int, str] = field(default_factory=dict)
     end_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     actions_executed: int = 0
     last_result: dict[str, Any] | None = None
@@ -332,6 +333,55 @@ class ExploreSessionManager:
         )
         return True
 
+    @staticmethod
+    def estimate_forward_steps(
+        op_name: str,
+        args: list[Any],
+        *,
+        max_step_cm: float,
+        speed_scale: float,
+        current_pos_cm: tuple[float, float, float],
+        current_rpy_deg: tuple[float, float, float],
+    ) -> int:
+        eff_speed = max(0.1, min(1.0, float(speed_scale)))
+        cm_per_step = max(0.3, 3.0 * eff_speed)
+        deg_per_step = max(3.0, 15.0 * eff_speed)
+        est = 6
+        try:
+            if op_name in {"move_delta", "move_ee"} and len(args) >= 3:
+                dist = math.sqrt(float(args[0]) ** 2 + float(args[1]) ** 2 + float(args[2]) ** 2)
+                dist = min(dist, max(1.0, float(max_step_cm)))
+                est = int(math.ceil(dist / cm_per_step)) + 4
+            elif op_name == "move_to" and len(args) >= 3:
+                target = (float(args[0]), float(args[1]), float(args[2]))
+                dist = min(math.dist(current_pos_cm, target), max(1.0, float(max_step_cm)))
+                est = int(math.ceil(dist / cm_per_step)) + 4
+            elif op_name == "rotate" and len(args) >= 1:
+                est = int(math.ceil(abs(float(args[0])) / deg_per_step)) + 4
+            elif op_name == "orient" and len(args) >= 3:
+                target_rpy = (float(args[0]), float(args[1]), float(args[2]))
+                err = rotation_error_deg(current_rpy_deg, target_rpy)
+                est = int(math.ceil(err / deg_per_step)) + 4
+            elif op_name == "align_pixel":
+                est = int(math.ceil(max(1.0, float(max_step_cm)) / cm_per_step)) + 4
+        except (TypeError, ValueError):
+            est = 12
+        return max(4, est)
+
+    def can_afford_next_step(self, backend: Any) -> tuple[bool, str | None]:
+        if self.session is None:
+            return (False, "no_active_session")
+        if len(self.session.trajectory) + 1 >= EXPLORE_MAX_TRAJECTORY_POINTS:
+            return (False, "explore_trajectory_capacity_exhausted")
+        max_steps = getattr(backend.clock, "max_control_steps", None)
+        if max_steps is not None:
+            remaining = int(max_steps) - int(backend.clock.control_steps)
+            next_traj = len(self.session.trajectory) + 1
+            return_steps = int(math.ceil(next_traj * EXPLORE_RETURN_STEP_MULTIPLIER))
+            if remaining < 1 + return_steps + EXPLORE_RETURN_STEP_MARGIN:
+                return (False, "explore_step_budget_reserved_for_return")
+        return (True, None)
+
     def can_afford_motion(self, backend: Any, estimated_forward_steps: int = 12) -> tuple[bool, str | None]:
         if self.session is None:
             return (False, "no_active_session")
@@ -378,24 +428,28 @@ class ExploreSessionManager:
         capture_normal_obs: Any,
     ) -> dict[str, Any]:
         req_id = str(request_id)
-        if self.session is not None and req_id in self.session.end_results:
-            return dict(self.session.end_results[req_id])
-        if self.session is None or str(session_id) != self.session.session_id:
+        sid = str(session_id)
+        if self.session is None or sid != self.session.session_id:
             return {
                 "type": "explore_result",
                 "requestId": req_id,
-                "sessionId": str(session_id),
+                "sessionId": sid,
                 "ok": False,
                 "state": self.state,
-                "reason": "session_mismatch",
+                "reason": "session_already_closed" if sid in self._summary_by_session else "session_mismatch",
             }
+        if req_id in self.session.end_results:
+            return dict(self.session.end_results[req_id])
         if self.state != "EXPLORING":
             if self.session.last_result is not None:
-                return dict(self.session.last_result)
+                reply = dict(self.session.last_result)
+                reply["requestId"] = req_id
+                self.session.end_results[req_id] = dict(reply)
+                return reply
             return {
                 "type": "explore_result",
                 "requestId": req_id,
-                "sessionId": str(session_id),
+                "sessionId": sid,
                 "ok": False,
                 "state": self.state,
                 "reason": f"invalid_state_{self.state.lower()}",
@@ -505,7 +559,7 @@ class ExploreSessionManager:
             self.state = "REVIEWING"
             resume_obs = capture_normal_obs()
             return_result = "VERIFIED"
-            scene_check = "UNCHANGED_WITHIN_OBSERVED_AREA"
+            scene_check = "UNVERIFIED"
         else:
             self.state = "RECOVERY_REQUIRED"
             return_result = "BLOCKED" if return_blocked_reason else "VERIFICATION_FAILED"

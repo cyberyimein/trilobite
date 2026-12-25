@@ -220,6 +220,235 @@ class ExploreSessionTests(unittest.TestCase):
         self.assertIsNone(note)
         self.assertEqual(len(executor.reflex.events), before_events)
 
+    def test_rua01_stale_goal_cannot_start_or_move_explore_session(self) -> None:
+        # Sequence 1: install G1 (epoch 1), install G2 (epoch 2), then try to start explore with G1/epoch 1
+        backend1 = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        executor1 = ActionExecutor(backend1)
+        ep1 = executor1.reset("rua01-seq1", task="StackCube-v1")["episodeId"]
+        backend1.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor1.sync_goal("g1", ep1, 1, 1, "g1", {"maxStepCm": 8.0})
+        executor1.sync_goal("g2", ep1, 2, 2, "g2", {"maxStepCm": 8.0})
+        executor1.heartbeat()
+        steps_before = backend1.clock.physics_steps
+
+        stale_start = executor1.explore_start("req-stale-1", ep1, 1, "g1", "Stale goal explore", allow_motion=True)
+        self.assertFalse(stale_start["ok"], f"Expected stale goal explore_start to be rejected, got: {stale_start}")
+        self.assertEqual(executor1.explore.state, "NORMAL")
+        self.assertEqual(backend1.ee_pos_cm, (0.0, 0.0, 18.0))
+        self.assertEqual(backend1.clock.physics_steps, steps_before)
+
+        # Same epoch, different goalId must also be rejected
+        wrong_goal = executor1.explore_start("req-wrong-goal", ep1, 2, "g1", "Wrong goal id", allow_motion=True)
+        self.assertFalse(wrong_goal["ok"], f"Expected mismatched goalId to be rejected, got: {wrong_goal}")
+        self.assertEqual(executor1.explore.state, "NORMAL")
+
+        # Future epoch must also be rejected
+        future_epoch = executor1.explore_start("req-future", ep1, 3, "g3", "Future epoch", allow_motion=True)
+        self.assertFalse(future_epoch["ok"], f"Expected future epoch to be rejected, got: {future_epoch}")
+        self.assertEqual(executor1.explore.state, "NORMAL")
+
+        # Sequence 2: install G1 and start explore; syncing G2 while exploring must be rejected
+        # so new goal cannot be approved while old explore session holds motion authority.
+        backend2 = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        executor2 = ActionExecutor(backend2)
+        ep2 = executor2.reset("rua01-seq2", task="StackCube-v1")["episodeId"]
+        backend2.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor2.sync_goal("g1", ep2, 1, 1, "g1", {"maxStepCm": 8.0})
+        executor2.heartbeat()
+
+        s1 = executor2.explore_start("req-s1", ep2, 1, "g1", "Active explore", allow_motion=True)
+        self.assertTrue(s1["ok"])
+        g2_ack = executor2.sync_goal("g2", ep2, 2, 2, "g2", {"maxStepCm": 8.0})
+        self.assertEqual(g2_ack.get("status"), "FAILED", f"sync_goal should fail while explore active, got: {g2_ack}")
+        self.assertEqual(g2_ack.get("note"), "explore_session_active")
+        self.assertEqual(executor2.active_epoch, 1)
+        self.assertEqual(executor2.active_goal_id, "g1")
+
+        # Same actionId with different content must be rejected (no duplicate or silent reuse)
+        a1 = executor2.explore_action(s1["sessionId"], ep2, 1, 1, s1["startObservationId"], "move_delta", [1.0, 0.0, 0.0])
+        self.assertEqual(a1["status"], "COMPLETED")
+        steps_after_a1 = backend2.clock.physics_steps
+        a1_dup = executor2.explore_action(s1["sessionId"], ep2, 1, 1, s1["startObservationId"], "move_delta", [1.0, 0.0, 0.0])
+        self.assertEqual(a1_dup["status"], "COMPLETED")
+        self.assertEqual(backend2.clock.physics_steps, steps_after_a1)
+        a1_conflict = executor2.explore_action(s1["sessionId"], ep2, 1, 1, s1["startObservationId"], "move_delta", [2.0, 0.0, 0.0])
+        self.assertEqual(a1_conflict["status"], "FAILED")
+        self.assertEqual(a1_conflict["note"], "action_id_conflict")
+        self.assertEqual(backend2.clock.physics_steps, steps_after_a1)
+
+        # Sequence 3: initial no-goal explore (before any sync_goal) works with epoch=0, goalId="",
+        # but rejects fabricated goalId or non-initial epoch.
+        backend3 = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        executor3 = ActionExecutor(backend3)
+        ep3 = executor3.reset("rua01-seq3", task="StackCube-v1")["episodeId"]
+        backend3.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor3.heartbeat()
+
+        bad_init = executor3.explore_start("req-bad-init", ep3, 1, "g1", "No goal synced yet", allow_motion=True)
+        self.assertFalse(bad_init["ok"])
+        good_init = executor3.explore_start("req-good-init", ep3, 0, "", "Initial pre-goal explore", allow_motion=True)
+        self.assertTrue(good_init["ok"], f"Initial no-goal explore should succeed, got: {good_init}")
+        end_init = executor3.explore_end(good_init["sessionId"], "req-end-init", "done")
+        self.assertTrue(end_init["ok"])
+        executor3.explore_summary({"sessionId": good_init["sessionId"]})
+
+        # Reset invalidates old session completely
+        ep4 = executor3.reset("rua01-seq4", task="StackCube-v1")["episodeId"]
+        old_act = executor3.explore_action(good_init["sessionId"], ep3, 0, 1, good_init["startObservationId"], "move_delta", [1.0, 0.0, 0.0])
+        self.assertEqual(old_act["status"], "FAILED")
+        self.assertEqual(old_act["note"], "session_mismatch")
+        self.assertNotEqual(ep4, ep3)
+
+    def test_rua04_explore_end_retry_correlates_request_id_without_reexecuting_return(self) -> None:
+        backend = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        executor = ActionExecutor(backend)
+        ep = executor.reset("rua04", task="StackCube-v1")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 8.0})
+        executor.heartbeat()
+
+        start = executor.explore_start("req-start", ep, 1, "g1", "End retry test", allow_motion=True)
+        self.assertTrue(start["ok"])
+        sid = start["sessionId"]
+        a1 = executor.explore_action(sid, ep, 1, 1, start["startObservationId"], "move_delta", [2.0, 0.0, 0.0])
+        self.assertEqual(a1["status"], "COMPLETED")
+
+        # First end executes reverse return
+        res1 = executor.explore_end(sid, "first", "done")
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["requestId"], "first")
+        self.assertEqual(res1["state"], "REVIEWING")
+        steps_after_return = backend.clock.physics_steps
+        traj_len_after_return = len(executor.explore.session.trajectory)
+
+        # Same requestId retry returns cached result with "first", no extra physics steps
+        res_same = executor.explore_end(sid, "first", "done")
+        self.assertTrue(res_same["ok"])
+        self.assertEqual(res_same["requestId"], "first")
+        self.assertEqual(backend.clock.physics_steps, steps_after_return)
+        self.assertEqual(len(executor.explore.session.trajectory), traj_len_after_return)
+
+        # Different requestId retry must correlate with "retry" and NOT mutate original cached "first"
+        res_retry = executor.explore_end(sid, "retry", "done")
+        self.assertTrue(res_retry["ok"])
+        self.assertEqual(res_retry["requestId"], "retry")
+        self.assertEqual(res_retry["sessionId"], sid)
+        self.assertEqual(res_retry["state"], "REVIEWING")
+        self.assertEqual(backend.clock.physics_steps, steps_after_return)
+        self.assertEqual(len(executor.explore.session.trajectory), traj_len_after_return)
+        # Re-checking "first" still has "first" (not mutated in place)
+        res_first_again = executor.explore_end(sid, "first", "done")
+        self.assertEqual(res_first_again["requestId"], "first")
+
+        # Wrong session reusing old requestId "first" must be rejected as session_mismatch!
+        res_wrong_session = executor.explore_end("wrong-session", "first", "done")
+        self.assertFalse(res_wrong_session["ok"])
+        self.assertEqual(res_wrong_session["requestId"], "first")
+        self.assertEqual(res_wrong_session["reason"], "session_mismatch")
+
+        # After summary is submitted, querying explore_end again does not move arm and reports closed/mismatch with retry ID
+        sum_ack = executor.explore_summary({"sessionId": sid})
+        self.assertTrue(sum_ack["ok"])
+        self.assertEqual(sum_ack["state"], "NORMAL")
+        steps_after_summary = backend.clock.physics_steps
+        res_after_summary = executor.explore_end(sid, "after-summary", "done")
+        self.assertEqual(res_after_summary["requestId"], "after-summary")
+        self.assertEqual(res_after_summary["state"], "NORMAL")
+        self.assertEqual(backend.clock.physics_steps, steps_after_summary)
+
+    def test_rua03_verified_return_reports_unverified_scene_check_when_object_moves(self) -> None:
+        backend = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        executor = ActionExecutor(backend)
+        ep = executor.reset("rua03", task="StackCube-v1")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 18.0)
+        backend.cube_b_pose_cm = (8.0, 0.0, 2.0)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 8.0})
+        executor.heartbeat()
+
+        start = executor.explore_start("req-rua03", ep, 1, "g1", "Inspect scene", allow_motion=True)
+        self.assertTrue(start["ok"])
+        sid = start["sessionId"]
+        a1 = executor.explore_action(sid, ep, 1, 1, start["startObservationId"], "move_delta", [2.0, 0.0, 0.0])
+        self.assertEqual(a1["status"], "COMPLETED")
+
+        # Fault injection: external world changes cube B position while arm is exploring
+        backend.cube_b_pose_cm = (6.0, -4.0, 2.0)
+        res = executor.explore_end(sid, "req-end-rua03", "done")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["returnResult"], "VERIFIED")
+        self.assertEqual(res["sceneCheck"], "UNVERIFIED", "Return pose verification must NOT claim scene is unchanged")
+
+        # Stationary explore (no motion) must also report sceneCheck=UNVERIFIED
+        executor.explore_summary({"sessionId": sid})
+        s2 = executor.explore_start("req-rua03-stat", ep, 1, "g1", "Stationary inspect", allow_motion=False)
+        self.assertTrue(s2["ok"])
+        res_stat = executor.explore_end(s2["sessionId"], "req-end-rua03-stat", "done")
+        self.assertTrue(res_stat["ok"])
+        self.assertEqual(res_stat["returnResult"], "VERIFIED")
+        self.assertEqual(res_stat["sceneCheck"], "UNVERIFIED")
+
+    def test_rua06_return_budget_and_trajectory_capacity_enforced_per_step(self) -> None:
+        # Case 1: Low-speed long move near budget boundary must NOT consume return budget and break return
+        backend = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=65))
+        executor = ActionExecutor(backend)
+        ep = executor.reset("rua06-budget", task="StackCube-v1")["episodeId"]
+        backend.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor.sync_goal("g1", ep, 1, 1, "g1", {"maxStepCm": 8.0, "speedScale": 0.25})
+        executor.heartbeat()
+
+        start = executor.explore_start("req-rua06-1", ep, 1, "g1", "Low-speed budget test", allow_motion=True)
+        self.assertTrue(start["ok"])
+        sid = start["sessionId"]
+        # At speedScale=0.25, an 8cm move needs many steps; either admission rejects it or per-step guard stops early
+        # so that reverse return STILL succeeds with VERIFIED!
+        act = executor.explore_action(sid, ep, 1, 1, start["startObservationId"], "move_delta", [8.0, 0.0, 0.0])
+        self.assertIn(act["status"], {"FAILED", "COMPLETED"})
+        res = executor.explore_end(sid, "req-end-rua06-1", "done")
+        self.assertTrue(res["ok"], f"Return must remain affordable after low-speed explore move, got: {res}")
+        self.assertEqual(res["returnResult"], "VERIFIED")
+
+        # Case 2: Joint feedback disappearing mid-motion must stop immediately and NOT silently drop trajectory points
+        backend2 = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        executor2 = ActionExecutor(backend2)
+        ep2 = executor2.reset("rua06-joint", task="StackCube-v1")["episodeId"]
+        backend2.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor2.sync_goal("g1", ep2, 1, 1, "g1", {"maxStepCm": 8.0, "speedScale": 0.5})
+        executor2.heartbeat()
+
+        s2 = executor2.explore_start("req-rua06-2", ep2, 1, "g1", "Missing joint feedback test", allow_motion=True)
+        self.assertTrue(s2["ok"])
+        orig_read_js = backend2.read_joint_state
+        calls = {"n": 0}
+        def _flaky_joint_state():
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                return None
+            return orig_read_js()
+        backend2.read_joint_state = _flaky_joint_state  # type: ignore[method-assign]
+        a2 = executor2.explore_action(s2["sessionId"], ep2, 1, 1, s2["startObservationId"], "move_delta", [6.0, 0.0, 0.0])
+        backend2.read_joint_state = orig_read_js  # type: ignore[method-assign]
+        self.assertEqual(a2["status"], "FAILED", f"Missing joint feedback mid-motion must abort explore action, got: {a2}")
+        self.assertEqual(a2["note"], "explore_trajectory_incomplete")
+        self.assertEqual(executor2.explore.state, "RECOVERY_REQUIRED")
+
+        # Case 3: Trajectory capacity boundary must stop before dropping points
+        backend3 = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=1000))
+        executor3 = ActionExecutor(backend3)
+        ep3 = executor3.reset("rua06-cap", task="StackCube-v1")["episodeId"]
+        backend3.ee_pos_cm = (0.0, 0.0, 18.0)
+        executor3.sync_goal("g1", ep3, 1, 1, "g1", {"maxStepCm": 8.0, "speedScale": 0.5})
+        executor3.heartbeat()
+
+        s3 = executor3.explore_start("req-rua06-3", ep3, 1, "g1", "Trajectory cap test", allow_motion=True)
+        self.assertTrue(s3["ok"])
+        # Fill trajectory close to EXPLORE_MAX_TRAJECTORY_POINTS (400)
+        start_pt = executor3.explore.session.trajectory[0]
+        while len(executor3.explore.session.trajectory) < 398:
+            executor3.explore.session.trajectory.append(start_pt)
+        a3 = executor3.explore_action(s3["sessionId"], ep3, 1, 1, s3["startObservationId"], "move_delta", [4.0, 0.0, 0.0])
+        self.assertEqual(a3["status"], "FAILED")
+        self.assertEqual(a3["note"], "explore_trajectory_capacity_exhausted")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -169,6 +169,79 @@ test('P8: truncation, file replacement (new inode), deletion, and bounded LRU de
   }
 })
 
+test('RUA-07: concurrent syncRun calls on same id do not double-advance offset or double-count events', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rua-p11-rua07-'))
+  const id = '2026-12-26T01-00-00.000Z_rua_Concurrent'
+  try {
+    const tracePath = join(root, id, 'trace.jsonl')
+    writeTrace(root, id, JSON.stringify({ t: 0, event: 'start', mode: 'rua', task: 'Concurrent' }) + '\n')
+
+    const index = new RunIndex({ runsDir: root })
+    const first = await index.syncRun(id)
+    assert.ok(first)
+    assert.equal(first.summary.frames, 0)
+
+    // Append one frame event and trigger two concurrent syncRun calls on the same id
+    appendFileSync(tracePath, JSON.stringify({ t: 50, event: 'frame', id: 1, text: 'f1' }) + '\n')
+    const [r1, r2] = await Promise.all([index.syncRun(id), index.syncRun(id)])
+    assert.ok(r1 && r2)
+    const fileSize = Buffer.byteLength(
+      JSON.stringify({ t: 0, event: 'start', mode: 'rua', task: 'Concurrent' }) + '\n' +
+      JSON.stringify({ t: 50, event: 'frame', id: 1, text: 'f1' }) + '\n',
+      'utf8',
+    )
+    assert.equal(r2.offset, fileSize, `offset (${r2.offset}) must equal actual file size (${fileSize})`)
+    assert.equal(r2.summary.frames, 1, 'frame event must not be double-counted under concurrent syncRun')
+
+    // Compare against a fresh full parse
+    const fresh = new RunIndex({ runsDir: root })
+    const freshEntry = await fresh.syncRun(id)
+    assert.deepEqual(r2.summary, freshEntry?.summary)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('RUA-08: same-length in-place rewrite and truncate-then-grow rebuild summary and stay consistent with detail', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rua-p11-rua08-'))
+  const id = '2026-12-26T02-00-00.000Z_rua_Rewrite'
+  try {
+    const tracePath = join(root, id, 'trace.jsonl')
+    const contentA = JSON.stringify({ t: 0, event: 'start', mode: 'rua', task: 'AAA' }) + '\n'
+    const contentB = JSON.stringify({ t: 0, event: 'start', mode: 'rua', task: 'BBB' }) + '\n'
+    assert.equal(Buffer.byteLength(contentA, 'utf8'), Buffer.byteLength(contentB, 'utf8'))
+
+    writeTrace(root, id, contentA)
+    const index = new RunIndex({ runsDir: root })
+    const list1 = await index.listRuns()
+    assert.equal(list1[0].task, 'AAA')
+    const detail1 = await index.getRunDetail(id)
+    assert.equal(detail1?.meta.task, 'AAA')
+
+    // In-place same-length rewrite with guaranteed newer mtime
+    await sleep(20)
+    writeFileSync(tracePath, contentB, 'utf8')
+    const list2 = await index.listRuns()
+    const detail2 = await index.getRunDetail(id)
+    assert.equal(list2[0].task, 'BBB', 'same-length in-place rewrite must rebuild summary')
+    assert.equal(detail2?.meta.task, 'BBB', 'detail must match rebuilt summary')
+
+    // In-place rewrite that is LONGER than previous size (same inode, different prefix)
+    await sleep(20)
+    const contentC =
+      JSON.stringify({ t: 0, event: 'start', mode: 'rua', task: 'CCC_LONGER' }) + '\n' +
+      JSON.stringify({ t: 10, event: 'frame', id: 1, text: 'c1' }) + '\n'
+    writeFileSync(tracePath, contentC, 'utf8')
+    const list3 = await index.listRuns()
+    const detail3 = await index.getRunDetail(id)
+    assert.equal(list3[0].task, 'CCC_LONGER', 'truncate-and-grow in-place rewrite must detect changed prefix and rebuild')
+    assert.equal(list3[0].frames, 1)
+    assert.equal(detail3?.meta.task, 'CCC_LONGER')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('P8: SSE coalescing, disconnect cleanup, and slow-client backpressure protection', async () => {
   const root = mkdtempSync(join(tmpdir(), 'rua-p8-sse-'))
   const server = new DashboardServer({

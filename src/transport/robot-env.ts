@@ -689,6 +689,7 @@ export class MockRobotEnv implements RobotEnv {
   private exploreActive = false
   private exploreSessionId = ''
   private exploreStartPos: [number, number, number] = [0, 0, 10]
+  private exploreState: 'NORMAL' | 'EXPLORING' | 'REVIEWING' | 'RECOVERY_REQUIRED' = 'NORMAL'
   private exploreNextMeasurementId = 1
   private exploreMeasurements = new Map<number, { xCm: number; yCm: number; surfaceZCm: number; camera: string }>()
 
@@ -807,6 +808,7 @@ export class MockRobotEnv implements RobotEnv {
       return { type: 'explore_start_ack', requestId: req.requestId, episodeId: req.episodeId, ok: false, state: 'NORMAL', reason: 'gripper_not_empty' }
     }
     this.exploreActive = true
+    this.exploreState = 'EXPLORING'
     this.exploreSessionId = 'exp-' + req.requestId
     this.exploreStartPos = [...this.position()] as [number, number, number]
     const obs = { ...this.makeTelemetry(), imageSize: 512 }
@@ -921,6 +923,7 @@ export class MockRobotEnv implements RobotEnv {
 
   async exploreEnd(req: { sessionId: string; requestId: string; reason: string }): Promise<ExploreResult> {
     this.sensor.eePosCm = [...this.exploreStartPos] as [number, number, number]
+    this.exploreState = 'REVIEWING'
     const obs = this.makeTelemetry()
     this.publish(obs)
     return {
@@ -933,7 +936,7 @@ export class MockRobotEnv implements RobotEnv {
       endReason: req.reason,
       observationResult: this.exploreMeasurements.size ? 'EVIDENCE_COLLECTED' : 'NO_MEASUREMENTS',
       returnResult: 'VERIFIED',
-      sceneCheck: 'UNCHANGED_WITHIN_OBSERVED_AREA',
+      sceneCheck: 'UNVERIFIED',
       resumeObservationId: obs.observationId,
       measurementIds: [...this.exploreMeasurements.keys()],
       returnMetrics: { finalJointErrDeg: 0, finalPosErrCm: 0, finalRotErrDeg: 0 },
@@ -943,6 +946,8 @@ export class MockRobotEnv implements RobotEnv {
 
   async exploreSummary(payload: ExploreSummaryPayload): Promise<ExploreSummaryAck> {
     this.exploreActive = false
+    this.exploreState = 'NORMAL'
+    this.exploreSessionId = ''
     const verifiedObs = (payload.observations ?? [])
       .filter((o) => this.exploreMeasurements.has(o.measurementId))
       .map((o) => {
@@ -1292,6 +1297,8 @@ export class MockRobotEnv implements RobotEnv {
       epoch: this.epoch,
       goalId: this.goalId,
       locked: this.locked,
+      exploreState: this.exploreState,
+      exploreSessionId: this.exploreSessionId ?? null,
       observationId: this.currentFrame?.observationId,
     }
   }

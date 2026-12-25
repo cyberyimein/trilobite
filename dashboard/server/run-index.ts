@@ -504,6 +504,7 @@ type SummaryEntry = {
   mtimeMs: number
   offset: number
   tailBytes: Buffer
+  tailCheckBytes: Buffer
   acc: SummaryAccumulator
   isRobot: boolean
   summary: RunSummary
@@ -539,6 +540,7 @@ export class RunIndex {
   private readonly maxDetailCache: number
   private readonly summaries = new Map<string, SummaryEntry>()
   private readonly detailCache = new Map<string, DetailCacheEntry>()
+  private readonly inFlightSync = new Map<string, Promise<SummaryEntry | null>>()
   private fullParses = 0
   private incrementalReads = 0
   private detailParses = 0
@@ -571,6 +573,19 @@ export class RunIndex {
 
   async syncRun(id: string): Promise<SummaryEntry | null> {
     if (!isValidRunId(id)) return null
+    const previous = this.inFlightSync.get(id)
+    const run = (previous ? previous.catch(() => null) : Promise.resolve(null)).then(() => this.syncRunInternal(id))
+    this.inFlightSync.set(id, run)
+    try {
+      return await run
+    } finally {
+      if (this.inFlightSync.get(id) === run) {
+        this.inFlightSync.delete(id)
+      }
+    }
+  }
+
+  private async syncRunInternal(id: string): Promise<SummaryEntry | null> {
     const tracePath = join(this.runsDir, id, 'trace.jsonl')
     let st
     try {
@@ -597,15 +612,27 @@ export class RunIndex {
       this.detailCache.delete(id)
     }
 
-    const canIncremental = existing !== undefined && existing.ino === st.ino && st.size >= existing.offset
-    let entry: SummaryEntry
-    let chunk: Buffer
+    const canTryIncremental = existing !== undefined && existing.ino === st.ino && st.size > existing.offset
+    let entry: SummaryEntry | undefined
+    let chunk: Buffer | undefined
 
-    if (canIncremental) {
-      entry = existing
-      chunk = await readSlice(tracePath, entry.offset, st.size - entry.offset)
-      this.incrementalReads++
-    } else {
+    if (canTryIncremental && existing) {
+      const checkLen = existing.tailCheckBytes.length
+      if (checkLen > 0 && existing.offset >= checkLen) {
+        const probe = await readSlice(tracePath, existing.offset - checkLen, checkLen + (st.size - existing.offset))
+        if (probe.length >= checkLen && probe.subarray(0, checkLen).equals(existing.tailCheckBytes)) {
+          entry = existing
+          chunk = probe.subarray(checkLen)
+          this.incrementalReads++
+        }
+      } else {
+        entry = existing
+        chunk = await readSlice(tracePath, existing.offset, st.size - existing.offset)
+        this.incrementalReads++
+      }
+    }
+
+    if (!entry || !chunk) {
       entry = {
         id,
         ino: st.ino,
@@ -613,6 +640,7 @@ export class RunIndex {
         mtimeMs: st.mtimeMs,
         offset: 0,
         tailBytes: Buffer.alloc(0),
+        tailCheckBytes: Buffer.alloc(0),
         acc: createAccumulator(),
         isRobot: false,
         summary: finalizeSummary(id, createAccumulator()).meta,
@@ -634,6 +662,8 @@ export class RunIndex {
       entry.tailBytes = combined.length > 0 ? Buffer.from(combined) : Buffer.alloc(0)
     }
 
+    const tailCombined = entry.tailCheckBytes.length > 0 ? Buffer.concat([entry.tailCheckBytes, chunk]) : chunk
+    entry.tailCheckBytes = tailCombined.length > 64 ? Buffer.from(tailCombined.subarray(tailCombined.length - 64)) : Buffer.from(tailCombined)
     entry.ino = st.ino
     entry.offset = entry.offset + chunk.length
     entry.size = st.size

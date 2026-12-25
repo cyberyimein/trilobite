@@ -654,3 +654,83 @@ test('pre-satisfied HOLDING successCheck does not auto-advance on measure_pixel 
   assert.equal(goals.activeGoal, undefined)
   scheduler.stop()
 })
+
+test('RUA-05: late submitOpcode receipt after goal replacement does not pollute new goal state or escalate', async () => {
+  const env = new MockRobotEnv()
+  const reset = await env.reset()
+  const g1 = makeGoal('G1', [{ field: 'zCm', op: 'gte', value: 30 }])
+  const g2 = makeGoal('G2', [{ field: 'zCm', op: 'gte', value: 30 }])
+  const goals = new GoalQueue(reset.episodeId)
+  goals.replaceAll([g1], 1)
+  goals.markGoalAck(await env.syncGoal(g1, goals.goalSeq))
+
+  let releaseG1Submit!: (value: Awaited<ReturnType<MockRobotEnv['submitOpcode']>>) => void
+  let g1Submitted!: () => void
+  const g1SubmittedPromise = new Promise<void>((resolve) => { g1Submitted = resolve })
+  const origSubmit = env.submitOpcode.bind(env)
+  env.submitOpcode = async (action) => {
+    if (action.goalId === 'G1') {
+      const res = await origSubmit(action)
+      g1Submitted()
+      return await new Promise((resolve) => {
+        releaseG1Submit = resolve
+        // Save res in closure so caller can resolve with it
+        ;(releaseG1Submit as unknown as { payload?: unknown }).payload = res
+      })
+    }
+    return origSubmit(action)
+  }
+
+  const completedGoalIds: string[] = []
+  const escalations: string[] = []
+  const cerebellumPrompts: string[] = []
+  const cerebellumModel: Model = {
+    async chat() { return { content: 'wait\n' } },
+    async chatStream(messages, { onDelta }) {
+      const last = messages.at(-1)?.content
+      const text = Array.isArray(last) ? last.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : String(last ?? '')
+      cerebellumPrompts.push(text)
+      if (cerebellumPrompts.length === 1) {
+        onDelta('Measuring target under G1.\nmeasure_pixel 128 128\n')
+      } else {
+        onDelta('Observing under G2.\nwait\n')
+      }
+      return {}
+    },
+  }
+
+  const scheduler = new DecisionScheduler({
+    goals,
+    perception: new PerceptionRouter('sensors'),
+    cerebellum: new Cerebellum(cerebellumModel),
+    env,
+    onActionCompleted: (action, _receipt, _before, _after, meta) => {
+      if (!meta?.stale) completedGoalIds.push(action.goalId)
+    },
+    onP1Escalation: (reason) => escalations.push(reason),
+  })
+
+  // Start G1 dispatch; pause inside submitOpcode
+  const g1Flight = scheduler.onTelemetry(env.latestTelemetry!)
+  await g1SubmittedPromise
+
+  // Replace G1 with G2 (epoch 2) while G1's submitOpcode is still in-flight
+  const replaced = await scheduler.replaceGoals([g2], 2)
+  assert.equal(replaced, true)
+  assert.equal(goals.epoch, 2)
+  assert.equal(goals.activeGoal?.goalId, 'G2')
+
+  // Now release G1's late receipt
+  const latePayload = (releaseG1Submit as unknown as { payload: Awaited<ReturnType<MockRobotEnv['submitOpcode']>> }).payload
+  releaseG1Submit(latePayload)
+  await g1Flight
+  await scheduler.idle()
+
+  // Late G1 receipt must NOT be reported as an active completion for G2, nor overwrite G2's measurement/LAST_ACTION
+  assert.deepEqual(completedGoalIds, [], 'late G1 receipt must be marked stale and not pollute active goal callbacks')
+  assert.deepEqual(escalations, [])
+  const internal = scheduler as unknown as { lastAction?: { goalId?: string }; lastMeasurement?: unknown }
+  assert.equal(internal.lastAction, undefined, 'late G1 receipt must not overwrite cleared G2 lastAction')
+  assert.equal(internal.lastMeasurement, undefined, 'late G1 receipt must not overwrite cleared G2 lastMeasurement')
+  scheduler.stop()
+})
