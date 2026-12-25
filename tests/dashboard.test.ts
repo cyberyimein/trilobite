@@ -158,6 +158,21 @@ test('DashboardServer HTTP routes, robot-only filtering, error handling, and rea
     assert.equal(iconRes.status, 200)
     assert.match(iconRes.headers.get('content-type') ?? '', /image\/svg\+xml/)
 
+    // GET /web/* static assets (CSS + ES modules) and strict traversal rejection
+    const cssRes = await fetch(url + '/web/styles.css')
+    assert.equal(cssRes.status, 200)
+    assert.match(cssRes.headers.get('content-type') ?? '', /text\/css/)
+    const cssText = await cssRes.text()
+    assert.doesNotMatch(cssText, /--mode1|--mode2|\.pill\.mode1|\.pill\.mode2/)
+
+    for (const mod of ['app.js', 'api.js', 'timeline.js', 'sensors.js', 'playback.js']) {
+      const jsRes = await fetch(`${url}/web/${mod}`)
+      assert.equal(jsRes.status, 200, `expected 200 for /web/${mod}`)
+      assert.match(jsRes.headers.get('content-type') ?? '', /javascript/)
+    }
+    assert.equal((await fetch(url + '/web/..%2Fserver%2Fserver.ts')).status, 400)
+    assert.equal((await fetch(url + '/web/missing.js')).status, 404)
+
     // GET /api/runs lists only RUA run
     const runsRes = await fetch(url + '/api/runs')
     assert.equal(runsRes.status, 200)

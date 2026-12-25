@@ -1,7 +1,7 @@
 import { existsSync, watch, type FSWatcher } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { basename } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { config } from '../../src/config/config.ts'
 import { RunIndex, isValidRunId } from './run-index.ts'
@@ -18,8 +18,16 @@ export type DashboardOptions = {
 }
 
 const webDir = new URL('../web/', import.meta.url)
+const webDirPath = fileURLToPath(webDir)
 const htmlPath = fileURLToPath(new URL('index.html', webDir))
 const faviconPath = fileURLToPath(new URL('favicon.svg', webDir))
+
+const WEB_MIME_TYPES: Record<string, string> = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown) {
   const payload = JSON.stringify(body)
@@ -274,6 +282,37 @@ export class DashboardServer {
         'Cache-Control': 'no-cache',
       })
       res.end(svg)
+      return
+    }
+
+    if (rawPath.startsWith('/web/')) {
+      const name = decodeSegment(rawPath.slice('/web/'.length))
+      if (
+        !name ||
+        name.includes('/') ||
+        name.includes('\\') ||
+        name.includes('..') ||
+        name.includes('\0') ||
+        basename(name) !== name
+      ) {
+        sendJson(res, 400, { error: 'Invalid asset path' })
+        return
+      }
+      const mime = WEB_MIME_TYPES[extname(name)]
+      if (!mime) {
+        sendJson(res, 404, { error: 'Asset not found' })
+        return
+      }
+      try {
+        const content = await readFile(join(webDirPath, name), 'utf8')
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Cache-Control': 'no-cache',
+        })
+        res.end(content)
+      } catch {
+        sendJson(res, 404, { error: 'Asset not found' })
+      }
       return
     }
 
