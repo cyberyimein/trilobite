@@ -252,3 +252,48 @@ class DepthTests(unittest.TestCase):
         # Missing/NaN region -> near-black
         unk_rgb = img.getpixel((220, 220))
         self.assertLess(max(unk_rgb), 20)
+
+    def test_3d_principal_axis_inclination_and_z_range(self):
+        # Side-looking camera along +Y (cam +X = base +X, cam +Y = base -Z, cam +Z = base +Y) at (0, -40, 10)
+        T_side = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, -40.0),
+            (0.0, -1.0, 0.0, 10.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        # 1) Horizontal bar lying along X (30 px wide, 4 px tall) -> inclinationDeg ≈ 0, small zRangeCm
+        def horiz_bar(u, v):
+            return 40.0 if 48 <= u < 78 and 62 <= v < 66 else math.nan
+
+        cal_h = CameraCalibration(100, 100, 64, 64, 128, 128, T_base_cam=T_side, depth_sampler=horiz_bar)
+        obs_h = dict(episodeId="test", observationId=20, captureMonoMs=0, physicsStep=0, calibrations={"base": cal_h})
+        rh = self.query(obs_h, ["base", 64, 64, 40])
+        self.assertEqual(rh["status"], "SINGLE")
+        sh = rh["surfaces"][0]
+        self.assertIsNotNone(sh["axis3D"])
+        self.assertAlmostEqual(sh["inclinationDeg"], 0.0, delta=0.5)
+        self.assertLess(sh["zRangeCm"], 1.5)
+
+        # 2) Vertical standing bar along Z (4 px wide, 30 px tall) -> inclinationDeg ≈ 90, large zRangeCm
+        def vert_bar(u, v):
+            return 40.0 if 62 <= u < 66 and 48 <= v < 78 else math.nan
+
+        cal_v = CameraCalibration(100, 100, 64, 64, 128, 128, T_base_cam=T_side, depth_sampler=vert_bar)
+        obs_v = dict(obs_h, calibrations={"base": cal_v})
+        rv = self.query(obs_v, ["base", 64, 64, 40])
+        self.assertEqual(rv["status"], "SINGLE")
+        sv = rv["surfaces"][0]
+        self.assertIsNotNone(sv["axis3D"])
+        self.assertAlmostEqual(sv["inclinationDeg"], 90.0, delta=0.5)
+        self.assertGreater(sv["zRangeCm"], 10.0)
+
+        # 3) Square isotropic patch -> axis3D and inclinationDeg must be None (no fake direction)
+        def square_patch(u, v):
+            return 40.0 if 56 <= u < 72 and 56 <= v < 72 else math.nan
+
+        cal_sq = CameraCalibration(100, 100, 64, 64, 128, 128, T_base_cam=T_side, depth_sampler=square_patch)
+        obs_sq = dict(obs_h, calibrations={"base": cal_sq})
+        rsq = self.query(obs_sq, ["base", 64, 64, 24])
+        self.assertEqual(rsq["status"], "SINGLE")
+        self.assertIsNone(rsq["surfaces"][0]["axis3D"])
+        self.assertIsNone(rsq["surfaces"][0]["inclinationDeg"])

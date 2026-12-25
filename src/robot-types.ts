@@ -86,6 +86,9 @@ export type RegionMeasurement = {
     cameraDepthCm: number
     coverage: number
     axisDeg: number | null
+    axis3D?: Vec3 | null
+    inclinationDeg?: number | null
+    zRangeCm?: number | null
     normalBase: Vec3 | null
     planeResidualCm: number | null
     touchesBoundary: boolean

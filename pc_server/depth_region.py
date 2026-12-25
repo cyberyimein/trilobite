@@ -16,8 +16,51 @@ def point_at(cal, u, v, depth):
     )
 
 
+def _jacobi_eigen_3x3(mat):
+    """Exact eigenvalues and unit eigenvectors of a 3x3 symmetric matrix via Jacobi rotations."""
+    a = [[float(mat[i][j]) for j in range(3)] for i in range(3)]
+    v = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
+    for _ in range(20):
+        p, q = 0, 1
+        max_off = abs(a[0][1])
+        for i, j in ((0, 2), (1, 2)):
+            if abs(a[i][j]) > max_off:
+                max_off = abs(a[i][j])
+                p, q = i, j
+        if max_off <= 1e-12:
+            break
+        diff = a[q][q] - a[p][p]
+        if abs(diff) <= 1e-15:
+            theta = math.pi / 4.0 if a[p][q] >= 0 else -math.pi / 4.0
+        else:
+            theta = 0.5 * math.atan2(2.0 * a[p][q], diff)
+        c, s = math.cos(theta), math.sin(theta)
+        app, aqq, apq = a[p][p], a[q][q], a[p][q]
+        a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
+        a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
+        a[p][q] = a[q][p] = 0.0
+        r = 3 - p - q
+        arp, arq = a[r][p], a[r][q]
+        a[r][p] = a[p][r] = c * arp - s * arq
+        a[r][q] = a[q][r] = s * arp + c * arq
+        for k in range(3):
+            vkp, vkq = v[k][p], v[k][q]
+            v[k][p] = c * vkp - s * vkq
+            v[k][q] = s * vkp + c * vkq
+    pairs = [(max(0.0, a[i][i]), (v[0][i], v[1][i], v[2][i])) for i in range(3)]
+    pairs.sort(key=lambda item: -item[0])
+    return pairs
+
+
+def _canonical_axis(vec):
+    x, y, z = vec
+    if z < -1e-6 or (abs(z) <= 1e-6 and (x < -1e-6 or (abs(x) <= 1e-6 and y < 0.0))):
+        return (-x, -y, -z)
+    return (x, y, z)
+
+
 def _shape(points):
-    """Fit a normal from the best-conditioned pair of covariance rows."""
+    """Fit 2D XY axis, 3D principal axis, inclination, Z span, and plane normal via 3D PCA."""
     n = len(points)
     center = [sum(axis) / n for axis in zip(*points)]
     centered = [(x - center[0], y - center[1], z - center[2]) for x, y, z in points]
@@ -31,23 +74,32 @@ def _shape(points):
     ):
         angle = round(math.degrees(math.atan2(2 * xy, xx - yy)) / 2, 2)
 
-    def cross(a, b):
-        return (
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        )
+    zs = [p[2] for p in points]
+    z_range = round(max(zs) - min(zs), 3)
 
-    normals = [cross(cov[i], cov[i - 1]) for i in range(3)]
-    normal = max(normals, key=lambda v: math.hypot(*v))
-    length = math.hypot(*normal)
-    if length <= 1e-12:
-        return angle, None, None
-    unit = [v / length for v in normal]
+    eig = _jacobi_eigen_3x3(cov)
+    l1, v1 = eig[0]
+    l2, _ = eig[1]
+    _, v3 = eig[2]
+
+    axis3d = None
+    inclination_deg = None
+    if l1 > 1e-9 and l1 >= cfg.REGION_AXIS_MIN_VARIANCE_RATIO * l2:
+        ax = _canonical_axis(v1)
+        axis3d = [round(c, 4) for c in ax]
+        inclination_deg = round(math.degrees(math.asin(min(1.0, abs(ax[2])))), 2)
+
+    # Normal requires two non-degenerate tangential dimensions (l2 > 1e-12)
+    if l2 <= 1e-12:
+        return angle, axis3d, inclination_deg, z_range, None, None
+    unit = list(v3)
     rms = math.sqrt(sum(sum(a * b for a, b in zip(unit, p)) ** 2 for p in centered) / n)
     return (
         angle,
-        [round(v, 5) for v in unit] if rms <= cfg.REGION_PLANAR_RMS_CM else None,
+        axis3d,
+        inclination_deg,
+        z_range,
+        [round(val, 5) for val in unit] if rms <= cfg.REGION_PLANAR_RMS_CM else None,
         round(rms, 4),
     )
 
@@ -143,7 +195,7 @@ def measure_region(obs, cal, camera, u, v, side, mask=None):
         used += len(group)
         sample = _interior_sample(group)
         points = [point_at(cal, *p, depths[p]) for p in group]
-        angle, normal, rms = _shape(points)
+        angle, axis3d, inclination_deg, z_range, normal, rms = _shape(points)
         xyz = point_at(cal, *sample, depths[sample])
         surfaces.append(
             {
@@ -153,6 +205,9 @@ def measure_region(obs, cal, camera, u, v, side, mask=None):
                 "cameraDepthCm": round(depths[sample], 3),
                 "coverage": round(len(group) / area, 5),
                 "axisDeg": angle,
+                "axis3D": axis3d,
+                "inclinationDeg": inclination_deg,
+                "zRangeCm": z_range,
                 "normalBase": normal,
                 "planeResidualCm": rms,
                 "touchesBoundary": any(

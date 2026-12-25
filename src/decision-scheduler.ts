@@ -683,7 +683,10 @@ export class DecisionScheduler {
   }
 
   private requiresHolding(goal: Goal, op: string, args: (number | string)[], frame?: TelemetryFrame) {
-    if (goal.kind === 'TRANSPORT') return op === 'move_delta' || op === 'move_ee' || op === 'move_to'
+    if (goal.kind === 'TRANSPORT') {
+      if (goal.constraints.holdProfile === 'off') return false
+      return op === 'move_delta' || op === 'move_ee' || op === 'move_to'
+    }
     // In GRASP goals, only guard post-grasp upward lifts (when already HOLDING or batched after grip hold),
     // never block pre-grasp/OPEN upward repositioning or mis-handle inverted tool-frame move_ee Z.
     if (goal.kind === 'GRASP' && op === 'move_delta' && typeof args[2] === 'number' && args[2] > 0) {
