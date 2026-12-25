@@ -4,12 +4,12 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { Brain } from '../src/brain.ts'
+import { Brain } from '../src/brain/agent.ts'
 import { getRunDetail } from '../src/dashboard.ts'
-import { runRuaAblation, type AblationConfig, type AblationVariant } from '../src/rua-bench.ts'
-import { RuaAgent } from '../src/rua-agent.ts'
-import { MockRobotEnv } from '../src/robot-env.ts'
-import { Trace } from '../src/trace.ts'
+import { runRuaAblation, type AblationConfig, type AblationVariant } from '../src/benchmark/rua-bench.ts'
+import { RuaAgent } from '../src/runtime/rua-agent.ts'
+import { MockRobotEnv } from '../src/transport/robot-env.ts'
+import { Trace } from '../src/observability/trace.ts'
 
 test('Trace records layered inference, robot telemetry, and §8.3 summaries', async () => {
   const trace = new Trace()

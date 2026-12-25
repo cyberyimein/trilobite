@@ -8,7 +8,7 @@ This directory defines the cross-end (Mac TypeScript Agent ↔ WinPC Python Exec
 |---|---|---|---|
 | **Physical & calibration** | Device / simulation backend | `pc_server/maniskill_env.py`, `pc_server/config/perception.py` | Backend calibration > static fallback |
 | **Safety & local control** | WinPC execution & reflex layer | `pc_server/config/safety.py`, `pc_server/config/motion.py`, `pc_server/config/timing.py` | PC hard floor/ceiling; Brain Goal constraints may only **tighten** (`min`) |
-| **Role model, memory & context** | Mac Brain / Cerebellum roles | `src/brain/config.yaml`, `src/cerebellum/config.yaml`, `src/config.ts` | CLI / experiment > role env (`BRAIN_*`/`CEREBELLUM_*`) > shared env (`LLM_*`) > role YAML |
+| **Role model, memory & context** | Mac Brain / Cerebellum roles | `src/brain/config.yaml`, `src/cerebellum/config.yaml`, `src/config/config.ts` | CLI / experiment > role env (`BRAIN_*`/`CEREBELLUM_*`) > shared env (`LLM_*`) > role YAML |
 | **Explore & perception policies** | Consumer module | `src/brain/context.ts` (`EXPLORE_MAX_MODEL_TURNS`), `pc_server/config/explore.py` (`EXPLORE_MAX_ACTIONS`), `pc_server/config/perception.py` | Static module constants |
 
 ### Key Parameter Table (Batch 1)
@@ -17,8 +17,8 @@ This directory defines the cross-end (Mac TypeScript Agent ↔ WinPC Python Exec
 |---|---|---|---|---|
 | `EXPLORE_MAX_MODEL_TURNS` | Mac (`src/brain/context.ts`) | `12` | model turns (`>= 1`) | Loop cap for Brain turns in `runExploreSession`; independent of PC action budget when batching read-only ops |
 | `EXPLORE_MAX_ACTIONS` | PC (`pc_server/config/explore.py`) | `12` | actions (`>= 1`) | Total PC action count cap across an EXPLORE session |
-| `NORMAL_TILE_SIZE_PX` / `NORMAL_IMAGE_SIZE` | Shared (`src/robot-opcode.ts`, `pc_server/config/explore.py`) | `256` | px | Valid pixel coords `0 .. width - 1` (`0..255`) |
-| `EXPLORE_TILE_SIZE_PX` / `EXPLORE_IMAGE_SIZE` | Shared (`src/robot-opcode.ts`, `pc_server/config/explore.py`) | `512` | px | Valid pixel coords `0 .. width - 1` (`0..511`) |
+| `NORMAL_TILE_SIZE_PX` / `NORMAL_IMAGE_SIZE` | Shared (`src/contracts/robot-opcode.ts`, `pc_server/config/explore.py`) | `256` | px | Valid pixel coords `0 .. width - 1` (`0..255`) |
+| `EXPLORE_TILE_SIZE_PX` / `EXPLORE_IMAGE_SIZE` | Shared (`src/contracts/robot-opcode.ts`, `pc_server/config/explore.py`) | `512` | px | Valid pixel coords `0 .. width - 1` (`0..511`) |
 | `BODY_RGBD_MIN_HALF_WINDOW_PX` | PC (`pc_server/config/perception.py`) | `24` | px | Minimum search half-window around projected TCP |
 | `BODY_RGBD_ELONGATED_BONUS` | PC (`pc_server/config/perception.py`) | `8.0` | score points | Ranking bonus for elongated PCA component |
 | `BODY_RGBD_SAMPLE_SCORE_CAP` | PC (`pc_server/config/perception.py`) | `5.0` | score points | Upper cap on `n / BODY_RGBD_SAMPLE_SCORE_DIVISOR` |

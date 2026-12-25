@@ -1,7 +1,7 @@
 # L1 Cerebellum (`src/cerebellum/`)
 
 ## 1. Responsibilities & Entry Points
-- **Fast visuomotor servo controller** for the active Goal (`Cerebellum` in [agent.ts](agent.ts), thin compatibility re-export at [../cerebellum.ts](../cerebellum.ts)).
+- **Fast visuomotor servo controller** for the active Goal (`Cerebellum` in [agent.ts](agent.ts)).
 - **Context & micro-epoch history management** (`CerebellumContext`, `selectCerebellumFrameMemory`, YAML loaders in [context.ts](context.ts)).
 - **One decision turn**:
   1. `DecisionScheduler` invokes `cerebellum.run(goal, frame, signal, { onAction })` on each eligible telemetry frame.
@@ -21,12 +21,12 @@
 - **Lifecycle**: Rebuilt automatically on every `epoch:goalId` change or explicit `reset()`. No mutable arrays are shared with `Brain`.
 
 ## 4. Dependencies & Consumers
-- **Depends on**: [config.yaml](config.yaml), [prompts.yaml](prompts.yaml), [../prompts.yaml](../prompts.yaml), [../yaml.ts](../yaml.ts), [../prompt-loader.ts](../prompt-loader.ts), [../perception.ts](../perception.ts), [../robot-opcode.ts](../robot-opcode.ts), [../llm.ts](../llm.ts).
-- **Consumed by**: [../decision-scheduler.ts](../decision-scheduler.ts), [../rua-agent.ts](../rua-agent.ts), [../cerebellum.ts](../cerebellum.ts), [../config.ts](../config.ts) (lazy model defaults).
+- **Depends on**: [config.yaml](config.yaml), [prompts.yaml](prompts.yaml), [../config/prompts.yaml](../config/prompts.yaml), [../config/yaml.ts](../config/yaml.ts), [../config/prompt-loader.ts](../config/prompt-loader.ts), [../config/role-config.ts](../config/role-config.ts), [../perception/format.ts](../perception/format.ts), [../contracts/robot-opcode.ts](../contracts/robot-opcode.ts), [../models/llm.ts](../models/llm.ts).
+- **Consumed by**: [../runtime/decision-scheduler.ts](../runtime/decision-scheduler.ts), [../runtime/rua-agent.ts](../runtime/rua-agent.ts).
 
 ## 5. Configuration Sources
 - Role defaults live exclusively in [config.yaml](config.yaml) (`model`, `memory`, `context`) and [prompts.yaml](prompts.yaml) (default and `opcodeOnly` system prompts, with control rules placed after the role body).
-- Environment overrides (`CEREBELLUM_MODEL` -> `LLM_MODEL`, `CEREBELLUM_REASONING_EFFORT`, `CEREBELLUM_MAX_TOKENS`) are resolved lazily in [../config.ts](../config.ts).
+- Environment overrides (`CEREBELLUM_MODEL` -> `LLM_MODEL`, `CEREBELLUM_REASONING_EFFORT`, `CEREBELLUM_MAX_TOKENS`) are resolved lazily in [../config/config.ts](../config/config.ts).
 - YAML files are resolved relative to `import.meta.url`, strictly validated, and deeply frozen once on first access.
 
 ## 6. Error Handling

@@ -22,11 +22,11 @@ import {
   parseCerebellumConfig,
   parseCerebellumPrompts,
 } from '../src/cerebellum/context.ts'
-import { PerceptionRouter } from '../src/perception.ts'
-import { getSharedPrompts, loadSharedPrompts, parseSharedPrompts } from '../src/prompt-loader.ts'
-import { YamlParseError, parseYaml } from '../src/yaml.ts'
-import type { Message } from '../src/llm.ts'
-import type { Goal, TelemetryFrame } from '../src/robot-types.ts'
+import { PerceptionRouter } from '../src/perception/index.ts'
+import { getSharedPrompts, loadSharedPrompts, parseSharedPrompts } from '../src/config/prompt-loader.ts'
+import { YamlParseError, parseYaml } from '../src/config/yaml.ts'
+import type { Message } from '../src/models/llm.ts'
+import type { Goal, TelemetryFrame } from '../src/contracts/robot-types.ts'
 
 test('YAML configs and prompts load cleanly from a different working directory and are deeply frozen', () => {
   const prevCwd = process.cwd()
@@ -384,7 +384,7 @@ test('role memory narrowing hides configured sections per role without mutating 
 })
 
 test('config.ts preserves env override precedence and loads YAML defaults from a different cwd', () => {
-  const configUrl = pathToFileURL(resolve(process.cwd(), 'src/config.ts')).href
+  const configUrl = pathToFileURL(resolve(process.cwd(), 'src/config/config.ts')).href
   const out = execFileSync(
     process.execPath,
     [

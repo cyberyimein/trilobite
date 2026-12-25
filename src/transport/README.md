@@ -2,7 +2,7 @@
 
 ## 1. Responsibilities & Entry Points
 - **Robot environment transport & wire correlation** (`RobotEnv`, `ManiSkillRobotEnv`, `MockRobotEnv`, `websocketControlUrl`, `normalizeResetResponse`, `normalizeEvaluateResult`, `normalizeHighResSnapshot`, `matchesTerminalReceipt`, `matchesRecoveryAck`, `matchesPreemptAck` in [robot-env.ts](robot-env.ts)).
-- Thin compatibility re-export remains at [../robot-env.ts](../robot-env.ts).
+- Unified barrel exports live in [index.ts](index.ts).
 
 ## 2. Inputs, Outputs & Units
 - **Inputs**: HTTP/WebSocket base URL, optional bearer token, `RobotAction`, `Goal`, `PreemptRequest`, `SpatialMemoryPatch`, explore & preview payloads.
@@ -12,11 +12,11 @@
 - `ManiSkillRobotEnv` owns the WebSocket connection, heartbeat timer, request sequence counter, pending wire waiters, telemetry/reflex listeners, and `latestTelemetry`. `close()` tears down all timers, listeners, and sockets cleanly.
 
 ## 4. Dependencies & Consumers
-- **Depends on**: [../config.ts](../config.ts), [../robot-types.ts](../robot-types.ts).
-- **Consumed by**: [../runtime/rua-agent.ts](../runtime/rua-agent.ts), [../runtime/decision-scheduler.ts](../runtime/decision-scheduler.ts), [../cli.ts](../cli.ts), [../robot-env.ts](../robot-env.ts).
+- **Depends on**: [../config/config.ts](../config/config.ts), [../contracts/robot-types.ts](../contracts/robot-types.ts).
+- **Consumed by**: [../runtime/rua-agent.ts](../runtime/rua-agent.ts), [../runtime/decision-scheduler.ts](../runtime/decision-scheduler.ts), [../cli.ts](../cli.ts), [../benchmark/rua-bench.ts](../benchmark/rua-bench.ts).
 
 ## 5. Configuration Sources
-- Default URL (`MANISKILL_URL`), task (`MANISKILL_TASK`), and auth token (`RUA_SERVER_TOKEN`) come from [../config.ts](../config.ts).
+- Default URL (`MANISKILL_URL`), task (`MANISKILL_TASK`), and auth token (`RUA_SERVER_TOKEN`) come from [../config/config.ts](../config/config.ts).
 
 ## 6. Error Handling
 - All wire acknowledgements and terminal receipts are strictly correlated by `episodeId`, `epoch`, `goalId`, `id`/`requestId`, and `lockId` so stale or out-of-order messages cannot resolve active waiters.

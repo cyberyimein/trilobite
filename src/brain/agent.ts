@@ -1,7 +1,7 @@
-import { getBodyConfig, type BodyConfig } from '../body-config.ts'
-import { evaluateSuccessChecks } from '../goal-queue.ts'
-import type { Message, Model, Stats } from '../llm.ts'
-import { loadSharedPrompts } from '../prompt-loader.ts'
+import { getBodyConfig, type BodyConfig } from '../config/body-config.ts'
+import { evaluateSuccessChecks } from '../runtime/goal-queue.ts'
+import type { Message, Model, Stats } from '../models/llm.ts'
+import { loadSharedPrompts } from '../config/prompt-loader.ts'
 import type {
   ExploreSummaryPayload,
   Goal,
@@ -12,8 +12,8 @@ import type {
   SpatialMemoryPatch,
   SpatialMemoryUpsert,
   TelemetryFrame,
-} from '../robot-types.ts'
-import type { WakeBundle } from '../wake-manager.ts'
+} from '../contracts/robot-types.ts'
+import type { WakeBundle } from '../runtime/wake-manager.ts'
 import {
   BrainContext,
   formatBrainJsonRepairPrompt,

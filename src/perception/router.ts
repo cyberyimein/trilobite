@@ -1,5 +1,5 @@
-import { config } from '../config.ts'
-import type { ObservationMode, TelemetryFrame } from '../robot-types.ts'
+import { config } from '../config/config.ts'
+import type { ObservationMode, TelemetryFrame } from '../contracts/robot-types.ts'
 import { formatSensorPacket } from './format.ts'
 
 const UNKNOWN = 'unknown'

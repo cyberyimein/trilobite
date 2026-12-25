@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { formatSensorPacket, PerceptionRouter } from '../src/perception.ts'
-import type { TelemetryFrame } from '../src/robot-types.ts'
+import { formatSensorPacket, PerceptionRouter } from '../src/perception/index.ts'
+import type { TelemetryFrame } from '../src/contracts/robot-types.ts'
 
 test('depth diagnostics keep the original frame id and disappear in vision mode', () => {
   const frame: TelemetryFrame = {
@@ -23,7 +23,7 @@ test('depth diagnostics keep the original frame id and disappear in vision mode'
   assert.doesNotMatch(formatSensorPacket(filtered), /LAST_REGION|GRASP_DEPTH|MOTION_FEEDBACK/)
 })
 
-import { MockRobotEnv } from '../src/robot-env.ts'
+import { MockRobotEnv } from '../src/transport/robot-env.ts'
 
 test('mock queries never turn a region into a synthetic single point', async () => {
   const env = new MockRobotEnv()

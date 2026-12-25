@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { getBodyConfig, type BodyConfig } from './body-config.ts'
-import { REGION_MAX_SIDE_PX, REGION_MIN_SIDE_PX } from './robot-opcode.ts'
+import { REGION_MAX_SIDE_PX, REGION_MIN_SIDE_PX } from '../contracts/robot-opcode.ts'
 import { deepFreeze, parseYaml } from './yaml.ts'
 
 export type SharedPromptFragments = Readonly<{
@@ -121,7 +121,7 @@ export type SharedPromptVisibility = {
 
 export function parseSharedPrompts(
   source: string,
-  filename = 'src/prompts.yaml',
+  filename = 'src/config/prompts.yaml',
   bodyConfig: BodyConfig = getBodyConfig(),
   visibility: SharedPromptVisibility = {},
 ): SharedPromptFragments {

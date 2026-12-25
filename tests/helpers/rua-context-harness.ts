@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { RuaAgent } from '../../src/rua-agent.ts'
-import type { BrainModel } from '../../src/brain.ts'
+import { RuaAgent } from '../../src/runtime/rua-agent.ts'
+import type { BrainModel } from '../../src/brain/agent.ts'
 import { getBrainConfig, type BrainConfig } from '../../src/brain/context.ts'
 import { getCerebellumConfig, type CerebellumConfig } from '../../src/cerebellum/context.ts'
-import type { Message, Model } from '../../src/llm.ts'
-import type { RobotEnv, SubmitResult } from '../../src/robot-env.ts'
+import type { Message, Model } from '../../src/models/llm.ts'
+import type { RobotEnv, SubmitResult } from '../../src/transport/robot-env.ts'
 import type {
   ActionReceipt,
   EvaluateResult,
@@ -21,7 +21,7 @@ import type {
   SpatialMemoryAck,
   SpatialMemoryPatch,
   TelemetryFrame,
-} from '../../src/robot-types.ts'
+} from '../../src/contracts/robot-types.ts'
 
 export type ScenarioAssetSpec = {
   mediaType: string

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { GoalQueue, evaluateSuccessChecks } from '../src/goal-queue.ts'
-import type { Goal, SensorPacket } from '../src/robot-types.ts'
+import { GoalQueue, evaluateSuccessChecks } from '../src/runtime/goal-queue.ts'
+import type { Goal, SensorPacket } from '../src/contracts/robot-types.ts'
 
 const goal = (goalId: string, epoch = 1): Goal => ({
   goalId,

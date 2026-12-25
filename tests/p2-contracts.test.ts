@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EXPLORE_MAX_MODEL_TURNS, formatExploreStepPrompt } from '../src/brain/context.ts'
-import { PerceptionRouter } from '../src/perception.ts'
+import { PerceptionRouter } from '../src/perception/index.ts'
 import {
   MockRobotEnv,
   matchesPreemptAck,
@@ -10,17 +10,17 @@ import {
   normalizeEvaluateResult,
   normalizeHighResSnapshot,
   normalizeResetResponse,
-} from '../src/robot-env.ts'
+} from '../src/transport/robot-env.ts'
 import {
   EXPLORE_TILE_SIZE_PX,
   NORMAL_TILE_SIZE_PX,
   StreamingRobotOpcodeParser,
   pixelMaxCoord,
-} from '../src/robot-opcode.ts'
-import { RuaAgent } from '../src/rua-agent.ts'
-import type { BrainModel } from '../src/brain.ts'
-import type { Model } from '../src/llm.ts'
-import type { RobotAction } from '../src/robot-types.ts'
+} from '../src/contracts/robot-opcode.ts'
+import { RuaAgent } from '../src/runtime/rua-agent.ts'
+import type { BrainModel } from '../src/brain/agent.ts'
+import type { Model } from '../src/models/llm.ts'
+import type { RobotAction } from '../src/contracts/robot-types.ts'
 
 test('P2: EXPLORE_MAX_MODEL_TURNS is decoupled from PC action count when batching read-only queries', async () => {
   assert.equal(EXPLORE_MAX_MODEL_TURNS, 12)

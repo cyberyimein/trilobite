@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { OpenRouter, compactEpochMessages, pruneOldImages, stripRecapSection, type Message } from '../src/llm.ts'
+import { OpenRouter, compactEpochMessages, pruneOldImages, stripRecapSection, type Message } from '../src/models/llm.ts'
 
 test('SSE decodes split UTF-8 and extracts usage', async (t) => {
   const data = Buffer.from(

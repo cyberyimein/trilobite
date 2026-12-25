@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Brain, type BrainModel } from '../src/brain.ts'
-import { RuaAgent } from '../src/rua-agent.ts'
-import { MockRobotEnv } from '../src/robot-env.ts'
-import type { MotionPreviewCandidate, MotionPreviewResult } from '../src/robot-types.ts'
-import type { Model } from '../src/llm.ts'
+import { Brain, type BrainModel } from '../src/brain/agent.ts'
+import { RuaAgent } from '../src/runtime/rua-agent.ts'
+import { MockRobotEnv } from '../src/transport/robot-env.ts'
+import type { MotionPreviewCandidate, MotionPreviewResult } from '../src/contracts/robot-types.ts'
+import type { Model } from '../src/models/llm.ts'
 
 function scriptedBrain(outputs: string[]): BrainModel {
   let index = 0
@@ -337,7 +337,7 @@ test('RuaAgent soft-warns on 3rd consecutive EXPLORE and allows it if Brain conf
 })
 
 test('Perception formats BODY_MEMORY and HELD_OBJECT and hides both in vision mode', async () => {
-  const { PerceptionRouter } = await import('../src/perception.ts')
+  const { PerceptionRouter } = await import('../src/perception/index.ts')
   const sensors = new PerceptionRouter('sensors')
   const vision = new PerceptionRouter('vision')
   const frame = {

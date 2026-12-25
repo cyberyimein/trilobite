@@ -1,12 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import * as compatPerception from '../src/perception.ts'
 import { PerceptionRouter, filterTelemetryByMode, formatSensorPacket } from '../src/perception/index.ts'
-import type { TelemetryFrame } from '../src/robot-types.ts'
+import type { TelemetryFrame } from '../src/contracts/robot-types.ts'
 
-test('P3: src/perception.ts re-exports src/perception/index.ts identically and enforces permission boundaries', () => {
-  assert.equal(compatPerception.PerceptionRouter, PerceptionRouter)
-  assert.equal(compatPerception.formatSensorPacket, formatSensorPacket)
+test('P3: src/perception/ enforces permission boundaries', () => {
 
   const raw: TelemetryFrame = {
     episodeId: 'ep-p3',

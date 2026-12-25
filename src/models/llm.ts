@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises'
-import { config } from './config.ts'
+import { config } from '../config/config.ts'
 export type Call = { id: string; type: 'function'; function: { name: string; arguments: string } }
 type Part = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
 export type Message = {

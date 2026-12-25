@@ -3,7 +3,7 @@
 ## 1. Responsibilities & Entry Points
 - **Permission filtering & telemetry routing** (`PerceptionRouter`, `filterTelemetryByMode` in [router.ts](router.ts)).
 - **Compact `SENSOR_PACKET` text formatting** (`formatSensorPacket` in [format.ts](format.ts)).
-- Thin compatibility re-export at [../perception.ts](../perception.ts).
+- Image grayscale normalization and local change diffing in [image-diff.ts](image-diff.ts).
 
 ## 2. Inputs, Outputs & Units
 - **Inputs**: Raw `TelemetryFrame` (`observationId`, `captureMonoMs` in `ms`, `sensor` in `cm`/`deg`/`N`, optional `mosaicJpegB64`/`mosaicJpeg`, `rawSummary`, `oracle`).
@@ -15,8 +15,8 @@
 - `filterTelemetryByMode` and `formatSensorPacket` are pure stateless functions.
 
 ## 4. Dependencies & Consumers
-- **Depends on**: [../config.ts](../config.ts), [../robot-types.ts](../robot-types.ts).
-- **Consumed by**: [../rua-agent.ts](../rua-agent.ts), [../decision-scheduler.ts](../decision-scheduler.ts), [../cerebellum/context.ts](../cerebellum/context.ts).
+- **Depends on**: [../config/config.ts](../config/config.ts), [../config/body-config.ts](../config/body-config.ts), [../contracts/robot-types.ts](../contracts/robot-types.ts).
+- **Consumed by**: [../runtime/rua-agent.ts](../runtime/rua-agent.ts), [../runtime/decision-scheduler.ts](../runtime/decision-scheduler.ts), [../cerebellum/context.ts](../cerebellum/context.ts).
 
 ## 5. Configuration Sources
 - Default `mode` comes from `config.observationMode` (`vision` | `sensors` | `oracle`).

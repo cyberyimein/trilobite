@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Brain } from '../src/brain.ts'
-import { DeterministicDetector, WakeManager, type WakeBundle } from '../src/wake-manager.ts'
-import type { Goal } from '../src/robot-types.ts'
-import type { Model } from '../src/llm.ts'
+import { Brain } from '../src/brain/agent.ts'
+import { DeterministicDetector, WakeManager, type WakeBundle } from '../src/runtime/wake-manager.ts'
+import type { Goal } from '../src/contracts/robot-types.ts'
+import type { Model } from '../src/models/llm.ts'
 
 const newerPlan = JSON.stringify({
   diagnosis: 'The latest lock event requires a fresh goal.',

@@ -1,7 +1,7 @@
 # L2 Brain (`src/brain/`)
 
 ## 1. Responsibilities & Entry Points
-- **High-level planner and causal diagnostician** for RUA episodes (`Brain` in [agent.ts](agent.ts), thin compatibility re-export at [../brain.ts](../brain.ts)).
+- **High-level planner and causal diagnostician** for RUA episodes (`Brain` in [agent.ts](agent.ts)).
 - **Context & history management** (`BrainContext`, `selectBrainSensorMemory`, YAML loaders, and prompt formatters in [context.ts](context.ts)).
 - **One decision turn**:
   1. `RuaAgent` invokes `brain.plan(wakeBundle, signal)` on task start, plan completion, or escalated anomalies (`P0`/`P1`/`P2`).
@@ -20,12 +20,12 @@
 - **Lifecycle**: `reset(task, environment)` initializes `[system, task+env]` per episode; history spans multiple Goals within an episode until `reset()`. No mutable arrays are shared with `Cerebellum`.
 
 ## 4. Dependencies & Consumers
-- **Depends on**: [config.yaml](config.yaml), [prompts.yaml](prompts.yaml), [../prompts.yaml](../prompts.yaml), [../yaml.ts](../yaml.ts), [../prompt-loader.ts](../prompt-loader.ts), [../llm.ts](../llm.ts), [../goal-queue.ts](../goal-queue.ts).
-- **Consumed by**: [../rua-agent.ts](../rua-agent.ts), [../brain.ts](../brain.ts), [../config.ts](../config.ts) (lazy model defaults).
+- **Depends on**: [config.yaml](config.yaml), [prompts.yaml](prompts.yaml), [../config/prompts.yaml](../config/prompts.yaml), [../config/yaml.ts](../config/yaml.ts), [../config/prompt-loader.ts](../config/prompt-loader.ts), [../config/role-config.ts](../config/role-config.ts), [../models/llm.ts](../models/llm.ts), [../runtime/goal-queue.ts](../runtime/goal-queue.ts).
+- **Consumed by**: [../runtime/rua-agent.ts](../runtime/rua-agent.ts).
 
 ## 5. Configuration Sources
 - Role defaults live exclusively in [config.yaml](config.yaml) (`model`, `memory`, `context`) and [prompts.yaml](prompts.yaml).
-- Environment overrides (`BRAIN_MODEL` -> `LLM_MODEL`, `BRAIN_REASONING_EFFORT`, `BRAIN_MAX_TOKENS`, `IMAGE_HISTORY_LIMIT`) are resolved lazily in [../config.ts](../config.ts).
+- Environment overrides (`BRAIN_MODEL` -> `LLM_MODEL`, `BRAIN_REASONING_EFFORT`, `BRAIN_MAX_TOKENS`, `IMAGE_HISTORY_LIMIT`) are resolved lazily in [../config/config.ts](../config/config.ts).
 - YAML files are resolved relative to `import.meta.url`, strictly validated, and deeply frozen once on first access.
 
 ## 6. Error Handling

@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { getBrainConfig } from '../src/brain/context.ts'
-import { getCerebellumConfig } from '../src/cerebellum/context.ts'
-import { BRAIN_SYSTEM_PROMPT, CEREBELLUM_SYSTEM_PROMPT } from '../src/prompts.ts'
+import { getBrainConfig, getBrainPrompts } from '../src/brain/context.ts'
+import { getCerebellumConfig, getCerebellumPrompts } from '../src/cerebellum/context.ts'
+
+const BRAIN_SYSTEM_PROMPT = getBrainPrompts().systemPrompt
+const CEREBELLUM_SYSTEM_PROMPT = getCerebellumPrompts().systemPrompt
 import {
   BRAIN_FIXTURE_PATH,
   CEREBELLUM_FIXTURE_PATH,

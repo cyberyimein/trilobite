@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
-import { getBrainConfig } from './brain/context.ts'
-import { getCerebellumConfig } from './cerebellum/context.ts'
+import { getBrainConfig, getCerebellumConfig } from './role-config.ts'
 if (existsSync('.env')) process.loadEnvFile('.env')
 const e = process.env
 function positive(name: string, fallback: number) {

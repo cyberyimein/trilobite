@@ -1,49 +1,39 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import sharp from 'sharp'
-import { filterSensorByBodyConfig, getBodyConfig, type BodyConfig } from '../body-config.ts'
-import { compactEpochMessages, pruneOldImages, type Message } from '../llm.ts'
+import { filterSensorByBodyConfig, getBodyConfig, type BodyConfig } from '../config/body-config.ts'
+import { compactEpochMessages, pruneOldImages, type Message } from '../models/llm.ts'
 import { mergeFacts } from './facts.ts'
 import {
   assembleOrderedFragments,
-  assertBoolean,
   assertExactKeys,
   assertNonEmptyString,
-  assertPositiveInteger,
   assertRecord,
   assertStringList,
   getSharedPrompts,
   substitutePlaceholders,
   type SharedPromptFragments,
-} from '../prompt-loader.ts'
+} from '../config/prompt-loader.ts'
+import {
+  getBrainConfig,
+  loadBrainConfig,
+  parseBrainConfig,
+  type BrainConfig,
+} from '../config/role-config.ts'
 import {
   EXPLORE_TILE_SIZE_PX,
   REGION_MAX_SIDE_PX,
   REGION_MIN_SIDE_PX,
   pixelMaxCoord,
-} from '../robot-opcode.ts'
+} from '../contracts/robot-opcode.ts'
+import type { HighResSnapshot, SensorPacket, TelemetryFrame } from '../contracts/robot-types.ts'
+import type { WakeBundle } from '../runtime/wake-manager.ts'
+import { deepFreeze, parseYaml } from '../config/yaml.ts'
+
+export { getBrainConfig, loadBrainConfig, parseBrainConfig, type BrainConfig }
 
 /** Maximum Brain model turns per EXPLORE session (distinct from PC EXPLORE_MAX_ACTIONS). */
 export const EXPLORE_MAX_MODEL_TURNS = 12
-import type { HighResSnapshot, SensorPacket, TelemetryFrame } from '../robot-types.ts'
-import type { WakeBundle } from '../wake-manager.ts'
-import { deepFreeze, parseYaml } from '../yaml.ts'
-
-export type BrainConfig = Readonly<{
-  model: Readonly<{
-    reasoningEffort: string
-    maxTokens: number
-  }>
-  memory: Readonly<{
-    includeBodyMemory: boolean
-    includeSpatialMemory: boolean
-  }>
-  context: Readonly<{
-    compactAfterWakes: number
-    compactAboveImages: number
-    keepRecentUserTurns: number
-  }>
-}>
 
 export type BrainPrompts = Readonly<{
   systemPrompt: string
@@ -70,33 +60,6 @@ export type BrainEnvironment = {
 export type PendingBrainTurn = { userMessage: Message; compactedMessages?: Message[] }
 type ImagePart = { type: 'image_url'; image_url: { url: string } }
 type TextPart = { type: 'text'; text: string }
-
-export function parseBrainConfig(source: string, filename = 'src/brain/config.yaml'): BrainConfig {
-  const root = assertRecord(parseYaml(source, filename), filename)
-  assertExactKeys(root, ['model', 'memory', 'context'], filename)
-
-  const model = assertRecord(root.model, `${filename}.model`)
-  assertExactKeys(model, ['reasoningEffort', 'maxTokens'], `${filename}.model`)
-  const reasoningEffort = assertNonEmptyString(model.reasoningEffort, `${filename}.model.reasoningEffort`)
-  const maxTokens = assertPositiveInteger(model.maxTokens, `${filename}.model.maxTokens`)
-
-  const memory = assertRecord(root.memory, `${filename}.memory`)
-  assertExactKeys(memory, ['includeBodyMemory', 'includeSpatialMemory'], `${filename}.memory`)
-  const includeBodyMemory = assertBoolean(memory.includeBodyMemory, `${filename}.memory.includeBodyMemory`)
-  const includeSpatialMemory = assertBoolean(memory.includeSpatialMemory, `${filename}.memory.includeSpatialMemory`)
-
-  const context = assertRecord(root.context, `${filename}.context`)
-  assertExactKeys(context, ['compactAfterWakes', 'compactAboveImages', 'keepRecentUserTurns'], `${filename}.context`)
-  const compactAfterWakes = assertPositiveInteger(context.compactAfterWakes, `${filename}.context.compactAfterWakes`)
-  const compactAboveImages = assertPositiveInteger(context.compactAboveImages, `${filename}.context.compactAboveImages`)
-  const keepRecentUserTurns = assertPositiveInteger(context.keepRecentUserTurns, `${filename}.context.keepRecentUserTurns`)
-
-  return deepFreeze({
-    model: { reasoningEffort, maxTokens },
-    memory: { includeBodyMemory, includeSpatialMemory },
-    context: { compactAfterWakes, compactAboveImages, keepRecentUserTurns },
-  })
-}
 
 export function parseBrainPrompts(
   source: string,
@@ -151,18 +114,7 @@ export function parseBrainPrompts(
   })
 }
 
-let cachedBrainConfig: BrainConfig | undefined
 let cachedBrainPrompts: BrainPrompts | undefined
-
-export function loadBrainConfig(url: URL = new URL('./config.yaml', import.meta.url)): BrainConfig {
-  const path = fileURLToPath(url)
-  return parseBrainConfig(readFileSync(path, 'utf8'), path)
-}
-
-export function getBrainConfig(): BrainConfig {
-  if (!cachedBrainConfig) cachedBrainConfig = loadBrainConfig()
-  return cachedBrainConfig
-}
 
 export function loadBrainPrompts(
   url: URL = new URL('./prompts.yaml', import.meta.url),

@@ -2,8 +2,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { config } from './config.ts'
-import type { RobotSummary } from './trace.ts'
+import { config } from './config/config.ts'
+import type { RobotSummary } from './observability/trace.ts'
 
 export type TraceEvent = {
   t: number

@@ -1,8 +1,8 @@
-import { getBodyConfig, type BodyConfig } from '../body-config.ts'
-import type { Model, Stats } from '../llm.ts'
-import { loadSharedPrompts } from '../prompt-loader.ts'
-import { StreamingRobotOpcodeParser, type RobotControl, type RobotOpcode } from '../robot-opcode.ts'
-import type { Goal, TelemetryFrame } from '../robot-types.ts'
+import { getBodyConfig, type BodyConfig } from '../config/body-config.ts'
+import type { Model, Stats } from '../models/llm.ts'
+import { loadSharedPrompts } from '../config/prompt-loader.ts'
+import { StreamingRobotOpcodeParser, type RobotControl, type RobotOpcode } from '../contracts/robot-opcode.ts'
+import type { Goal, TelemetryFrame } from '../contracts/robot-types.ts'
 import {
   CerebellumContext,
   getCerebellumConfig,

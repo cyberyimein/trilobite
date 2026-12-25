@@ -1,13 +1,13 @@
 import test from 'node:test'
 import './phase2-wire-contract.test.ts'
 import assert from 'node:assert/strict'
-import { Cerebellum } from '../src/cerebellum.ts'
-import { DecisionScheduler } from '../src/decision-scheduler.ts'
-import { GoalQueue } from '../src/goal-queue.ts'
-import { PerceptionRouter } from '../src/perception.ts'
-import { MockRobotEnv } from '../src/robot-env.ts'
-import type { Goal, TelemetryFrame } from '../src/robot-types.ts'
-import type { Model } from '../src/llm.ts'
+import { Cerebellum } from '../src/cerebellum/agent.ts'
+import { DecisionScheduler } from '../src/runtime/decision-scheduler.ts'
+import { GoalQueue } from '../src/runtime/goal-queue.ts'
+import { PerceptionRouter } from '../src/perception/index.ts'
+import { MockRobotEnv } from '../src/transport/robot-env.ts'
+import type { Goal, TelemetryFrame } from '../src/contracts/robot-types.ts'
+import type { Model } from '../src/models/llm.ts'
 
 class ScriptModel implements Pick<Model, 'chatStream'> {
   calls = 0

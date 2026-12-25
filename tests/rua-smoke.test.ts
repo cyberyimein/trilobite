@@ -1,16 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Brain } from '../src/brain.ts'
-import { Cerebellum } from '../src/cerebellum.ts'
-import { DecisionScheduler } from '../src/decision-scheduler.ts'
-import { GoalQueue } from '../src/goal-queue.ts'
-import { PerceptionRouter } from '../src/perception.ts'
-import { ManiSkillRobotEnv, MockRobotEnv } from '../src/robot-env.ts'
-import { RuaAgent } from '../src/rua-agent.ts'
-import { Trace } from '../src/trace.ts'
-import type { Goal, GoalKind, ReflexEvent } from '../src/robot-types.ts'
-import type { Model } from '../src/llm.ts'
-import { WakeManager, type WakeBundle, type WakeEvent } from '../src/wake-manager.ts'
+import { Brain } from '../src/brain/agent.ts'
+import { Cerebellum } from '../src/cerebellum/agent.ts'
+import { DecisionScheduler } from '../src/runtime/decision-scheduler.ts'
+import { GoalQueue } from '../src/runtime/goal-queue.ts'
+import { PerceptionRouter } from '../src/perception/index.ts'
+import { ManiSkillRobotEnv, MockRobotEnv } from '../src/transport/robot-env.ts'
+import { RuaAgent } from '../src/runtime/rua-agent.ts'
+import { Trace } from '../src/observability/trace.ts'
+import type { Goal, GoalKind, ReflexEvent } from '../src/contracts/robot-types.ts'
+import type { Model } from '../src/models/llm.ts'
+import { WakeManager, type WakeBundle, type WakeEvent } from '../src/runtime/wake-manager.ts'
 
 function makeGoal(
   goalId: string,
@@ -627,7 +627,7 @@ test('Brain spatial_memory_patch syncs to environment and appears in Cerebellum 
 })
 
 test('Brain strips bulky duplicate spatialMemory and localHeightmap from historical causalKeyframes', async () => {
-  const { Brain } = await import('../src/brain.ts')
+  const { Brain } = await import('../src/brain/agent.ts')
   let capturedPrompt = ''
   const brain = new Brain({
     async chat(messages) {
@@ -721,7 +721,7 @@ test('Brain EXPLORE session runs HD measure + motion, returns, summarizes, and r
 })
 
 test('Brain validator rejects lift goal missing zCm successCheck and repairs automatically', async () => {
-  const { Brain } = await import('../src/brain.ts')
+  const { Brain } = await import('../src/brain/agent.ts')
   let calls = 0
   const brain = new Brain({
     async chat() {
@@ -906,7 +906,7 @@ test('Brain can request VIEW_BASE_DEPTH on demand and vision mode blocks it clea
   assert.match(visionSeen[1] ?? '', /BASE_DEPTH_UNAVAILABLE/)
 
   // Brain can also set constraints.includeBaseDepth: true on a Goal (and invalid non-boolean is rejected)
-  const { Brain } = await import('../src/brain.ts')
+  const { Brain } = await import('../src/brain/agent.ts')
   let planCalls = 0
   const b = new Brain({
     async chat() {

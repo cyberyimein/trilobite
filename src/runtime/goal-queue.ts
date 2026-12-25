@@ -1,4 +1,4 @@
-import type { Goal, GoalAck, SensorPacket } from '../robot-types.ts'
+import type { Goal, GoalAck, SensorPacket } from '../contracts/robot-types.ts'
 
 export type SuccessCheckResult = { valid: boolean; passed: boolean; reason?: string }
 export type GoalQueueSnapshot = {

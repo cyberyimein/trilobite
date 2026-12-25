@@ -9,12 +9,12 @@ import {
   loadBodyConfig,
   parseBodyConfig,
   type BodyConfig,
-} from '../src/body-config.ts'
+} from '../src/config/body-config.ts'
 import { Brain } from '../src/brain/agent.ts'
 import { Cerebellum } from '../src/cerebellum/agent.ts'
 import { formatSensorPacket } from '../src/perception/format.ts'
-import type { Message } from '../src/llm.ts'
-import type { Goal, TelemetryFrame } from '../src/robot-types.ts'
+import type { Message } from '../src/models/llm.ts'
+import type { Goal, TelemetryFrame } from '../src/contracts/robot-types.ts'
 
 const DISABLED_CFG: BodyConfig = Object.freeze({
   advisory: Object.freeze({ fingerDescentClearance: false }),

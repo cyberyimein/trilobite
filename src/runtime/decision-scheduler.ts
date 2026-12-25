@@ -1,9 +1,9 @@
-import { getBodyConfig, type BodyConfig } from '../body-config.ts'
+import { getBodyConfig, type BodyConfig } from '../config/body-config.ts'
 import { GoalQueue, evaluateSuccessChecks } from './goal-queue.ts'
 import type { Cerebellum, CerebellumTurn } from '../cerebellum/agent.ts'
 import type { PerceptionRouter } from '../perception/router.ts'
 import type { RobotEnv } from '../transport/robot-env.ts'
-import type { ActionReceipt, Goal, PixelMeasurement, PreemptAck, PreemptRequest, ReflexEvent, RobotAction, TelemetryFrame } from '../robot-types.ts'
+import type { ActionReceipt, Goal, PixelMeasurement, PreemptAck, PreemptRequest, ReflexEvent, RegionMeasurement, RobotAction, TelemetryFrame } from '../contracts/robot-types.ts'
 
 type SchedulerOptions = {
   goals: GoalQueue
@@ -43,7 +43,7 @@ export class DecisionScheduler {
   private goalInitialChecksPassed?: boolean
   private goalCheckedDoneRequested = false
   private lastMeasurement?: PixelMeasurement
-  private recentGoalRegions: Array<{ epoch: number; goalId: string; region: import('../robot-types.ts').RegionMeasurement }> = []
+  private recentGoalRegions: Array<{ epoch: number; goalId: string; region: RegionMeasurement }> = []
   private lastVisualVerificationObservationId?: number
   private reflexFrozen = false
   private exploreFrozen = false

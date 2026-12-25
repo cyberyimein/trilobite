@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { Cerebellum } from '../src/cerebellum.ts'
-import { DecisionScheduler } from '../src/decision-scheduler.ts'
-import { GoalQueue } from '../src/goal-queue.ts'
-import { PerceptionRouter } from '../src/perception.ts'
+import { Cerebellum } from '../src/cerebellum/agent.ts'
+import { DecisionScheduler } from '../src/runtime/decision-scheduler.ts'
+import { GoalQueue } from '../src/runtime/goal-queue.ts'
+import { PerceptionRouter } from '../src/perception/index.ts'
 import {
   ManiSkillRobotEnv,
   matchesPreemptAck,
@@ -14,9 +14,9 @@ import {
   normalizeHighResSnapshot,
   normalizeResetResponse,
   websocketControlUrl,
-} from '../src/robot-env.ts'
-import type { Goal, GoalAck, TelemetryFrame } from '../src/robot-types.ts'
-import type { Model } from '../src/llm.ts'
+} from '../src/transport/robot-env.ts'
+import type { Goal, GoalAck, TelemetryFrame } from '../src/contracts/robot-types.ts'
+import type { Model } from '../src/models/llm.ts'
 
 function pythonWireEnvelopes() {
   const output = execFileSync('python3', ['-c', "import runpy; runpy.run_path('pc_server/tests/wire_contract_cli.py')"], { encoding: 'utf8' })

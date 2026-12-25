@@ -5,7 +5,7 @@
 - **Goal queue & deterministic checks** (`GoalQueue`, `evaluateSuccessChecks` in [goal-queue.ts](goal-queue.ts)).
 - **Wake coalescing, preemption & stall detection** (`WakeManager`, `DeterministicDetector`, `priorityForWake` in [wake-manager.ts](wake-manager.ts)).
 - **Streaming action dispatch & feedback routing** (`DecisionScheduler` in [decision-scheduler.ts](decision-scheduler.ts)).
-- Thin compatibility re-exports remain at `src/rua-agent.ts`, `src/goal-queue.ts`, `src/wake-manager.ts`, and `src/decision-scheduler.ts`.
+- Unified barrel exports live in [index.ts](index.ts).
 
 ## 2. Inputs, Outputs & Units
 - **Inputs**: Task string, `RobotEnv` transport, `BrainModel`, `Cerebellum` streaming model, `TelemetryFrame` / `ReflexEvent` streams, optional `BodyConfig` and `Trace`. Timeouts and coalesce windows in `ms`, positions in `cm`.
@@ -18,11 +18,11 @@
 - `RuaAgent` coordinates episode start/stop, timers, and terminal evaluation idempotently.
 
 ## 4. Dependencies & Consumers
-- **Depends on**: [../brain/agent.ts](../brain/agent.ts), [../cerebellum/agent.ts](../cerebellum/agent.ts), [../perception/router.ts](../perception/router.ts), [../transport/robot-env.ts](../transport/robot-env.ts), [../body-config.ts](../body-config.ts), [../config.ts](../config.ts).
-- **Consumed by**: [../cli.ts](../cli.ts), [../rua-bench.ts](../rua-bench.ts), compatibility re-exports, and tests.
+- **Depends on**: [../brain/agent.ts](../brain/agent.ts), [../cerebellum/agent.ts](../cerebellum/agent.ts), [../perception/router.ts](../perception/router.ts), [../transport/robot-env.ts](../transport/robot-env.ts), [../config/body-config.ts](../config/body-config.ts), [../config/config.ts](../config/config.ts).
+- **Consumed by**: [../cli.ts](../cli.ts), [../benchmark/rua-bench.ts](../benchmark/rua-bench.ts), and tests.
 
 ## 5. Configuration Sources
-- Runtime timeouts, coalesce windows, and observation mode default from [../config.ts](../config.ts); optional body switches from [../../contracts/body.json](../../contracts/body.json).
+- Runtime timeouts, coalesce windows, and observation mode default from [../config/config.ts](../config/config.ts); optional body switches from [../../contracts/body.json](../../contracts/body.json).
 
 ## 6. Error Handling
 - `P0` critical events immediately freeze dispatch, abort in-flight Cerebellum/lower-priority Brain turns, and require explicit PC recovery approval before resuming.

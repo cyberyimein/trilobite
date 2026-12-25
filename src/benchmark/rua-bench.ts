@@ -1,5 +1,5 @@
-import { MockRobotEnv } from './robot-env.ts'
-import { Trace, type RobotSummary } from './trace.ts'
+import { MockRobotEnv } from '../transport/robot-env.ts'
+import { Trace, type RobotSummary } from '../observability/trace.ts'
 
 export type AblationVariant = {
   name: string

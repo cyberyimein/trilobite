@@ -1,5 +1,5 @@
-import { filterSensorByBodyConfig, getBodyConfig, type BodyConfig } from '../body-config.ts'
-import type { TelemetryFrame } from '../robot-types.ts'
+import { filterSensorByBodyConfig, getBodyConfig, type BodyConfig } from '../config/body-config.ts'
+import type { TelemetryFrame } from '../contracts/robot-types.ts'
 
 const UNKNOWN = 'unknown'
 

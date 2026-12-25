@@ -1,5 +1,5 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
-import type { Stats } from './llm.ts'
+import type { Stats } from '../models/llm.ts'
 
 export type TraceFrame = {
   jpeg: Buffer

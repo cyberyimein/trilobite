@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DashboardServer, getRunDetail, isRobotRun, isValidRunId, listRuns } from '../src/dashboard.ts'
-import { Trace } from '../src/trace.ts'
+import { Trace } from '../src/observability/trace.ts'
 
 function makeRunDir(root: string, id: string, lines: (object | string)[], frames: Record<number, Buffer> = {}) {
   const dir = join(root, id)

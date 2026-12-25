@@ -1,16 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Brain, type BrainModel } from '../src/brain.ts'
-import { Cerebellum } from '../src/cerebellum.ts'
-import { config } from '../src/config.ts'
-import { DecisionScheduler } from '../src/decision-scheduler.ts'
-import { GoalQueue } from '../src/goal-queue.ts'
-import { PerceptionRouter, formatSensorPacket } from '../src/perception.ts'
-import { CEREBELLUM_OPCODE_ONLY_SYSTEM_PROMPT, CEREBELLUM_SYSTEM_PROMPT } from '../src/prompts.ts'
-import { MockRobotEnv } from '../src/robot-env.ts'
-import type { Message, Model } from '../src/llm.ts'
-import type { Goal, TelemetryFrame } from '../src/robot-types.ts'
-import type { WakeBundle } from '../src/wake-manager.ts'
+import { Brain, type BrainModel } from '../src/brain/agent.ts'
+import { Cerebellum } from '../src/cerebellum/agent.ts'
+import { getCerebellumPrompts } from '../src/cerebellum/context.ts'
+import { config } from '../src/config/config.ts'
+import { DecisionScheduler } from '../src/runtime/decision-scheduler.ts'
+import { GoalQueue } from '../src/runtime/goal-queue.ts'
+import { PerceptionRouter, formatSensorPacket } from '../src/perception/index.ts'
+import { MockRobotEnv } from '../src/transport/robot-env.ts'
+import type { Message, Model } from '../src/models/llm.ts'
+import type { Goal, TelemetryFrame } from '../src/contracts/robot-types.ts'
+import type { WakeBundle } from '../src/runtime/wake-manager.ts'
+
+const CEREBELLUM_SYSTEM_PROMPT = getCerebellumPrompts().systemPrompt
+const CEREBELLUM_OPCODE_ONLY_SYSTEM_PROMPT = getCerebellumPrompts().opcodeOnlySystemPrompt
 
 const IMG_A = Buffer.from('fixture-img-a').toString('base64')
 const IMG_B = Buffer.from('fixture-img-b').toString('base64')

@@ -1,11 +1,11 @@
 import { parseArgs } from 'node:util'
-import { config } from './config.ts'
+import { config } from './config/config.ts'
 import { DashboardServer } from './dashboard.ts'
-import { OpenRouter, type Model } from './llm.ts'
-import { RuaAgent } from './rua-agent.ts'
-import { createMockRuaRunner, runRuaAblation, type AblationVariant } from './rua-bench.ts'
-import { ManiSkillRobotEnv, MockRobotEnv } from './robot-env.ts'
-import { Trace } from './trace.ts'
+import { OpenRouter, type Model } from './models/llm.ts'
+import { RuaAgent } from './runtime/rua-agent.ts'
+import { createMockRuaRunner, runRuaAblation, type AblationVariant } from './benchmark/rua-bench.ts'
+import { ManiSkillRobotEnv, MockRobotEnv } from './transport/robot-env.ts'
+import { Trace } from './observability/trace.ts'
 
 function mockRuaBrainModel(): Model {
   let turn = 0

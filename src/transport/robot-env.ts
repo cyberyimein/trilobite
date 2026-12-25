@@ -1,4 +1,4 @@
-import { config } from '../config.ts'
+import { config } from '../config/config.ts'
 import type {
   ActionReceipt,
   EvaluateResult,
@@ -24,7 +24,7 @@ import type {
   SpatialMemoryEntry,
   SpatialMemoryPatch,
   TelemetryFrame,
-} from '../robot-types.ts'
+} from '../contracts/robot-types.ts'
 
 export type SubmitResult = { receipt: ActionReceipt; telemetry: TelemetryFrame }
 export interface RobotEnv {

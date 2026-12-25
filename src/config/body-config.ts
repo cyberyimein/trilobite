@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import type { SensorPacket } from './robot-types.ts'
+import type { SensorPacket } from '../contracts/robot-types.ts'
 import { deepFreeze } from './yaml.ts'
 
 export type BodyConfig = Readonly<{
@@ -41,7 +41,7 @@ export function parseBodyConfig(raw: unknown, filename = 'contracts/body.json'):
   })
 }
 
-export function loadBodyConfig(url: URL = new URL('../contracts/body.json', import.meta.url)): BodyConfig {
+export function loadBodyConfig(url: URL = new URL('../../contracts/body.json', import.meta.url)): BodyConfig {
   const path = fileURLToPath(url)
   const text = readFileSync(path, 'utf8')
   let parsed: unknown

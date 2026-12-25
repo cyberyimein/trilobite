@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { StreamingRobotOpcodeParser } from '../src/robot-opcode.ts'
+import { StreamingRobotOpcodeParser } from '../src/contracts/robot-opcode.ts'
 
 test('captures free-form observation without treating it as a syntax error', () => {
   const parser = new StreamingRobotOpcodeParser()
