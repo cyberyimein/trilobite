@@ -49,6 +49,7 @@ REGION_MAX_SIDE_PX = 128
 REGION_MAX_SURFACES = 6
 REGION_MIN_PIXELS = 4
 REGION_EDGE_CM = 0.35
+REGION_MAX_SLOPE_STEP_CM = 4.0
 REGION_AXIS_MIN_VARIANCE_RATIO = 3.0
 REGION_PLANAR_RMS_CM = 0.12
 # Approximate parallel finger envelope in wrist-image axes, pending calibration.

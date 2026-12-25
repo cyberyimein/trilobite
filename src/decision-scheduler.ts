@@ -39,6 +39,7 @@ export class DecisionScheduler {
   private pendingVisualDone = false
   private pendingVisualGoalId?: string
   private lastMeasurement?: PixelMeasurement
+  private recentGoalRegions: Array<{ epoch: number; goalId: string; region: import('./robot-types.ts').RegionMeasurement }> = []
   private lastVisualVerificationObservationId?: number
   private reflexFrozen = false
   private exploreFrozen = false
@@ -420,6 +421,11 @@ export class DecisionScheduler {
       this.lastMeasurement = result.receipt.status === 'COMPLETED' && this.options.perception.mode !== 'vision'
         ? result.receipt.measurement
         : undefined
+      if (result.receipt.status === 'COMPLETED' && result.receipt.regionMeasurement && this.options.perception.mode !== 'vision') {
+        this.recentGoalRegions = this.recentGoalRegions.filter((entry) => entry.epoch === action.epoch && entry.goalId === action.goalId)
+        this.recentGoalRegions.push({ epoch: action.epoch, goalId: action.goalId, region: result.receipt.regionMeasurement })
+        if (this.recentGoalRegions.length > 4) this.recentGoalRegions.shift()
+      }
       this.options.onActionCompleted?.(action, result.receipt, actionFrame, result.telemetry)
       previousId = action.id
       this.coalesced = this.newerOf(this.coalesced, this.options.perception.route(result.telemetry))
@@ -461,8 +467,13 @@ export class DecisionScheduler {
                 : {}),
             }
           : undefined
+      const goalRegions = this.options.perception.mode !== 'vision'
+        ? this.recentGoalRegions
+            .filter((entry) => entry.epoch === goal.epoch && entry.goalId === goal.goalId)
+            .map((entry) => entry.region)
+        : []
       const cerebellumFrame: TelemetryFrame =
-        (this.lastMeasurement && this.options.perception.mode !== 'vision') || lastActionFeedback
+        (this.lastMeasurement && this.options.perception.mode !== 'vision') || lastActionFeedback || goalRegions.length > 0
           ? {
               ...frame,
               sensor: {
@@ -471,8 +482,11 @@ export class DecisionScheduler {
                   ? { lastMeasurement: this.lastMeasurement }
                   : {}),
                 ...(lastActionFeedback && this.options.perception.mode !== 'vision'
-                  ? { lastRegion: this.lastReceipt?.regionMeasurement, lastPathCheck: this.lastReceipt?.pathCheck }
-                  : {}),
+                  ? { lastRegion: this.lastReceipt?.regionMeasurement ?? goalRegions.at(-1), lastPathCheck: this.lastReceipt?.pathCheck }
+                  : goalRegions.length > 0
+                    ? { lastRegion: goalRegions.at(-1) }
+                    : {}),
+                ...(goalRegions.length > 1 ? { recentRegions: goalRegions } : {}),
                 ...(lastActionFeedback ? { lastAction: lastActionFeedback } : {}),
               },
             }

@@ -58,6 +58,7 @@ export class RuaAgent {
   private resetMetadata: Record<string, unknown> = {}
   private recentCerebellumObservations: string[] = []
   private lastRegion?: RegionMeasurement
+  private recentRegions: RegionMeasurement[] = []
   private lastMotion?: LastActionFeedback
   private lastPathCheck?: PathCheck
   private recentMeasurements: PixelMeasurement[] = []
@@ -107,6 +108,7 @@ export class RuaAgent {
     this.finalResult = undefined
     this.recentCerebellumObservations = []
     this.lastRegion = undefined
+    this.recentRegions = []
     this.lastMotion = undefined
     this.lastPathCheck = undefined
     this.recentMeasurements = []
@@ -332,7 +334,13 @@ export class RuaAgent {
         }
         if (this.perception.mode !== 'vision') {
           this.lastPathCheck = receipt.pathCheck
-          this.lastRegion = receipt.status === 'COMPLETED' ? receipt.regionMeasurement : undefined
+          if (receipt.status === 'COMPLETED' && receipt.regionMeasurement) {
+            this.lastRegion = receipt.regionMeasurement
+            this.recentRegions.push(receipt.regionMeasurement)
+            if (this.recentRegions.length > 6) this.recentRegions.shift()
+          } else if (action.op === 'measure_pixel' && action.args.length === 4) {
+            this.lastRegion = undefined
+          }
           if (receipt.regionMeasurement || receipt.pathCheck) {
             this.traceEvent('depth_feedback', { actionId: action.id, region: receipt.regionMeasurement, pathCheck: receipt.pathCheck })
           }
@@ -403,6 +411,9 @@ export class RuaAgent {
       recentCerebellumObservations: [...this.recentCerebellumObservations],
       ...(this.recentMeasurements.length && this.perception.mode !== 'vision'
         ? { recentMeasurements: [...this.recentMeasurements] }
+        : {}),
+      ...(this.recentRegions.length && this.perception.mode !== 'vision'
+        ? { recentRegions: [...this.recentRegions] }
         : {}),
       ...(this.exploreSummaries.length ? { exploreSummaries: [...this.exploreSummaries] } : {}),
       resetMetadata: this.resetMetadata,

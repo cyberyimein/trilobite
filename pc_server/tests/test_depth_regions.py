@@ -161,3 +161,53 @@ class DepthTests(unittest.TestCase):
         ))
         self.assertEqual(receipt["status"], "COMPLETED")
         self.assertNotIn("pathCheck", receipt)
+
+    def test_oblique_base_camera_plane_stays_single_while_step_stays_split(self):
+        # Oblique 3rd-person camera looking down at ~30 deg pitch onto a horizontal plane z=7.35 cm:
+        # Adjacent rows differ by ~1.5-2.0 cm in camera depth (> REGION_EDGE_CM=0.35), yet lie on one plane.
+        pitch = math.radians(20.0)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        # Camera optical axis +Z_c points forward (+Y) and downward (-Z): ray_z = -cp * y_n - sp
+        T_base_cam = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, sp, cp, -35.0),
+            (0.0, -cp, -sp, 35.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        fx = fy = 220.0
+        cx = cy = 128.0
+
+        def plane_depth(z_plane_cm: float):
+            def sampler(u: float, v: float) -> float:
+                yn = (v - cy) / fy
+                dz = -cp * yn - sp
+                return (z_plane_cm - 35.0) / dz
+            return sampler
+
+        cal_single = CameraCalibration(fx, fy, cx, cy, 256, 256, T_base_cam=T_base_cam, depth_sampler=plane_depth(7.35))
+        # Confirm per-row depth step is indeed >> REGION_EDGE_CM (0.35 cm)
+        self.assertGreater(abs(cal_single.depth_at(128, 127) - cal_single.depth_at(128, 128)), 0.7)
+        obs_single = dict(
+            episodeId="test", observationId=10, captureMonoMs=0, physicsStep=0,
+            calibrations={"base": cal_single},
+            sensor=dict(eePosCm=[0, 0, 15], eeRpyDeg=[180, 0, 0], gripWidthCm=8),
+        )
+        r = self.query(obs_single, ["base", 128, 128, 8])
+        self.assertEqual(r["status"], "SINGLE")
+        self.assertEqual(len(r["surfaces"]), 1)
+        self.assertAlmostEqual(r["surfaces"][0]["coverage"], 1.0, places=4)
+        self.assertIsNotNone(r["surfaces"][0]["normalBase"])
+        self.assertAlmostEqual(abs(r["surfaces"][0]["normalBase"][2]), 1.0, places=3)
+        self.assertLess(r["surfaces"][0]["planeResidualCm"], 0.01)
+
+        # Two oblique horizontal planes separated by a 1.5 cm height step must still split into MULTIPLE
+        def step_sampler(u: float, v: float) -> float:
+            return plane_depth(8.85 if u < 128 else 7.35)(u, v)
+
+        cal_step = CameraCalibration(fx, fy, cx, cy, 256, 256, T_base_cam=T_base_cam, depth_sampler=step_sampler)
+        obs_step = dict(obs_single, calibrations={"base": cal_step})
+        r_step = self.query(obs_step, ["base", 128, 128, 8])
+        self.assertEqual(r_step["status"], "MULTIPLE")
+        self.assertEqual(len(r_step["surfaces"]), 2)
+        zs = sorted(round(s["posCm"][2], 2) for s in r_step["surfaces"])
+        self.assertEqual(zs, [7.35, 8.85])

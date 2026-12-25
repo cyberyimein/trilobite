@@ -42,3 +42,28 @@ test('mock queries never turn a region into a synthetic single point', async () 
   assert.equal(ack.measurement, undefined)
   env.close()
 })
+
+test('multi-region measurements render all recentRegions and stay hidden in vision mode', () => {
+  const mkRegion = (observationId: number, u: number) => ({
+    episodeId: 'ep', observationId, camera: 'base' as const, status: 'SINGLE' as const,
+    imageSize: [256, 256] as [number, number], windowXYWH: [u, 110, 8, 8] as [number, number, number, number],
+    surfaces: [{
+      id: 's1', sampleUV: [u + 4, 114] as [number, number], posCm: [1, 2, 7.35] as [number, number, number],
+      cameraDepthCm: 48, coverage: 1, axisDeg: null, normalBase: [0, 0, 1] as [number, number, number],
+      planeResidualCm: 0.002, touchesBoundary: true,
+    }],
+    centerSurfaceId: 's1', unknownFraction: 0, clippedFraction: 0,
+  })
+  const frame: TelemetryFrame = {
+    episodeId: 'ep', observationId: 12, captureMonoMs: 50, epoch: 1, goalId: 'g',
+    sensor: {
+      lastRegion: mkRegion(11, 130),
+      recentRegions: [mkRegion(10, 108), mkRegion(11, 130)],
+    },
+  }
+  const text = formatSensorPacket(frame)
+  assert.match(text, /REGION #10/)
+  assert.match(text, /REGION #11/)
+  const filtered = new PerceptionRouter('vision').route(frame)!
+  assert.doesNotMatch(formatSensorPacket(filtered), /REGION #|LAST_REGION/)
+})

@@ -90,6 +90,31 @@ def measure_region(obs, cal, camera, u, v, side, mask=None):
                 continue
             depths[x, y] = d
 
+    def _connected(p, q):
+        dp, dq = depths[p], depths[q]
+        if abs(dq - dp) <= cfg.REGION_EDGE_CM:
+            return True
+        if abs(dq - dp) > cfg.REGION_MAX_SLOPE_STEP_CM:
+            return False
+        # On any 3D plane viewed through a pinhole camera, inverse depth (1/d) is strictly
+        # linear in pixel coordinates (u, v). Checking second-order continuity in 1/d keeps
+        # oblique planes intact while rejecting step edges and sharp creases symmetrically.
+        r = (2 * p[0] - q[0], 2 * p[1] - q[1])
+        s = (2 * q[0] - p[0], 2 * q[1] - p[1])
+        has_r = r in depths
+        has_s = s in depths
+        if not has_r and not has_s:
+            return False
+        if has_r:
+            w_pred_q = 2.0 / dp - 1.0 / depths[r]
+            if w_pred_q <= 1e-6 or abs(dq - 1.0 / w_pred_q) > cfg.REGION_EDGE_CM:
+                return False
+        if has_s:
+            w_pred_p = 2.0 / dq - 1.0 / depths[s]
+            if w_pred_p <= 1e-6 or abs(dp - 1.0 / w_pred_p) > cfg.REGION_EDGE_CM:
+                return False
+        return True
+
     remaining = set(depths)
     components = []
     for seed in depths:
@@ -101,7 +126,7 @@ def measure_region(obs, cal, camera, u, v, side, mask=None):
         while stack:
             p = stack.pop()
             for q in _neighbors(p):
-                if q in remaining and abs(depths[q] - depths[p]) <= cfg.REGION_EDGE_CM:
+                if q in remaining and _connected(p, q):
                     remaining.remove(q)
                     stack.append(q)
                     group.add(q)

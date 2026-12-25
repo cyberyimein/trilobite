@@ -422,6 +422,7 @@ function compactKeyframeSensor(sensor: TelemetryFrame['sensor'] | undefined) {
     reflexMetrics: _rm,
     depthGridCm: _dg,
     lastRegion: _region,
+    recentRegions: _regions,
     graspDepth: _grasp,
     lastPathCheck: _path,
     ...compact
@@ -718,6 +719,7 @@ export class Brain {
         rawSummary: bundle.rawSummary,
         recentCerebellumObservations: bundle.recentCerebellumObservations ?? [],
         ...(bundle.recentMeasurements?.length ? { recentMeasurements: bundle.recentMeasurements } : {}),
+        ...(bundle.recentRegions?.length ? { recentRegions: bundle.recentRegions } : {}),
         ...(bundle.exploreSummaries?.length ? { exploreSummaries: bundle.exploreSummaries } : {}),
         snapshotError: bundle.snapshotError,
       }),

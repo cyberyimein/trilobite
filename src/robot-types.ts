@@ -280,6 +280,7 @@ export type SensorPacket = {
   localHeightmap?: LocalHeightmap | null | 'unknown'
   graspDepth?: GraspDepth
   lastRegion?: RegionMeasurement
+  recentRegions?: RegionMeasurement[]
   lastPathCheck?: PathCheck
   lastMeasurement?: PixelMeasurement | 'unknown'
   lastAction?: LastActionFeedback
