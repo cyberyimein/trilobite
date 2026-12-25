@@ -41,6 +41,7 @@ export type RunFrame = {
 export type RuaLayerSpan = {
   id: string
   layer: 'brain' | 'cerebellum'
+  armId?: string
   startMs: number
   endMs: number
   ttftMs: number | null
@@ -424,6 +425,7 @@ function buildRunDetail(id: string, events: TraceEvent[]): RunDetail | null {
         span = {
           id: spanId,
           layer,
+          ...(typeof ev.armId === 'string' && ev.armId ? { armId: ev.armId } : {}),
           startMs: ev.t,
           endMs: ev.t,
           ttftMs: null,
@@ -439,6 +441,7 @@ function buildRunDetail(id: string, events: TraceEvent[]): RunDetail | null {
         spansById.set(spanId, span)
         tracks[layer].push(span)
       }
+      if (typeof ev.armId === 'string' && ev.armId && !span.armId) span.armId = ev.armId
       if (ev.event === 'inference_start') span.startMs = ev.t
       else if (ev.event === 'inference_end') span.endMs = ev.t
       else {

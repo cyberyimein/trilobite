@@ -61,8 +61,8 @@ def main() -> int:
         right_img = Image.open(BytesIO(base64.b64decode(snap["arms"]["right"]["mosaicJpegB64"])))
         brain_img = Image.open(BytesIO(base64.b64decode(snap["brainTriViewJpegB64"])))
         print(f"D1_MOSAICS: left(depth=True)={left_img.size} right(depth=False)={right_img.size} brain={brain_img.size}", flush=True)
-        assert left_img.size == (768, 256), f"Expected 3-tile (768, 256) for left with depth, got {left_img.size}"
-        assert right_img.size == (512, 256), f"Expected 2-tile (512, 256) for right without depth, got {right_img.size}"
+        assert left_img.size == (768, 304), f"Expected 3-tile+HUD (768, 304) for left with depth, got {left_img.size}"
+        assert right_img.size == (512, 304), f"Expected 2-tile+HUD (512, 304) for right without depth, got {right_img.size}"
         assert brain_img.size == (1024, 256), f"Expected 4-tile (1024, 256) for brain triview+depth, got {brain_img.size}"
 
         print("D1_MANISKILL_PASS", flush=True)

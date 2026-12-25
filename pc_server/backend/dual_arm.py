@@ -11,8 +11,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from .calibration import CameraCalibration
 from .clock import SimulationClock
-from ..body.display import TINY_JPEG_B64, height_colormap_rgb
+from ..body.display import TINY_JPEG_B64, height_colormap_rgb, mosaic_jpeg_b64
 
 
 def _encode_jpeg_tiles(tiles: list[tuple[str, Any]], tile_size: int = 256) -> str:
@@ -626,17 +627,114 @@ class DualArmManiSkillBackend:
             "confidence": "high",
         }
 
+    def _cam_base_extrinsic(self, arm_id: str, cam_uid: str | None) -> tuple[tuple[float, ...], ...] | None:
+        """Compute 4x4 T_base_cam (OpenCV camera axes -> arm base frame, translation in cm)."""
+        if not cam_uid or not isinstance(self._last_obs, dict):
+            return None
+        sp = self._last_obs.get("sensor_param", {}).get(cam_uid)
+        if not isinstance(sp, dict) or "cam2world_gl" not in sp:
+            return None
+        try:
+            c2w = sp["cam2world_gl"]
+            c2w = c2w.cpu().numpy() if hasattr(c2w, "cpu") else self._np.asarray(c2w)
+            if c2w.ndim == 3:
+                c2w = c2w[0]
+            # Convert OpenGL camera (+x right, +y up, -z forward) to OpenCV (+x right, +y down, +z forward)
+            cv_to_gl = self._np.diag([1.0, -1.0, -1.0, 1.0])
+            c2w_cv = c2w @ cv_to_gl
+            desc = self.arm_descriptors[arm_id]
+            r_bw = self._np.array(desc.rot_base_world, dtype=self._np.float64)
+            t_wb_cm = self._np.array(desc.base_pos_cm, dtype=self._np.float64)
+            r_bc = r_bw @ c2w_cv[:3, :3]
+            t_wc_cm = c2w_cv[:3, 3] * 100.0
+            t_bc_cm = r_bw @ (t_wc_cm - t_wb_cm)
+            return (
+                (float(r_bc[0, 0]), float(r_bc[0, 1]), float(r_bc[0, 2]), float(t_bc_cm[0])),
+                (float(r_bc[1, 0]), float(r_bc[1, 1]), float(r_bc[1, 2]), float(t_bc_cm[1])),
+                (float(r_bc[2, 0]), float(r_bc[2, 1]), float(r_bc[2, 2]), float(t_bc_cm[2])),
+                (0.0, 0.0, 0.0, 1.0),
+            )
+        except Exception:
+            return None
+
+    def _build_arm_calibration(self, arm_id: str, cam_uid: str | None) -> CameraCalibration | None:
+        if not cam_uid or not isinstance(self._last_obs, dict):
+            return None
+        sp = self._last_obs.get("sensor_param", {}).get(cam_uid)
+        sd = self._last_obs.get("sensor_data", {}).get(cam_uid)
+        t_bc = self._cam_base_extrinsic(arm_id, cam_uid)
+        if not isinstance(sp, dict) or "intrinsic_cv" not in sp or t_bc is None:
+            return None
+        try:
+            K = sp["intrinsic_cv"]
+            K = K.cpu().numpy() if hasattr(K, "cpu") else self._np.asarray(K)
+            if K.ndim == 3:
+                K = K[0]
+            rgb = sd.get("rgb") if isinstance(sd, dict) else None
+            arr = (rgb.cpu().numpy() if hasattr(rgb, "cpu") else self._np.asarray(rgb)) if rgb is not None else None
+            if arr is not None and arr.ndim == 4:
+                arr = arr[0]
+            h, w = (int(arr.shape[0]), int(arr.shape[1])) if arr is not None else (256, 256)
+            return CameraCalibration(
+                fx=float(K[0, 0]),
+                fy=float(K[1, 1]),
+                cx=float(K[0, 2]),
+                cy=float(K[1, 2]),
+                width=w,
+                height=h,
+                T_base_cam=t_bc,
+                calibration_version=f"dual-{arm_id}-{cam_uid}",
+            )
+        except Exception:
+            return None
+
     def render_arm_mosaic_b64(self, arm_id: str, *, include_base_depth: bool = False) -> str:
         desc = self.arm_descriptors[arm_id]
         base_rgb = self._extract_camera_rgb("base_camera")
         wrist_rgb = self._extract_camera_rgb(desc.wrist_camera_uid)
-        tiles: list[tuple[str, Any]] = [
-            ("BASE", base_rgb),
-            (f"{arm_id.upper()} WRIST", wrist_rgb),
-        ]
+        tel = self.get_arm_telemetry(arm_id)
+        wrist_ext = self._cam_base_extrinsic(arm_id, desc.wrist_camera_uid)
+        base_ext = self._cam_base_extrinsic(arm_id, "base_camera")
+        wrist_cal = self._build_arm_calibration(arm_id, desc.wrist_camera_uid)
+
+        precomputed_height_tile = None
         if include_base_depth:
-            tiles.append(("BASE DEPTH Z", self._render_base_depth_rgb()))
-        return _encode_jpeg_tiles(tiles, tile_size=256)
+            depth_rgb = self._render_base_depth_rgb()
+            if depth_rgb is not None:
+                try:
+                    from PIL import Image
+
+                    precomputed_height_tile = Image.fromarray(depth_rgb, mode="RGB").resize((256, 256), Image.Resampling.BILINEAR)
+                except Exception:
+                    precomputed_height_tile = None
+
+        obs_stub = {
+            "cameraViews": {
+                "hand_camera": {"rgb": wrist_rgb},
+                "base_camera": {"rgb": base_rgb},
+            }
+        }
+        sensor_stub = {
+            "eePosCm": list(tel.tcp_base_cm),
+            "holdState": "HOLDING" if tel.grasped else "OPEN",
+            "tcpClearanceCm": max(0.0, round(tel.tcp_world_cm[2], 1)),
+        }
+        raw_stub = {
+            "imageSize": 256,
+            "calibration": wrist_cal,
+            "cameraExtrinsics": {
+                "hand_camera": wrist_ext,
+                "base_camera": base_ext,
+            },
+        }
+        return mosaic_jpeg_b64(
+            obs_stub,
+            sensor=sensor_stub,
+            raw_observation=raw_stub,
+            show_hud=True,
+            include_base_depth=include_base_depth,
+            precomputed_height_tile=precomputed_height_tile,
+        )
 
     def render_brain_triview_b64(self, *, include_base_depth: bool = False) -> str:
         base_rgb = self._extract_camera_rgb("base_camera")

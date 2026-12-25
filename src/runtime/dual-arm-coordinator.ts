@@ -259,6 +259,7 @@ export class DualArmCoordinator {
         const turn: CerebellumTurn = this.trace
           ? await this.trace.inferLayer('cerebellum', () => cerebellum.run(goalView, frame), {
               images: armState.mosaicJpegB64 ? 1 : 0,
+              armId,
             })
           : await cerebellum.run(goalView, frame)
         if (turn.observation) {

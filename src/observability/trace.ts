@@ -172,7 +172,7 @@ export class Trace {
   async inferLayer<T extends Stats>(
     layer: InferenceLayer,
     request: () => Promise<T>,
-    options: { images?: number } = {},
+    options: { images?: number; armId?: string } = {},
   ) {
     const start = this.elapsed()
     this.inferenceCalls++
@@ -181,7 +181,7 @@ export class Trace {
     let images = Math.max(0, options.images ?? 0)
     totals.calls++
     totals.images += images
-    this.event('inference_start', { layer, spanId })
+    this.event('inference_start', { layer, spanId, ...(options.armId && { armId: options.armId }) })
 
     let usageRecorded = false
     try {
