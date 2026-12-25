@@ -19,6 +19,7 @@ from .config.motion import (
     GRIP_CONTROL_BUDGET, GRIP_STABLE_SAMPLES, GRIP_SETTLE_CM,
     PD_ACTION_POS_SCALE_CM,
     PD_ACTION_ROT_SCALE_RAD,
+    PD_GENTLE_TOUCH_GAIN,
     PD_LOW_DESCENT_GAIN,
     PD_LOW_DESCENT_Z_CM,
     PD_POS_GAIN,
@@ -1685,12 +1686,18 @@ class ManiSkillBackend:
     ) -> Any:
         # pd_ee_delta_pose with stiffness=1000/damping=100 at 20Hz tracks ~35-45% of a single-step delta;
         # apply a bounded proportional gain so each control step tracks the commanded waypoint cleanly,
-        # while keeping downward (-Z) motion near the tabletop gentle to avoid impact force spikes.
-        pos_gain = PD_POS_GAIN
+        # while keeping gentle tactile-probe / low downward (-Z) motion compliant to avoid impact spikes.
+        gentle = bool(getattr(self, "_gentle_touch_active", False))
+        pos_gain = PD_GENTLE_TOUCH_GAIN if gentle else PD_POS_GAIN
         rot_gain = PD_ROT_GAIN
         pos = []
         for axis, value in enumerate(delta_cm):
-            gain = PD_LOW_DESCENT_GAIN if (axis == 2 and float(value) < 0.0 and self.ee_pos_cm[2] < PD_LOW_DESCENT_Z_CM) else pos_gain
+            if gentle:
+                gain = PD_LOW_DESCENT_GAIN if (axis == 2 and float(value) < 0.0) else PD_GENTLE_TOUCH_GAIN
+            elif axis == 2 and float(value) < 0.0 and self.ee_pos_cm[2] < PD_LOW_DESCENT_Z_CM:
+                gain = PD_LOW_DESCENT_GAIN
+            else:
+                gain = pos_gain
             pos.append(max(-1.0, min(1.0, (float(value) / PD_ACTION_POS_SCALE_CM) * gain)))
         # ManiSkill PDEEPoseController root_aligned_body_rotation applies the inverse sign on delta_rot
         # relative to right-handed base-frame RPY; negate base-frame axis-angle delta so +yaw increases yaw.
@@ -1802,19 +1809,29 @@ class ManiSkillBackend:
         delta_cm: tuple[float, float, float],
         gripper: float,
         rpy_delta_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        *,
+        gentle: bool = False,
     ) -> bool:
         if not self.clock.step_control():
             return False
-        return self._env_step_action(delta_cm, gripper, rpy_delta_deg)
+        return self._env_step_action(delta_cm, gripper, rpy_delta_deg, gentle=gentle)
 
     def _env_step_action(
         self,
         delta_cm: tuple[float, float, float],
         gripper: float,
         rpy_delta_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        *,
+        gentle: bool = False,
     ) -> bool:
         old_position = self.ee_pos_cm
-        self._last_obs, _reward, terminated, truncated, self._last_info = self.env.step(self._make_action(delta_cm, gripper, rpy_delta_deg))
+        prev_gentle = bool(getattr(self, "_gentle_touch_active", False))
+        self._gentle_touch_active = bool(gentle)
+        try:
+            action = self._make_action(delta_cm, gripper, rpy_delta_deg)
+        finally:
+            self._gentle_touch_active = prev_gentle
+        self._last_obs, _reward, terminated, truncated, self._last_info = self.env.step(action)
         self._refresh_robot_state()
         self.ee_vel_cm_s = tuple((self.ee_pos_cm[index] - old_position[index]) * self.clock.control_hz for index in range(3))
         if terminated or truncated:
@@ -1849,7 +1866,7 @@ class ManiSkillBackend:
         if isinstance(target_rpy, (tuple, list)) and len(target_rpy) >= 3:
             desired = (float(target_rpy[0]), float(target_rpy[1]), float(target_rpy[2]))
             rpy_delta = self._base_rot_delta_deg(self.ee_rpy_deg, desired)
-        advanced = self._step_action(delta, gripper, rpy_delta)
+        advanced = self._step_action(delta, gripper, rpy_delta, gentle=bool(control.get("gentleTouch", False)))
         return advanced
 
     def rotate_tcp(self, yaw_delta_deg: float, control: dict[str, Any] | None = None) -> bool:

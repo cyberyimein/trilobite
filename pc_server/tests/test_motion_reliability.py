@@ -82,6 +82,76 @@ class MotionReliability(unittest.TestCase):
         with self.assertRaises(MotionError):
             self.m.execute("orient", [-175.0, 90.0, 94.0], b, ReflexEngine())
 
+    def test_omnidirectional_directional_touch_stop_and_retreat(self):
+        b = self.b
+        r = ReflexEngine()
+        r.apply_goal_constraints({"touchStopN": 2.5, "speedScale": 0.3})
+        b.ee_pos_cm = (0.0, 0.0, 10.0)
+        orig_move = b.move_tcp
+
+        # Virtual wall at y = +2.0 cm pushing back with -Y reaction force = -3.2 N
+        def wall_move(target, control=None):
+            ok = orig_move(target, control)
+            if b.ee_pos_cm[1] >= 1.9:
+                b.contact_force_n = 3.2
+                b.contact_force_vector_n = (0.0, -3.2, 0.0)
+            else:
+                b.contact_force_n = 0.0
+                b.contact_force_vector_n = (0.0, 0.0, 0.0)
+            return ok
+
+        b.move_tcp = wall_move  # type: ignore[method-assign]
+
+        # 1. Push +Y into wall -> soft CONTACT_STOP without locking reflex!
+        res = self.m.execute("move_delta", [0.0, 5.0, 0.0], b, r)
+        self.assertEqual(res["note"], "CONTACT_STOP")
+        self.assertFalse(r.locked)
+        self.assertLess(b.ee_pos_cm[1], 2.6)
+        self.assertGreaterEqual(b.ee_pos_cm[1], 1.9)
+        self.assertEqual(self.m.last_feedback.get("contactStopDir"), "left")
+        self.assertAlmostEqual(self.m.last_feedback.get("contactStopOpposingN"), 3.2, places=1)
+
+        # 2. Pushing further +Y into the same wall immediately returns CONTACT_STOP with ~0 travel
+        y_stuck = b.ee_pos_cm[1]
+        res_again = self.m.execute("move_delta", [0.0, 2.0, 0.0], b, r)
+        self.assertEqual(res_again["note"], "CONTACT_STOP")
+        self.assertAlmostEqual(b.ee_pos_cm[1], y_stuck, places=3)
+        self.assertFalse(r.locked)
+
+        # 3. Orthogonal slide along +Z (parallel to wall) is NOT blocked by -Y normal force!
+        res_slide = self.m.execute("move_delta", [0.0, 0.0, 1.5], b, r)
+        self.assertEqual(res_slide["note"], "COMPLETED")
+        self.assertAlmostEqual(b.ee_pos_cm[2], 11.5, places=2)
+
+        # 4. Retreating -Y away from wall is allowed cleanly and clears contact!
+        res_back = self.m.execute("move_delta", [0.0, -1.5, 0.0], b, r)
+        self.assertEqual(res_back["note"], "COMPLETED")
+        self.assertLess(b.ee_pos_cm[1], 1.5)
+        self.assertEqual(b.contact_force_n, 0.0)
+
+    def test_lifting_off_tabletop_is_not_blocked_by_bottom_contact(self):
+        b = self.b
+        r = ReflexEngine()
+        r.apply_goal_constraints({"touchStopN": 2.0})
+        b.ee_pos_cm = (0.0, 0.0, 3.0)
+        # Tabletop pushes UP (+Z) with 3.5 N while robot holds object resting on table
+        b.contact_force_n = 3.5
+        b.contact_force_vector_n = (0.0, 0.0, 3.5)
+        orig_move = b.move_tcp
+
+        def lift_move(target, control=None):
+            ok = orig_move(target, control)
+            if b.ee_pos_cm[2] > 3.2:
+                b.contact_force_n = 0.0
+                b.contact_force_vector_n = (0.0, 0.0, 0.0)
+            return ok
+
+        b.move_tcp = lift_move  # type: ignore[method-assign]
+        # Lifting +Z moves AWAY from bottom contact -> must complete freely!
+        res = self.m.execute("move_delta", [0.0, 0.0, 4.0], b, r)
+        self.assertEqual(res["note"], "COMPLETED")
+        self.assertAlmostEqual(b.ee_pos_cm[2], 7.0, places=2)
+
     def test_failed_receipt_preserves_actual_rotational_drift(self):
         e = ActionExecutor(self.b)
         ep = e.reset("test")["episodeId"]

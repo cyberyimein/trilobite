@@ -24,8 +24,11 @@ from .config.motion import (
     POSITION_SETTLE_TOL_CM,
     ROTATION_REACHED_TOL_DEG,
     ROTATION_SETTLE_TOL_DEG,
+    TOUCH_GUARD_LOW_SPEED_SCALE,
+    TOUCH_GUARD_MAX_STEP_CM,
     VELOCITY_SETTLE_TOL_CM_S,
 )
+from .contact import contact_direction_from_vector, opposing_contact_force_n
 from .config.perception import (
     DEPTH_HIGH_MAX_SPREAD_CM,
     DEPTH_HIGH_MIN_NEIGHBORS,
@@ -573,23 +576,52 @@ class MotionController:
                 grasp = {}
             self.last_path_check = path_check(grasp, delta[2], bounded_delta[2])
 
-        if operation == "descend":
-            # Check the current reading before commanding any further travel.
-            force = getattr(backend, "contact_force_n", None)
-            if force is not None and force >= reflex.force_stop_n:
-                reflex.collision_estop(force)
+        directional_touch_ops = {"descend", "move_delta", "move_ee", "move_to", "align_pixel"}
+        is_seating_micro_shift = bool(control_metadata and control_metadata.get("jawAxisMicroShiftCm") is not None)
+        touch_guard_enabled = (operation in directional_touch_ops) and not is_seating_micro_shift
+        effective_touch_threshold = threshold if operation == "descend" else reflex.touch_stop_n
+
+        def check_directional_touch_stop() -> float | None:
+            if not touch_guard_enabled:
+                return None
+            force_now = getattr(backend, "contact_force_n", None)
+            if force_now is None:
+                return None
+            force_val = float(force_now)
+            if force_val >= reflex.force_stop_n:
+                reflex.collision_estop(force_val)
                 raise MotionError("COLLISION_ESTOP")
-            if force is not None and reflex.touch_stop("descend", force, threshold_n=threshold):
-                return {
-                    "note": "CONTACT_STOP",
-                    "deltaCm": measured_delta(),
-                    "_effectiveTouchStopN": float(threshold),
-                }
+            vec = getattr(backend, "contact_force_vector_n", None)
+            if operation == "descend":
+                opposing = opposing_contact_force_n((0.0, 0.0, -1.0), force_val, vec)
+            else:
+                opposing = opposing_contact_force_n(bounded_delta, force_val, vec)
+            if opposing >= effective_touch_threshold:
+                return opposing
+            return None
+
+        pre_opposing = check_directional_touch_stop()
+        if pre_opposing is not None and reflex.touch_stop(operation, pre_opposing, threshold_n=effective_touch_threshold):
+            feedback["contactStopOpposingN"] = round(pre_opposing, 2)
+            feedback["contactStopDir"] = contact_direction_from_vector(getattr(backend, "contact_force_vector_n", None))
+            return {
+                "note": "CONTACT_STOP",
+                "deltaCm": measured_delta(),
+                "_effectiveTouchStopN": float(effective_touch_threshold),
+            }
 
         final_position = current
         steps = max(1, math.ceil(1.0 / motion_speed))
+        settle_step_cap: float | None = None
         if operation == "descend":
+            settle_step_cap = DESCEND_MAX_STEP_CM
             steps = max(steps, math.ceil(abs(bounded_delta[2]) / DESCEND_MAX_STEP_CM))
+        elif touch_guard_enabled and distance > 1e-6 and motion_speed <= TOUCH_GUARD_LOW_SPEED_SCALE:
+            # Fine-step slow tactile-probe moves (speed <= 0.2) so compliant directional
+            # CONTACT_STOP triggers cleanly below the 15N COLLISION_ESTOP ceiling without
+            # burning control-step budget on fast open-air transport moves.
+            settle_step_cap = TOUCH_GUARD_MAX_STEP_CM
+            steps = max(steps, math.ceil(distance / TOUCH_GUARD_MAX_STEP_CM))
         if reflex.keep_level:
             steps = max(LEVEL_RAMP_STEPS, steps)
         if reflex.keep_level:
@@ -604,10 +636,16 @@ class MotionController:
         for index in range(steps):
             completed_fraction = 1.0 if index == steps - 1 else (completed_fraction + ramp[index] / ramp_total)
             intermediate = tuple(current[axis] + (target[axis] - current[axis]) * completed_fraction for axis in range(3))
+            if settle_step_cap is not None:
+                rem = math.dist(final_position, intermediate)
+                if rem > settle_step_cap:
+                    ratio = settle_step_cap / rem
+                    intermediate = tuple(final_position[axis] + (intermediate[axis] - final_position[axis]) * ratio for axis in range(3))
             trajectory: dict[str, Any] = {
                 "armTargetCm": intermediate,
                 "speedScale": motion_speed * ramp[index] if reflex.keep_level else motion_speed,
                 "trajectoryVelocityScale": ramp[index],
+                **({"gentleTouch": True} if settle_step_cap is not None else {}),
             }
             if reflex.keep_level:
                 trajectory["rpyDeg"] = reflex.correct_level_orientation(tuple(float(value) for value in backend.ee_rpy_deg))
@@ -621,29 +659,34 @@ class MotionController:
                 waypoint=intermediate, orientation=control.get("rpyDeg"),
                 allow_sealed_completion=index == steps - 1,
                 completion_on_seal=(
-                    (lambda _position, force: force >= threshold)
+                    (lambda _position, force: force >= effective_touch_threshold)
                     if operation == "descend"
                     else None
                 ),
             )
+            update_hold_state()
+            step_opposing = check_directional_touch_stop()
+            if step_opposing is not None:
+                reflex.touch_stop(operation, step_opposing, threshold_n=effective_touch_threshold)
+                feedback["contactStopOpposingN"] = round(step_opposing, 2)
+                feedback["contactStopDir"] = contact_direction_from_vector(getattr(backend, "contact_force_vector_n", None))
+                note = "CONTACT_STOP"
+                contact_stopped = True
+                break
             step_cmd_cm = math.dist(step_start_pos, intermediate)
             step_act_cm = step_cmd_cm - math.dist(intermediate, final_position)
             reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)
             if reflex.locked:
                 raise MotionError(reflex.lock_reason or "HARD_STALL")
-            update_hold_state()
-            force_value = getattr(backend, "contact_force_n", 0.0)
-            contact_force = 0.0 if force_value is None else float(force_value)
-            if operation == "descend" and contact_force >= threshold:
-                reflex.touch_stop("descend", backend.contact_force_n, threshold_n=threshold)
-                note = "CONTACT_STOP"
-                contact_stopped = True
-                break
         # Closed-loop settling tail: if a real PD backend lags behind the nominal target or
         # still carries momentum, spend a bounded number of settling steps to converge cleanly
         # and damp residual velocity (zero extra steps on ideal/mock backends).
         if not contact_stopped and not backend.clock.sealed and math.dist(final_position, target) > settle_tol:
-            for _ in range(MAX_TRANSLATION_SETTLE_STEPS):
+            max_settle = MAX_TRANSLATION_SETTLE_STEPS
+            if settle_step_cap is not None:
+                # 20Hz PD with gentle touch gain (~0.6) advances ~20% of settle_step_cap per step.
+                max_settle = max(max_settle, math.ceil(math.dist(final_position, target) / (settle_step_cap * 0.15)) + 6)
+            for _ in range(max_settle):
                 if backend.clock.sealed:
                     break
                 pos_err = math.dist(final_position, target)
@@ -651,7 +694,15 @@ class MotionController:
                 vel_mag = math.sqrt(sum(float(v) * float(v) for v in vel)) if isinstance(vel, (tuple, list)) and len(vel) >= 3 else 0.0
                 if pos_err <= settle_tol and vel_mag <= VELOCITY_SETTLE_TOL_CM_S:
                     break
-                settle_traj: dict[str, Any] = {"armTargetCm": target, "speedScale": motion_speed}
+                settle_waypoint = target
+                if settle_step_cap is not None and pos_err > settle_step_cap:
+                    ratio = settle_step_cap / pos_err
+                    settle_waypoint = tuple(final_position[axis] + (target[axis] - final_position[axis]) * ratio for axis in range(3))
+                settle_traj: dict[str, Any] = {
+                    "armTargetCm": settle_waypoint,
+                    "speedScale": motion_speed,
+                    **({"gentleTouch": True} if settle_step_cap is not None else {}),
+                }
                 if reflex.keep_level:
                     settle_traj["rpyDeg"] = reflex.correct_level_orientation(tuple(float(value) for value in backend.ee_rpy_deg))
                     settle_traj["keepLevel"] = True
@@ -660,22 +711,23 @@ class MotionController:
                 settle_control = reflex.compose_control(settle_traj)
                 step_start_pos = tuple(float(value) for value in backend.ee_pos_cm)
                 final_position = run_step(
-                    lambda target=target, settle_control=settle_control: backend.move_tcp(target, settle_control),
-                    waypoint=target, orientation=settle_control.get("rpyDeg"), allow_sealed_completion=True,
+                    lambda settle_waypoint=settle_waypoint, settle_control=settle_control: backend.move_tcp(settle_waypoint, settle_control),
+                    waypoint=settle_waypoint, orientation=settle_control.get("rpyDeg"), allow_sealed_completion=True,
                 )
-                step_cmd_cm = math.dist(step_start_pos, target)
-                step_act_cm = step_cmd_cm - math.dist(target, final_position)
-                reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)
-                if reflex.locked:
-                    raise MotionError(reflex.lock_reason or "HARD_STALL")
                 update_hold_state()
-                force_value = getattr(backend, "contact_force_n", 0.0)
-                contact_force = 0.0 if force_value is None else float(force_value)
-                if operation == "descend" and contact_force >= threshold:
-                    reflex.touch_stop("descend", backend.contact_force_n, threshold_n=threshold)
+                settle_opposing = check_directional_touch_stop()
+                if settle_opposing is not None:
+                    reflex.touch_stop(operation, settle_opposing, threshold_n=effective_touch_threshold)
+                    feedback["contactStopOpposingN"] = round(settle_opposing, 2)
+                    feedback["contactStopDir"] = contact_direction_from_vector(getattr(backend, "contact_force_vector_n", None))
                     note = "CONTACT_STOP"
                     contact_stopped = True
                     break
+                step_cmd_cm = math.dist(step_start_pos, settle_waypoint)
+                step_act_cm = step_cmd_cm - math.dist(settle_waypoint, final_position)
+                reflex.observe_motion(step_cmd_cm, step_act_cm, backend.clock.simulation_time_ms)
+                if reflex.locked:
+                    raise MotionError(reflex.lock_reason or "HARD_STALL")
         maintain_grip_after_motion()
         # If home was requested on a backend with a reference home_rpy_deg, unwind wrist yaw
         # toward home_rpy_deg so joint7 limit lockouts are cleared cleanly.
@@ -708,8 +760,8 @@ class MotionController:
             "deltaCm": measured_delta(),
             "_completedAtSeal": bool(backend.clock.sealed),
         }
-        if operation == "descend":
-            output["_effectiveTouchStopN"] = float(threshold)
+        if operation == "descend" or contact_stopped:
+            output["_effectiveTouchStopN"] = float(effective_touch_threshold)
         if measurement_payload is not None and getattr(backend, "observation_mode", None) != "vision":
             output["measurement"] = measurement_payload
         return output

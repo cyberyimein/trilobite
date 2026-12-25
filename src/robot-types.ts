@@ -143,6 +143,8 @@ export type MotionFeedback = {
   requestedRpyDeltaDeg?: Vec3
   remainingCm?: number
   remainingDeg?: Vec3
+  contactStopOpposingN?: number
+  contactStopDir?: string
   joint?: {
     joint?: number
     side?: 'lower' | 'upper'

@@ -5,7 +5,11 @@ from __future__ import annotations
 # Step & workspace limits (cm)
 DEFAULT_MAX_STEP_CM: float = 8.0
 HARD_MAX_STEP_CM: float = 10.0
-DESCEND_MAX_STEP_CM: float = 0.5
+# Calibrated against ManiSkill3 20Hz PD rigid-contact stiffness so first-contact force stays
+# cleanly below DEFAULT_FORCE_STOP_N (15 N) and triggers compliant CONTACT_STOP without locking.
+DESCEND_MAX_STEP_CM: float = 0.3
+TOUCH_GUARD_MAX_STEP_CM: float = 0.3
+TOUCH_GUARD_LOW_SPEED_SCALE: float = 0.2
 HOME_TARGET_CM: tuple[float, float, float] = (0.0, 0.0, 20.0)
 
 # Translation settling & completion tolerances
@@ -27,7 +31,10 @@ PD_ACTION_ROT_SCALE_RAD: float = 0.1
 PD_POS_GAIN: float = 2.8
 PD_ROT_GAIN: float = 2.6
 PD_LOW_DESCENT_Z_CM: float = 7.0
-PD_LOW_DESCENT_GAIN: float = 1.0
+PD_LOW_DESCENT_GAIN: float = 0.6
+# Soft proportional gain used during gentle tactile-probe moves (horizontal / +Z) so first
+# rigid-wall contact stays cleanly in the 2.5-8 N CONTACT_STOP band without spiking past 15 N.
+PD_GENTLE_TOUCH_GAIN: float = 1.0
 
 # Relative error ceiling for commands smaller than absolute tolerances.
 # Initial simulation policy: require at least 75% of requested progress.

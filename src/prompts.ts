@@ -43,8 +43,8 @@ const SHARED_OPCODE_REFERENCE = `Executable L1 Robot Opcodes (one per line, exac
 measure_pixel <wrist|base> <u> <v> <sidePx> # Read-only square region, integer side ${REGION_MIN_SIDE_PX}..${REGION_MAX_SIDE_PX}. Use near edges or if a point lands on the wrong surface.
 align_pixel [wrist|base] <u> <v>       # Pixel (0..255, default wrist); horizontal alignment in base frame using that camera's RGB-D depth, also returns measured surfaceZCm
 measure_pixel [wrist|base] <u> <v>     # Read-only 3D depth query (default wrist, u,v in 0..255); returns (camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence) with 0 motion steps
-move_delta <dx> <dy> <dz> [speed]      # Base-frame relative move in cm (+X forward, +Y left, +Z up), clamped to goal maxStepCm
-move_ee <dx> <dy> <dz> [speed]         # End-effector tool-frame relative move in cm
+move_delta <dx> <dy> <dz> [speed]      # Base-frame relative move in cm (+X forward, +Y left, +Z up), clamped to goal maxStepCm; stops compliantly with CONTACT_STOP (no lock) on gentle opposing contact
+move_ee <dx> <dy> <dz> [speed]         # End-effector tool-frame relative move in cm (same directional CONTACT_STOP)
 move_to <x> <y> <z> [speed]            # Base-frame absolute move in cm within workspace geofence
 rotate <dyaw>                          # Wrist yaw delta in degrees (-180..180); rotates gripper jaw closing axis
 orient <roll> <pitch> <yaw>            # Target tool orientation in degrees

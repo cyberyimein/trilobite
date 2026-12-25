@@ -336,6 +336,10 @@ export class RuaAgent {
           void this.fail(receipt.note)
           return
         }
+        if (receipt.status === 'COMPLETED' && action.op !== 'measure_pixel') {
+          this.consecutiveExplores = 0
+          this.exploreSoftWarningPending = false
+        }
         if (receipt.status === 'COMPLETED' && receipt.measurement && this.perception.mode !== 'vision') {
           this.recentMeasurements.push(receipt.measurement)
           if (this.recentMeasurements.length > 6) this.recentMeasurements.shift()
@@ -636,8 +640,9 @@ export class RuaAgent {
       await this.runExploreSession(turn.plan.explore_objective ?? turn.plan.diagnosis, context)
       return
     }
-    this.consecutiveExplores = 0
-    this.exploreSoftWarningPending = false
+    if (turn.plan.goals.some((goal) => goal.kind !== 'INSPECT')) {
+      this.exploreSoftWarningPending = false
+    }
     if (turn.plan.queue_op === 'TASK_DONE') {
       const terminal = this.beginTerminal('task_done')
       if (!terminal.claimed) {

@@ -615,8 +615,8 @@ class ReflexEngine:
 
     def touch_stop(self, operation: str, contact_force_n: float, threshold_n: float | None = None) -> bool:
         threshold = self.touch_stop_n if threshold_n is None else min(self.touch_stop_n, float(threshold_n))
-        if operation == "descend" and contact_force_n >= threshold:
-            self._emit("CONTACT_STOP")
+        if operation in {"descend", "move_delta", "move_ee", "move_to", "align_pixel"} and contact_force_n >= threshold:
+            self._emit("CONTACT_STOP", operation=operation, opposingForceN=round(float(contact_force_n), 2))
             return True
         return False
 
