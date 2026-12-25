@@ -26,7 +26,6 @@ from ..config.motion import (
     ROTATION_REACHED_TOL_DEG,
     ROTATION_SETTLE_TOL_DEG,
     SETTLE_STATIC_PROGRESS_TOL_CM,
-    TOUCH_GUARD_HOLD_SPEED_SCALE,
     TOUCH_GUARD_LOW_SPEED_SCALE,
     TOUCH_GUARD_MAX_STEP_CM,
     VELOCITY_SETTLE_TOL_CM_S,
@@ -622,20 +621,10 @@ class MotionController:
         if operation == "descend":
             settle_step_cap = DESCEND_MAX_STEP_CM
             steps = max(steps, math.ceil(abs(bounded_delta[2]) / DESCEND_MAX_STEP_CM))
-        elif touch_guard_enabled and distance > 1e-6 and (
-            motion_speed <= TOUCH_GUARD_LOW_SPEED_SCALE
-            or (
-                motion_speed <= TOUCH_GUARD_HOLD_SPEED_SCALE
-                and reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
-            )
-            or (
-                motion_speed < TOUCH_GUARD_HOLD_SPEED_SCALE
-                and getattr(backend, "backend_name", "") == "maniskill"
-            )
-        ):
-            # Fine-step tactile-probe (<=0.2) and controlled holding/ManiSkill approach moves (<=0.5)
-            # so compliant directional CONTACT_STOP triggers cleanly below the 15N COLLISION_ESTOP
-            # ceiling without burning control-step budget on fast open-air transport moves.
+        elif touch_guard_enabled and distance > 1e-6 and motion_speed <= TOUCH_GUARD_LOW_SPEED_SCALE:
+            # Fine-step tactile-probe mode is strictly opt-in via explicit low speed (<= 0.2)
+            # so normal open-air and transport moves (speed > 0.2) stay fast and do not burn
+            # control-step budget.
             settle_step_cap = TOUCH_GUARD_MAX_STEP_CM
             steps = max(steps, math.ceil(distance / TOUCH_GUARD_MAX_STEP_CM))
         if reflex.keep_level:

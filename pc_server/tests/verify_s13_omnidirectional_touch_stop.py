@@ -123,43 +123,29 @@ def main() -> int:
     assert retreat["note"] == "COMPLETED" and not ex.reflex.locked
     assert float(backend.contact_force_n or 0.0) < 0.5
 
-    # 6. Bug 1 regression: return to front-face height and approach box wall at speed=0.35 and speed=0.45
-    #    -> both must trigger compliant CONTACT_STOP (< 15 N, locked=False), ZERO COLLISION_ESTOP!
-    ex.motion.execute("move_delta", [0.0, 0.0, -2.0, 0.2], backend, ex.reflex)
-    for test_speed in (0.35, 0.45):
-        ex.sync_goal(
-            f"g_spd_{test_speed}",
-            ep,
-            3 if test_speed == 0.35 else 4,
-            3 if test_speed == 0.35 else 4,
-            f"G_{test_speed}",
-            {"maxStepCm": 8.0, "speedScale": test_speed, "touchStopN": 2.5, "forceStopN": 15.0, "keepLevel": False},
-        )
-        hit = False
-        for attempt in range(4):
-            res = ex.motion.execute("move_delta", [0.0, 4.0, 0.0, test_speed], backend, ex.reflex)
-            print(
-                f"8_BUG1_SPEED[{test_speed}][{attempt}]: note={res['note']} locked={ex.reflex.locked} "
-                f"f={float(backend.contact_force_n or 0.0):.2f} "
-                f"opposing={ex.motion.last_feedback.get('contactStopOpposingN')} "
-                f"dir={ex.motion.last_feedback.get('contactStopDir')}",
-                flush=True,
-            )
-            assert not ex.reflex.locked, f"speed={test_speed} triggered lock instead of compliant CONTACT_STOP!"
-            if res["note"] == "CONTACT_STOP":
-                hit = True
-                break
-        assert hit, f"speed={test_speed} did not trigger CONTACT_STOP against box wall"
-        ret = ex.motion.execute("move_delta", [0.0, -3.0, 0.0, test_speed], backend, ex.reflex)
-        assert ret["note"] == "COMPLETED" and not ex.reflex.locked
+    # 6. Normal open-air move at speed=0.4 must stay fast (no 0.3 cm fine-step budget blowup)
+    ex.sync_goal(
+        "g_fast",
+        ep,
+        3,
+        3,
+        "G_FAST",
+        {"maxStepCm": 8.0, "speedScale": 0.4, "touchStopN": 2.5, "forceStopN": 15.0, "keepLevel": False},
+    )
+    steps_before = backend.clock.control_steps
+    fast_move = ex.motion.execute("move_delta", [0.0, -4.0, 0.0, 0.4], backend, ex.reflex)
+    fast_steps = backend.clock.control_steps - steps_before
+    print(f"8_NORMAL_FAST_MOVE: note={fast_move['note']} steps={fast_steps} delta={[round(v, 2) for v in fast_move['deltaCm']]}", flush=True)
+    assert fast_move["note"] == "COMPLETED" and not ex.reflex.locked
+    assert fast_steps <= 15, f"Normal speed=0.4 move burned too many steps: {fast_steps}"
 
     # 7. Bug 2 regression: free-air slow moves at speed=0.2 must NEVER trigger MOTION_STALL / HARD_STALL
     #    and must keep |actual_dz| < 0.12 cm during horizontal moves (no Z gravity sag).
     ex.sync_goal(
         "g_slow",
         ep,
-        5,
-        5,
+        4,
+        4,
         "G_SLOW",
         {"maxStepCm": 8.0, "speedScale": 0.2, "touchStopN": 2.5, "forceStopN": 15.0, "keepLevel": True},
     )

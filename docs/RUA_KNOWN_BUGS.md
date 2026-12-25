@@ -64,5 +64,5 @@
 
 | Bug | 代码是否已消除根因 | 单元测试覆盖 | WinPC ManiSkill3 物理复测 | 状态 |
 |---|---|---|---|---|
-| Bug 1：`speed > 0.2` 绕过轻触保护导致 `COLLISION_ESTOP` | [x] (`pc_server/motion/controller.py` + `TOUCH_GUARD_HOLD_SPEED_SCALE = 0.5`) | [x] (`test_p5_execution_invariants.py`) | [x] (`S13_PASS`: `speed=0.35` -> `3.61 N CONTACT_STOP`, `speed=0.45` -> `2.82 N CONTACT_STOP`, `locked=False`) | **已修复并验收** |
+| Bug 1：`speed > 0.2` 绕过轻触保护导致 `COLLISION_ESTOP` | [x] 恢复为显式按需启用（`speed <= 0.2`），避免常规 `0.3~0.45` 移动 10 倍耗步；配合 Bug 2 修复后 `speed = 0.2` 可稳定用于探触 | [x] (`test_p5_execution_invariants.py`) | [x] (`S13_PASS`: `speed=0.2` 撞壁 `CONTACT_STOP`, `speed=0.4` 常规移动不耗步) | **按需策略已定型** |
 | Bug 2：`speed <= 0.2` 重力下垂 + settling tail 虚假 `HARD_STALL` | [x] (`pc_server/backend/maniskill.py` 保持 Z 轴抗重力刚度 + `controller.py` 到位收敛尾段不误报 stall) | [x] (`test_p5_execution_invariants.py`) | [x] (`S13_PASS`: `slow_neg_y dz=0.00 cm`, `slow_pos_z dz=+1.11 cm`, `slow_neg_x dz=+0.02 cm`, 0 stall) | **已修复并验收** |

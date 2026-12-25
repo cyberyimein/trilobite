@@ -10,9 +10,6 @@ HARD_MAX_STEP_CM: float = 10.0
 DESCEND_MAX_STEP_CM: float = 0.3
 TOUCH_GUARD_MAX_STEP_CM: float = 0.3
 TOUCH_GUARD_LOW_SPEED_SCALE: float = 0.2
-# Controlled approach / holding speed ceiling that also engages 0.3 cm fine-step compliant
-# touch protection when HOLDING an object or running on the real ManiSkill3 PD backend.
-TOUCH_GUARD_HOLD_SPEED_SCALE: float = 0.5
 HOME_TARGET_CM: tuple[float, float, float] = (0.0, 0.0, 20.0)
 
 # Translation settling & completion tolerances

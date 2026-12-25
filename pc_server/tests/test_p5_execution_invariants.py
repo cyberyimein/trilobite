@@ -192,9 +192,9 @@ class P5ExecutionInvariantsTests(unittest.TestCase):
         self.assertEqual(backend.clock.physics_steps, steps_before)
         self.assertEqual(len(executor.actions), actions_before)
 
-    def test_fine_step_touch_guard_covers_holding_approach_speeds_up_to_0_5(self) -> None:
-        """Bug 1 regression: HOLDING moves at speed=0.2/0.35/0.45/0.5 must use fine 0.3 cm steps + gentleTouch."""
-        for speed in (0.2, 0.35, 0.45, 0.5):
+    def test_fine_step_touch_guard_is_strictly_opt_in_at_low_speed(self) -> None:
+        """Fine 0.3 cm gentleTouch stepping activates only when explicitly opted in (speed <= 0.2)."""
+        for speed, expect_fine in ((0.15, True), (0.2, True), (0.35, False), (0.45, False)):
             backend = MockSimBackend()
             controller = MotionController()
             reflex = ReflexEngine()
@@ -211,8 +211,12 @@ class P5ExecutionInvariantsTests(unittest.TestCase):
             backend.move_tcp = spy_move  # type: ignore[method-assign]
             res = controller.execute("move_delta", [0.0, 2.0, 0.0, speed], backend, reflex)
             self.assertEqual(res["note"], "COMPLETED")
-            self.assertGreaterEqual(len(recorded_controls), 7, f"speed={speed} must use <=0.3cm fine steps")
-            self.assertTrue(all(c.get("gentleTouch") is True for c in recorded_controls))
+            if expect_fine:
+                self.assertGreaterEqual(len(recorded_controls), 7, f"speed={speed} must use <=0.3cm fine steps")
+                self.assertTrue(all(c.get("gentleTouch") is True for c in recorded_controls))
+            else:
+                self.assertLessEqual(len(recorded_controls), 4, f"speed={speed} must stay fast without fine-step blowup")
+                self.assertTrue(all(not c.get("gentleTouch") for c in recorded_controls))
 
     def test_settling_tail_static_gravity_sag_within_reached_tol_never_false_hard_stalls(self) -> None:
         """Bug 2 regression: static 0.20 cm Z sag within reached_tol (0.35 cm) must complete without HARD_STALL."""

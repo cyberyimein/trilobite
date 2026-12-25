@@ -23,9 +23,8 @@ This directory defines the cross-end (Mac TypeScript Agent ↔ WinPC Python Exec
 | `BODY_RGBD_ELONGATED_BONUS` | PC (`pc_server/config/perception.py`) | `8.0` | score points | Ranking bonus for elongated PCA component |
 | `BODY_RGBD_SAMPLE_SCORE_CAP` | PC (`pc_server/config/perception.py`) | `5.0` | score points | Upper cap on `n / BODY_RGBD_SAMPLE_SCORE_DIVISOR` |
 | `BODY_RGBD_SAMPLE_SCORE_DIVISOR` | PC (`pc_server/config/perception.py`) | `40.0` | points / unit | Divisor for component sample count score |
-| `TOUCH_GUARD_LOW_SPEED_SCALE` | PC (`pc_server/config/motion.py`) | `0.2` | dimensionless `[0.05, 1.0]` | Non-strict `<= 0.2` enables fine-step tactile-probe mode |
+| `TOUCH_GUARD_LOW_SPEED_SCALE` | PC (`pc_server/config/motion.py`) | `0.2` | dimensionless `[0.05, 1.0]` | Non-strict `<= 0.2` explicitly opts into `0.3 cm` fine-step tactile-probe mode |
 | `SETTLE_STATIC_PROGRESS_TOL_CM` | PC (`pc_server/config/motion.py`) | `0.02` | cm (`> 0`) | Strict `< 0.02` per-step displacement floor for static-equilibrium settling |
-| `TOUCH_GUARD_HOLD_SPEED_SCALE` | PC (`pc_server/config/motion.py`) | `0.5` | dimensionless `[0.05, 1.0]` | Non-strict `<= 0.5` enables fine-step compliant touch protection when `HOLDING` or on real ManiSkill3 PD backend |
 | `DEFAULT_TOUCH_STOP_N` | PC (`pc_server/config/safety.py`) | `2.5` | N (`> 0`) | Opposing contact force `>= threshold` triggers compliant `CONTACT_STOP` (no lock) |
 | `DEFAULT_FORCE_STOP_N` | PC (`pc_server/config/safety.py`) | `15.0` | N (`> 0`) | Contact force `>= threshold` triggers `COLLISION_ESTOP` (locked) |
 | `MIN_JOINT_MARGIN_DEG` | PC (`pc_server/config/safety.py`) | `3.0` | deg (`> 0`) | Joint margin `< 3.0` triggers joint-limit guard / refusal |
