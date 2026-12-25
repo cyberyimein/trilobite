@@ -187,6 +187,7 @@ export class RuaAgent {
       this.brain.reset(effectiveTask, {
         episodeId: reset.episodeId,
         task: reset.task,
+        ...(this.isDualArm ? { arms: resetArms } : {}),
         clock: reset.clock,
         observationMode: this.options.observationMode ?? config.observationMode,
         workspace: reset.workspace,

@@ -248,6 +248,12 @@ export class DecisionScheduler {
       const ack = await this.options.env.syncGoal(goal, this.options.goals.goalSeq)
       if (!isCurrent()) return false
       const accepted = this.options.goals.markGoalAck(ack)
+      if (!accepted) {
+        const rawAck = ack as unknown as Record<string, unknown>
+        if (rawAck.status === 'FAILED') {
+          this.escalate('goal_sync_failed', String(rawAck.note ?? 'goal_sync_rejected'))
+        }
+      }
       if (accepted) {
         this.reflexFrozen = ack.locked
         if (!ack.locked) this.exploreFrozen = false
