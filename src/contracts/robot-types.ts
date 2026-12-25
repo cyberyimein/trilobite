@@ -523,3 +523,65 @@ export type EvaluateResult = {
   raw?: unknown
   [key: string]: unknown
 }
+
+export type ArmId = 'left' | 'right' | 'arm'
+
+export type DualArmId = 'left' | 'right'
+
+export type ArmIntent = {
+  state: string
+  actionId?: number | null
+}
+
+export type ArmStateSnapshot = {
+  armId: DualArmId
+  agentUid: string
+  tcpWorldCm: [number, number, number]
+  tcpBaseCm: [number, number, number]
+  tcpRpyDeg: [number, number, number]
+  gripWidthCm: number
+  grasped: boolean
+  contactForceN: number
+  minJointMarginDeg?: number | null
+  heldObjectId?: string | null
+  epoch: number
+  goalId?: string | null
+  locked: boolean
+  intent: ArmIntent
+}
+
+export type SharedObjectSnapshot = {
+  posWorldCm: [number, number, number]
+  sizeCm?: number
+  holders: DualArmId[]
+  source?: string
+  observedAtStep?: number
+}
+
+export type WorldSnapshot = {
+  episodeId: string
+  worldRevision: number
+  physicsStep: number
+  controlStep: number
+  frame: 'WORLD'
+  worldLocked: boolean
+  worldLockReason?: string | null
+  arms: Record<DualArmId, ArmStateSnapshot>
+  objects: Record<string, SharedObjectSnapshot>
+}
+
+export type DualArmGoal = Goal & {
+  armId: DualArmId
+  dependsOnGoalIds?: string[]
+}
+
+export type DualArmAction = RobotAction & {
+  armId: DualArmId
+}
+
+export type DualArmReceipt = ActionReceipt & {
+  armId: DualArmId
+  worldRevision: number
+  physicsStep: number
+  snapshot?: WorldSnapshot
+}
