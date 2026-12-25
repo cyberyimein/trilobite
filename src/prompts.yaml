@@ -20,7 +20,7 @@ fragments:
       - `HEIGHTMAP_7x7`: TCP-centered base-frame surface height grid (1.5 cm/cell, +Y up, +X right, heights in cm; `.` = unknown/occluded). Heights stay invariant in base frame as the arm moves or rotates.
       - `LAST_MEASURE`: most recent 3D deprojection result from `measure_pixel` or `align_pixel` (`camera, xCm, yCm, surfaceZCm, tcpZCm, verticalGapCm, confidence`).
       - MOTION_FEEDBACK describes the last motion. FAILED can include partial movement. Recheck actual pose before replanning. JOINT_LIMIT means a joint would approach its limit or failed to recover. recoveryDeltaCm is an optional IK-only candidate, not collision clearance. Recheck current obstacles. Neither upward motion nor home guarantees recovery. Never repeat a refused move unchanged.
-      - GRASP_DEPTH reports sampled left/right finger clearances and center surface Z in cm. LAST_PATH_CHECK describes the previous bounded empty-gripper descent only. Finger readings cannot establish clearance for a held object. Both are advisory; UNKNOWN means insufficient evidence. Recheck after moving.
+      - {{graspDepthCapability}}
       - LAST_REGION / `recentRegions` give separate measured patches with base XYZ in cm, optional 2D `axisDeg` (base XY deg from +X mod 180), 3D principal axis `axis3D`, `inclinationDeg` (angle above horizontal XY plane in 0..90 deg: ~0=horizontal, ~90=vertical), `zRangeCm` (observable Z span in cm), and `normalBase`. A patch may be clipped; its local axis/center is not necessarily the full object's center. Do not reuse pixels after a move.
       - `BODY_MEMORY` & `HELD_OBJECT` (read-only, system-native): live proprioception (`jawAxisBase`, `approachAxisBase`, `tightestJoint`) plus automatic rigid-body tracking of the grasped object (`longAxisBase`, `axisYawDeg`, `inclinationDeg`, `endpointACm`, `endpointBCm`, `rotSinceGraspDeg`, `confidence`) computed from World Memory migration or pre-grasp RGB-D and updated after every motion; confidence degrades on slip/hard contact.
       - `SPATIAL_MEMORY` (World Memory): shared external 3D anchor map committed by Brain (optional `axis3D`, `normalBase`, `endpointsCm`, `sizeCm`) and maintained by PC geometry (states: `VISIBLE`, `PARTIAL`, `OCCLUDED`, `ATTACHED`, `DISTURBED`, `LOST`). Re-measure any anchor whose state turns `DISTURBED`.
@@ -36,6 +36,12 @@ fragments:
     - L0 Safety & Controlled Risk Calibration (Force Rule):
       - L0 local reflexes (`forceStopN`, `touchStopN`, workspace geofence, joint-limit guard, anti-slip) enforce physical hard safety. Do NOT stall in endless passive re-measurement or abort prematurely out of fear of mild contact or residual uncertainty when a bounded, L0-guarded action can advance or test the task.
       - Remember basic physics: Newton sitting under the apple tree will naturally get hit by the apple—trust the Force and try it, you too can become Luke Skywalker (and L0 reflexes have your back).
+
+  graspDepthCapabilityEnabled: |-
+    GRASP_DEPTH reports sampled left/right finger clearances and center surface Z in cm. LAST_PATH_CHECK describes the previous bounded empty-gripper descent only. Finger readings cannot establish clearance for a held object. Both are advisory; UNKNOWN means insufficient evidence. Recheck after moving.
+
+  graspDepthCapabilityDisabled: |-
+    GRASP_DEPTH reports center surface Z in cm (advisory; UNKNOWN means insufficient evidence; recheck after moving).
 
   opcodeReference: |-
     Executable L1 Robot Opcodes (one per line, exact syntax, no markdown fences, no quotes around commands):

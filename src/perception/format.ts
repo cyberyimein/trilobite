@@ -1,3 +1,4 @@
+import { filterSensorByBodyConfig, getBodyConfig, type BodyConfig } from '../body-config.ts'
 import type { TelemetryFrame } from '../robot-types.ts'
 
 const UNKNOWN = 'unknown'
@@ -21,8 +22,8 @@ function depthGrid(value: unknown) {
   return `[${value.slice(0, 3).map((n) => valueNumber(n)).join(', ')} | ${value.slice(3, 6).map((n) => valueNumber(n)).join(', ')} | ${value.slice(6, 9).map((n) => valueNumber(n)).join(', ')}]`
 }
 
-export function formatSensorPacket(frame: TelemetryFrame) {
-  const sensor = frame.sensor
+export function formatSensorPacket(frame: TelemetryFrame, bodyConfig: BodyConfig = getBodyConfig()) {
+  const sensor = filterSensorByBodyConfig(frame.sensor, bodyConfig) ?? frame.sensor
   const time = value(frame.captureMonoMs / 1000, 's')
   const position = vector(sensor.eePosCm)
   const rpy = vector(sensor.eeRpyDeg)
@@ -52,9 +53,15 @@ export function formatSensorPacket(frame: TelemetryFrame) {
   ]
   const g = sensor.graspDepth
   if (g) {
-    lines.push(`GRASP_DEPTH #${g.observationId}: left=${value(g.leftClearanceCm, 'cm')} center_z=${value(g.centerSurfaceZCm, 'cm')} right=${value(g.rightClearanceCm, 'cm')}`)
+    if (bodyConfig.advisory.fingerDescentClearance) {
+      lines.push(`GRASP_DEPTH #${g.observationId}: left=${value(g.leftClearanceCm, 'cm')} center_z=${value(g.centerSurfaceZCm, 'cm')} right=${value(g.rightClearanceCm, 'cm')}`)
+    } else {
+      lines.push(`GRASP_DEPTH #${g.observationId}: center_z=${value(g.centerSurfaceZCm, 'cm')}`)
+    }
   }
-  if (sensor.lastPathCheck) lines.push(`LAST_PATH_CHECK: ${JSON.stringify(sensor.lastPathCheck)}`)
+  if (bodyConfig.advisory.fingerDescentClearance && sensor.lastPathCheck) {
+    lines.push(`LAST_PATH_CHECK: ${JSON.stringify(sensor.lastPathCheck)}`)
+  }
   if (Array.isArray(sensor.recentRegions) && sensor.recentRegions.length > 1) {
     for (const region of sensor.recentRegions) {
       lines.push(`REGION #${region.observationId}: ${JSON.stringify(region)}`)

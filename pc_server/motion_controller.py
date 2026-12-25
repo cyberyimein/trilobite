@@ -9,6 +9,7 @@ from typing import Any
 from .config.perception import REGION_MAX_SIDE_PX, REGION_MIN_PIXELS
 from .joint_guard import preflight, check_margins, recovery_candidate
 from .depth_region import measure_region, point_at
+from .body.config import BodyConfig, get_body_config
 from .depth_geometry import finger_mask, path_check
 from .config.motion import (
     DEFAULT_MAX_STEP_CM, MAX_REMAINING_FRACTION, YAW_TRACK_DEG_PER_STEP, LEVEL_RAMP_STEPS,
@@ -55,11 +56,14 @@ class MotionController:
         clock_ms: Any = None,
         max_observation_age_ms: float = DEFAULT_OBSERVATION_AGE_MS,
         grasp_offset_cm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        body_config: BodyConfig | None = None,
     ) -> None:
         self.max_step_cm = min(HARD_MAX_STEP_CM, float(max_step_cm))
         self.clock_ms = clock_ms or (lambda: time.monotonic() * 1000.0)
         self.max_observation_age_ms = float(max_observation_age_ms)
         self.grasp_offset_cm = tuple(float(value) for value in grasp_offset_cm)
+        self.body_config = body_config if body_config is not None else get_body_config()
+        self._path_check_fn = path_check if self.body_config.advisory.finger_descent_clearance else None
         self.last_step_was_clamped = False
         self.last_feedback = {}
         self.last_path_check: dict[str, Any] | None = None
@@ -563,7 +567,7 @@ class MotionController:
         distance = math.hypot(*bounded_delta)
         reached_tol = tolerance(distance, POSITION_REACHED_TOL_CM) if distance else POSITION_REACHED_TOL_CM
         settle_tol = min(reached_tol, POSITION_SETTLE_TOL_CM)
-        if (observation and bounded_delta[2] < 0 and reflex.hold_state.value == "OPEN"
+        if (self._path_check_fn is not None and observation and bounded_delta[2] < 0 and reflex.hold_state.value == "OPEN"
                 and operation in {"descend", "move_to", "move_delta", "move_ee"}
                 and getattr(backend, "observation_mode", None) != "vision"):
             sensor = observation.get("sensor", {})
@@ -574,7 +578,7 @@ class MotionController:
                     or observation.get("_snapshotHoldState") != "OPEN"
                     or grasp.get("observationId") != observation.get("observationId")):
                 grasp = {}
-            self.last_path_check = path_check(grasp, delta[2], bounded_delta[2])
+            self.last_path_check = self._path_check_fn(grasp, delta[2], bounded_delta[2])
 
         directional_touch_ops = {"descend", "move_delta", "move_ee", "move_to", "align_pixel"}
         is_seating_micro_shift = bool(control_metadata and control_metadata.get("jawAxisMicroShiftCm") is not None)

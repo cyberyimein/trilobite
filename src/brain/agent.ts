@@ -1,5 +1,7 @@
+import { getBodyConfig, type BodyConfig } from '../body-config.ts'
 import { evaluateSuccessChecks } from '../goal-queue.ts'
 import type { Message, Model, Stats } from '../llm.ts'
+import { loadSharedPrompts } from '../prompt-loader.ts'
 import type {
   ExploreSummaryPayload,
   Goal,
@@ -17,6 +19,7 @@ import {
   formatBrainJsonRepairPrompt,
   getBrainConfig,
   getBrainPrompts,
+  loadBrainPrompts,
   type BrainConfig,
   type BrainEnvironment,
   type BrainPrompts,
@@ -85,7 +88,7 @@ export type BrainTurn = {
 }
 
 export type BrainModel = Partial<Pick<Model, 'chat' | 'chatStream'>>
-export type BrainOptions = { config?: BrainConfig; prompts?: BrainPrompts }
+export type BrainOptions = { config?: BrainConfig; prompts?: BrainPrompts; bodyConfig?: BodyConfig }
 
 const goalKinds = new Set<GoalKind>([
   'APPROACH', 'ALIGN', 'GRASP', 'TRANSPORT', 'PLACE', 'PUSH', 'INSPECT', 'RECOVER',
@@ -446,7 +449,11 @@ export class Brain {
   private readonly context: BrainContext
 
   constructor(private readonly model: BrainModel, options: BrainOptions = {}) {
-    this.context = new BrainContext(options.config ?? getBrainConfig(), options.prompts ?? getBrainPrompts())
+    const bodyConfig = options.bodyConfig ?? getBodyConfig()
+    const prompts =
+      options.prompts ??
+      (options.bodyConfig ? loadBrainPrompts(undefined, loadSharedPrompts(undefined, bodyConfig)) : getBrainPrompts())
+    this.context = new BrainContext(options.config ?? getBrainConfig(), prompts, bodyConfig)
   }
 
   get brainMessages() {

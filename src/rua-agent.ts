@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { getBodyConfig, type BodyConfig } from './body-config.ts'
 import { config } from './config.ts'
 import { Brain, type BrainModel, type GoalPlan } from './brain.ts'
 import { EXPLORE_MAX_MODEL_TURNS, formatExploreReviewPrompt, formatExploreStepPrompt } from './brain/context.ts'
@@ -33,6 +34,7 @@ export type RuaAgentOptions = {
   trace?: Trace
   observationMode?: 'vision' | 'sensors' | 'oracle'
   opcodeOnly?: boolean
+  bodyConfig?: BodyConfig
   timeoutMs?: number
   terminalTimeoutMs?: number
   evaluationTimeoutMs?: number
@@ -90,10 +92,16 @@ export class RuaAgent {
   private unsubscribeTraceTelemetry?: () => void
   private finalTraceRecorded = false
 
+  private readonly bodyConfig: BodyConfig
+
   constructor(private readonly options: RuaAgentOptions) {
-    this.brain = new Brain(options.brainModel)
+    this.bodyConfig = options.bodyConfig ?? getBodyConfig()
+    this.brain = new Brain(options.brainModel, { bodyConfig: this.bodyConfig })
     this.perception = new PerceptionRouter(options.observationMode ?? config.observationMode)
-    this.cerebellum = new Cerebellum(options.cerebellumModel, { opcodeOnly: options.opcodeOnly })
+    this.cerebellum = new Cerebellum(options.cerebellumModel, {
+      opcodeOnly: options.opcodeOnly,
+      bodyConfig: this.bodyConfig,
+    })
   }
 
   async run(task: string, environmentTask = config.maniskillTask, signal?: AbortSignal): Promise<RuaResult> {
@@ -251,6 +259,7 @@ export class RuaAgent {
       perception: this.perception,
       cerebellum: this.cerebellum,
       env: this.options.env,
+      bodyConfig: this.bodyConfig,
       ...(actionValidForMs !== undefined && { actionValidForMs }),
       onEscalate: (reason, detail) => {
         const code = reason.includes('GRIP_LOST') ? 'GRIP_LOST' : reason.includes('watchdog') ? 'WATCHDOG_STOP' : 'ALERT_SOFT'
@@ -346,7 +355,8 @@ export class RuaAgent {
           if (this.recentMeasurements.length > 6) this.recentMeasurements.shift()
         }
         if (this.perception.mode !== 'vision') {
-          this.lastPathCheck = receipt.pathCheck
+          const fingerEnabled = this.bodyConfig.advisory.fingerDescentClearance
+          this.lastPathCheck = fingerEnabled ? receipt.pathCheck : undefined
           if (receipt.status === 'COMPLETED' && receipt.regionMeasurement) {
             this.lastRegion = receipt.regionMeasurement
             this.recentRegions.push(receipt.regionMeasurement)
@@ -354,8 +364,12 @@ export class RuaAgent {
           } else if (action.op === 'measure_pixel' && action.args.length === 4) {
             this.lastRegion = undefined
           }
-          if (receipt.regionMeasurement || receipt.pathCheck) {
-            this.traceEvent('depth_feedback', { actionId: action.id, region: receipt.regionMeasurement, pathCheck: receipt.pathCheck })
+          if (receipt.regionMeasurement || (fingerEnabled && receipt.pathCheck)) {
+            this.traceEvent('depth_feedback', {
+              actionId: action.id,
+              region: receipt.regionMeasurement,
+              ...(fingerEnabled && { pathCheck: receipt.pathCheck }),
+            })
           }
         }
         this.recordSensor(after)
@@ -411,7 +425,7 @@ export class RuaAgent {
           ...latest.sensor,
           ...(lastMeasurement && { lastMeasurement }),
           ...(this.lastMotion && this.perception.mode !== 'vision' && { lastMotion: this.lastMotion }),
-          ...(this.lastPathCheck && this.perception.mode !== 'vision' && { lastPathCheck: this.lastPathCheck }),
+          ...(this.lastPathCheck && this.bodyConfig.advisory.fingerDescentClearance && this.perception.mode !== 'vision' && { lastPathCheck: this.lastPathCheck }),
           ...(this.lastRegion && this.perception.mode !== 'vision' && { lastRegion: this.lastRegion }),
           ...(activeLockId && { reflexLocked: true, lockId: activeLockId }),
         }
@@ -873,7 +887,7 @@ export class RuaAgent {
           actualYawDeltaDeg: ack.actualYawDeltaDeg,
           motionFeedback: ack.motionFeedback,
           ...(ack.motionPreview && this.perception.mode !== 'vision' ? { motionPreview: ack.motionPreview } : {}),
-          pathCheck: ack.pathCheck,
+          ...(this.bodyConfig.advisory.fingerDescentClearance ? { pathCheck: ack.pathCheck } : {}),
           observationId: currentObsId,
         })
         if (ack.status === 'STALE') {

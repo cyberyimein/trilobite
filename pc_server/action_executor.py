@@ -32,7 +32,8 @@ from .config.timing import (
 )
 from .body_memory import BodyMemory
 from .contact import estimate_contact
-from .depth_geometry import grasp_depth
+from .body.config import BodyConfig, get_body_config
+from .body.grasp_depth import grasp_depth, grasp_depth_center_only
 from .joint_guard import guarded_move
 from .explore_session import ExploreSessionManager
 from .maniskill_env import MockSimBackend, SimBackend
@@ -52,14 +53,22 @@ class ActionExecutor:
         backend: SimBackend | None = None,
         reflex: ReflexEngine | None = None,
         motion: MotionController | None = None,
+        body_config: BodyConfig | None = None,
     ) -> None:
         self.backend = backend or MockSimBackend()
+        self.body_config = body_config if body_config is not None else get_body_config()
+        self._grasp_depth_fn = (
+            grasp_depth if self.body_config.advisory.finger_descent_clearance else grasp_depth_center_only
+        )
         self._force_calibration_explicit = reflex is not None
         self.reflex = reflex if reflex is not None else ReflexEngine(
             force_calibration_verified=bool(getattr(self.backend, "force_calibration_verified", False))
         )
         self.reflex.set_clock(self.backend.clock.capture_mono_ms)
-        self.motion = motion or MotionController(clock_ms=self.backend.clock.capture_mono_ms)
+        self.motion = motion or MotionController(
+            clock_ms=self.backend.clock.capture_mono_ms,
+            body_config=self.body_config,
+        )
         self._lock = threading.RLock()
         self._session_lock = threading.Lock()
         self._active_session_ids: set[str] = set()
@@ -173,7 +182,7 @@ class ActionExecutor:
             self.last_observation = result.get("observation")
             # Reset precedes goal synchronization. Leave its epoch and reflex metadata live.
             if self.last_observation and getattr(self.backend, "observation_mode", None) != "vision":
-                self.last_observation["sensor"]["graspDepth"] = grasp_depth(self.last_observation)
+                self.last_observation["sensor"]["graspDepth"] = self._grasp_depth_fn(self.last_observation)
                 self.body_memory.record_pregrasp_observation(self.last_observation, holding=False)
                 init_body = self.body_memory.build_snapshot(
                     tcp_pos_cm=tuple(float(v) for v in self.backend.ee_pos_cm),
@@ -1200,7 +1209,7 @@ class ActionExecutor:
             )
             observation["_snapshotSpatialMemory"] = spatial_snapshot
             if holding or self.reflex.hold_state == HoldState.OPEN:
-                sensor["graspDepth"] = grasp_depth(observation)
+                sensor["graspDepth"] = self._grasp_depth_fn(observation)
         else:
             observation["_snapshotBodyMemory"] = None
             observation["_snapshotSpatialMemory"] = None

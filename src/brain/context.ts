@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import sharp from 'sharp'
+import { filterSensorByBodyConfig, getBodyConfig, type BodyConfig } from '../body-config.ts'
 import { compactEpochMessages, pruneOldImages, type Message } from '../llm.ts'
 import { mergeFacts } from '../mode2-agent.ts'
 import {
@@ -375,6 +376,7 @@ export class BrainContext {
   constructor(
     readonly config: BrainConfig = getBrainConfig(),
     readonly prompts: BrainPrompts = getBrainPrompts(),
+    readonly bodyConfig: BodyConfig = getBodyConfig(),
   ) {}
 
   get brainMessages() {
@@ -531,7 +533,10 @@ export class BrainContext {
       detail: event.detail,
       lockId: event.lockId,
     }))
-    const latestSensor = selectBrainSensorMemory(bundle.latestSensor, this.config.memory)
+    const latestSensor = filterSensorByBodyConfig(
+      selectBrainSensorMemory(bundle.latestSensor, this.config.memory),
+      this.bodyConfig,
+    )
     return [
       'WakeBundle',
       'Episode: ' + String(bundle.episodeId ?? 'unknown'),

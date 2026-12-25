@@ -1,3 +1,4 @@
+import { getBodyConfig, type BodyConfig } from './body-config.ts'
 import { GoalQueue, evaluateSuccessChecks } from './goal-queue.ts'
 import type { Cerebellum, CerebellumTurn } from './cerebellum.ts'
 import type { PerceptionRouter } from './perception.ts'
@@ -9,6 +10,7 @@ type SchedulerOptions = {
   perception: PerceptionRouter
   cerebellum: Cerebellum
   env: RobotEnv
+  bodyConfig?: BodyConfig
   actionValidForMs?: number
   maxEmptyGripRetries?: number
   waitTimeoutMs?: number
@@ -492,7 +494,12 @@ export class DecisionScheduler {
                   ? { lastMeasurement: this.lastMeasurement }
                   : {}),
                 ...(lastActionFeedback && this.options.perception.mode !== 'vision'
-                  ? { lastRegion: this.lastReceipt?.regionMeasurement ?? goalRegions.at(-1), lastPathCheck: this.lastReceipt?.pathCheck }
+                  ? {
+                      lastRegion: this.lastReceipt?.regionMeasurement ?? goalRegions.at(-1),
+                      ...((this.options.bodyConfig ?? getBodyConfig()).advisory.fingerDescentClearance
+                        ? { lastPathCheck: this.lastReceipt?.pathCheck }
+                        : {}),
+                    }
                   : goalRegions.length > 0
                     ? { lastRegion: goalRegions.at(-1) }
                     : {}),

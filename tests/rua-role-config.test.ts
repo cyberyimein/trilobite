@@ -160,7 +160,13 @@ test('strict schema validation rejects unknown fields, invalid types, missing fr
   assert.throws(
     () =>
       parseSharedPrompts(
-        ['fragments:', '  robotCapabilities: caps', '  opcodeReference: no placeholders here'].join('\n'),
+        [
+          'fragments:',
+          '  robotCapabilities: "caps {{graspDepthCapability}}"',
+          '  graspDepthCapabilityEnabled: enabled',
+          '  graspDepthCapabilityDisabled: disabled',
+          '  opcodeReference: no placeholders here',
+        ].join('\n'),
       ),
     /missing required placeholder \{\{regionMinSidePx\}\}/,
   )

@@ -1,10 +1,13 @@
+import { getBodyConfig, type BodyConfig } from '../body-config.ts'
 import type { Model, Stats } from '../llm.ts'
+import { loadSharedPrompts } from '../prompt-loader.ts'
 import { StreamingRobotOpcodeParser, type RobotControl, type RobotOpcode } from '../robot-opcode.ts'
 import type { Goal, TelemetryFrame } from '../robot-types.ts'
 import {
   CerebellumContext,
   getCerebellumConfig,
   getCerebellumPrompts,
+  loadCerebellumPrompts,
   type CerebellumConfig,
   type CerebellumPrompts,
 } from './context.ts'
@@ -33,16 +36,21 @@ export type CerebellumOptions = {
   compactAfterFrames?: number
   config?: CerebellumConfig
   prompts?: CerebellumPrompts
+  bodyConfig?: BodyConfig
 }
 
 export class Cerebellum {
   private readonly context: CerebellumContext
 
   constructor(private model: Pick<Model, 'chatStream'>, options: CerebellumOptions = {}) {
+    const bodyConfig = options.bodyConfig ?? getBodyConfig()
+    const prompts =
+      options.prompts ??
+      (options.bodyConfig ? loadCerebellumPrompts(undefined, loadSharedPrompts(undefined, bodyConfig)) : getCerebellumPrompts())
     this.context = new CerebellumContext(
       options.config ?? getCerebellumConfig(),
-      options.prompts ?? getCerebellumPrompts(),
-      { opcodeOnly: options.opcodeOnly, compactAfterFrames: options.compactAfterFrames },
+      prompts,
+      { opcodeOnly: options.opcodeOnly, compactAfterFrames: options.compactAfterFrames, bodyConfig },
     )
   }
 

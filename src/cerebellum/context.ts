@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { getBodyConfig, type BodyConfig } from '../body-config.ts'
 import { pruneOldImages, type Message } from '../llm.ts'
 import { formatSensorPacket } from '../perception.ts'
 import {
@@ -152,11 +153,14 @@ export class CerebellumContext {
   constructor(
     readonly config: CerebellumConfig = getCerebellumConfig(),
     readonly prompts: CerebellumPrompts = getCerebellumPrompts(),
-    options: { opcodeOnly?: boolean; compactAfterFrames?: number } = {},
+    options: { opcodeOnly?: boolean; compactAfterFrames?: number; bodyConfig?: BodyConfig } = {},
   ) {
     this.systemPrompt = options.opcodeOnly ? prompts.opcodeOnlySystemPrompt : prompts.systemPrompt
     this.compactAfterFrames = options.compactAfterFrames ?? config.context.compactAfterFrames
+    this.bodyConfig = options.bodyConfig ?? getBodyConfig()
   }
+
+  readonly bodyConfig: BodyConfig
 
   get conversation() {
     return this.messages
@@ -201,7 +205,7 @@ export class CerebellumContext {
   pushFrame(frame: TelemetryFrame): Message[] {
     const selectedFrame = selectCerebellumFrameMemory(frame, this.config.memory)
     const parts: Array<{ type: 'text'; text: string } | ImagePart> = [
-      { type: 'text', text: formatSensorPacket(selectedFrame) },
+      { type: 'text', text: formatSensorPacket(selectedFrame, this.bodyConfig) },
     ]
     const image =
       selectedFrame.mosaicJpegB64 ??

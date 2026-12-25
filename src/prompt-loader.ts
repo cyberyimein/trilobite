@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { getBodyConfig, type BodyConfig } from './body-config.ts'
 import { REGION_MAX_SIDE_PX, REGION_MIN_SIDE_PX } from './robot-opcode.ts'
 import { deepFreeze, parseYaml } from './yaml.ts'
 
@@ -113,12 +114,33 @@ export function assembleOrderedFragments(
   return resolved.join('\n\n')
 }
 
-export function parseSharedPrompts(source: string, filename = 'src/prompts.yaml'): SharedPromptFragments {
+export function parseSharedPrompts(
+  source: string,
+  filename = 'src/prompts.yaml',
+  bodyConfig: BodyConfig = getBodyConfig(),
+): SharedPromptFragments {
   const root = assertRecord(parseYaml(source, filename), filename)
   assertExactKeys(root, ['fragments'], filename)
   const fragments = assertRecord(root.fragments, `${filename}.fragments`)
-  assertExactKeys(fragments, ['robotCapabilities', 'opcodeReference'], `${filename}.fragments`)
-  const robotCapabilities = assertNonEmptyString(fragments.robotCapabilities, `${filename}.fragments.robotCapabilities`)
+  assertExactKeys(
+    fragments,
+    ['robotCapabilities', 'graspDepthCapabilityEnabled', 'graspDepthCapabilityDisabled', 'opcodeReference'],
+    `${filename}.fragments`,
+  )
+  const rawCapabilities = assertNonEmptyString(fragments.robotCapabilities, `${filename}.fragments.robotCapabilities`)
+  const capEnabled = assertNonEmptyString(
+    fragments.graspDepthCapabilityEnabled,
+    `${filename}.fragments.graspDepthCapabilityEnabled`,
+  )
+  const capDisabled = assertNonEmptyString(
+    fragments.graspDepthCapabilityDisabled,
+    `${filename}.fragments.graspDepthCapabilityDisabled`,
+  )
+  const robotCapabilities = substitutePlaceholders(
+    rawCapabilities,
+    { graspDepthCapability: bodyConfig.advisory.fingerDescentClearance ? capEnabled : capDisabled },
+    `${filename}.fragments.robotCapabilities`,
+  )
   const rawOpcodeReference = assertNonEmptyString(fragments.opcodeReference, `${filename}.fragments.opcodeReference`)
   const opcodeReference = substitutePlaceholders(
     rawOpcodeReference,
@@ -130,9 +152,12 @@ export function parseSharedPrompts(source: string, filename = 'src/prompts.yaml'
 
 let cachedSharedPrompts: SharedPromptFragments | undefined
 
-export function loadSharedPrompts(url: URL = new URL('./prompts.yaml', import.meta.url)): SharedPromptFragments {
+export function loadSharedPrompts(
+  url: URL = new URL('./prompts.yaml', import.meta.url),
+  bodyConfig: BodyConfig = getBodyConfig(),
+): SharedPromptFragments {
   const path = fileURLToPath(url)
-  return parseSharedPrompts(readFileSync(path, 'utf8'), path)
+  return parseSharedPrompts(readFileSync(path, 'utf8'), path, bodyConfig)
 }
 
 export function getSharedPrompts(): SharedPromptFragments {

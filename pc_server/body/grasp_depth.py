@@ -148,7 +148,7 @@ def _finger_samples(frame, views, sign):
             yield None if h is None else max(0, tip - h)
 
 
-def grasp_depth(obs):
+def grasp_depth(obs, *, include_finger_clearance: bool = True):
     frame = _frame(obs)
     result = dict(
         observationId=obs["observationId"],
@@ -175,15 +175,21 @@ def grasp_depth(obs):
         ]
         if len(near) >= cfg.REGION_MIN_PIXELS:
             result["centerSurfaceZCm"] = round(median(near), 3)
-    for side, sign in (("left", -1), ("right", 1)):
-        distances = list(_finger_samples(frame, views, sign))
-        valid = [d for d in distances if d is not None]
-        result[side + "Coverage"] = round(len(valid) / len(distances), 3)
-        if valid:
-            result[side + "ObservedMinCm"] = round(min(valid), 3)
-            if len(valid) == len(distances):
-                result[side + "ClearanceCm"] = round(min(valid), 3)
+    if include_finger_clearance:
+        for side, sign in (("left", -1), ("right", 1)):
+            distances = list(_finger_samples(frame, views, sign))
+            valid = [d for d in distances if d is not None]
+            result[side + "Coverage"] = round(len(valid) / len(distances), 3)
+            if valid:
+                result[side + "ObservedMinCm"] = round(min(valid), 3)
+                if len(valid) == len(distances):
+                    result[side + "ClearanceCm"] = round(min(valid), 3)
     return result
+
+
+def grasp_depth_center_only(obs):
+    """Static variant used when advisory.fingerDescentClearance is disabled."""
+    return grasp_depth(obs, include_finger_clearance=False)
 
 
 def path_check(grasp, requested, bounded):
