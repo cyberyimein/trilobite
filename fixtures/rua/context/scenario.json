@@ -1,0 +1,880 @@
+{
+  "scenarioId": "side-insertion-contact-stop-v1",
+  "description": "Fixed synthetic side-insertion scenario: gripper holding peg, wrist image occluded, base camera sees hole, most recent advance paused by CONTACT_STOP.",
+  "episodeId": "ep-side-insert-001",
+  "task": "Insert the held horizontal peg into the side slot of the box.",
+  "environmentTask": "PegInsertionSide-v1",
+  "envOverrides": {
+    "observationMode": "sensors",
+    "opcodeOnly": false
+  },
+  "modelParams": {
+    "brain": {
+      "callMethod": "chat",
+      "model": "google/gemini-2.5-flash",
+      "reasoningEffort": "xhigh",
+      "maxTokens": 4096,
+      "cache": "auto"
+    },
+    "cerebellum": {
+      "callMethod": "chatStream",
+      "model": "google/gemini-2.5-flash",
+      "reasoningEffort": "low",
+      "maxTokens": 256,
+      "cache": "auto",
+      "opcodeOnly": false,
+      "compactAfterFrames": 8
+    }
+  },
+  "captureTargets": {
+    "brainCallIndex": 1,
+    "brainCapturePoint": "wake#2 (ALERT_SOFT after CONTACT_STOP)",
+    "cerebellumCallIndex": 2,
+    "cerebellumCapturePoint": "frame#1 of G2_MICRO_ALIGN_INSERT after goal switch"
+  },
+  "assets": {
+    "base_hole_visible_obs10.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:base_hole_visible:obs10"
+    },
+    "wrist_occluded_obs10.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:wrist_occluded:obs10"
+    },
+    "side_view_obs10.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:side_view:obs10"
+    },
+    "base_hole_visible_obs13.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:base_hole_visible:obs13"
+    },
+    "wrist_occluded_obs13.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:wrist_occluded:obs13"
+    },
+    "side_view_obs13.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:side_view:obs13"
+    },
+    "mosaic_obs10.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:mosaic:obs10"
+    },
+    "mosaic_obs11.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:mosaic:obs11"
+    },
+    "mosaic_obs12.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:mosaic:obs12"
+    },
+    "mosaic_obs13.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:mosaic:obs13"
+    },
+    "mosaic_obs14.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:mosaic:obs14"
+    },
+    "mosaic_obs15.jpg": {
+      "mediaType": "image/jpeg",
+      "seed": "fixture:side-insertion:mosaic:obs15"
+    }
+  },
+  "reset": {
+    "episodeId": "ep-side-insert-001",
+    "task": "PegInsertionSide-v1",
+    "clock": {
+      "mode": "paused",
+      "simTimeSec": 5.0,
+      "physicsStep": 2500
+    },
+    "physicsHz": 500,
+    "controlHz": 20,
+    "maxSteps": 200,
+    "clockMode": "paused",
+    "timeScale": 1,
+    "workspace": {
+      "xCm": [-20, 35],
+      "yCm": [-25, 25],
+      "zCm": [0.5, 40]
+    },
+    "calibration": {
+      "version": "cal-v1-fixed",
+      "wristSize": [256, 256],
+      "baseSize": [256, 256]
+    },
+    "observation": {
+      "episodeId": "ep-side-insert-001",
+      "epoch": 0,
+      "goalId": "",
+      "observationId": 10,
+      "captureMonoMs": 5000,
+      "physicsStep": 2500,
+      "mosaicAsset": "mosaic_obs10.jpg",
+      "sensor": {
+        "eePosCm": [10.0, 2.08, 7.81],
+        "eeRpyDeg": [0.0, 0.0, 2.3],
+        "eeVelCmS": [0.0, 0.0, 0.0],
+        "depthGridCm": [12.4, 12.2, 12.5, 11.8, 3.1, 11.9, 12.6, 12.1, 12.4],
+        "centerDepthCm": 3.1,
+        "objReliefCm": 0.4,
+        "tcpSurfaceZCm": 0.0,
+        "tcpClearanceCm": 7.81,
+        "holdState": "HOLDING",
+        "holdProfile": "firm",
+        "gripWidthCm": 2.1,
+        "contactState": "FREE",
+        "contactForceN": 0.15,
+        "contactDir": "none",
+        "contactSurface": "none",
+        "activeReflexes": ["GRASP_HOLD"],
+        "reflexLocked": false,
+        "minJointMargin": 24.5,
+        "wsWarn": "none",
+        "motionState": "IDLE",
+        "signals": ["holding_stable"],
+        "graspDepth": {
+          "observationId": 10,
+          "leftClearanceCm": 6.4,
+          "rightClearanceCm": 6.5,
+          "centerSurfaceZCm": 0.0,
+          "leftObservedMinCm": 6.1,
+          "rightObservedMinCm": 6.2,
+          "leftCoverage": 0.88,
+          "rightCoverage": 0.91
+        },
+        "bodyMemory": {
+          "tcpPosCm": [10.0, 2.08, 7.81],
+          "tcpRpyDeg": [0.0, 0.0, 2.3],
+          "jawAxisBase": [-0.04, 0.999, 0.0],
+          "approachAxisBase": [0.0, 0.0, -1.0],
+          "holding": true,
+          "gripWidthCm": 2.1,
+          "minJointMarginDeg": 24.5,
+          "tightestJoint": { "joint": 4, "side": "lower", "marginDeg": 24.5 },
+          "heldObject": {
+            "id": "peg",
+            "source": "tracked_from_grasp",
+            "shape": "elongated",
+            "confidence": "HIGH",
+            "disturbed": false,
+            "clipped": false,
+            "graspObsId": 4,
+            "rotSinceGraspDeg": 1.2,
+            "tcpDeltaSinceGraspCm": [2.4, 0.3, 4.2],
+            "centerCm": [11.2, 2.13, 7.81],
+            "longAxisBase": [0.999, 0.04, 0.0],
+            "axisYawDeg": 2.3,
+            "inclinationDeg": 0.0,
+            "endpointACm": [5.95, 1.92, 7.81],
+            "endpointBCm": [16.45, 2.34, 7.81],
+            "lengthCm": 10.5
+          }
+        },
+        "spatialMemory": [
+          {
+            "id": "peg",
+            "posCm": [11.2, 2.13, 7.81],
+            "state": "ATTACHED",
+            "source": "tracked_from_grasp",
+            "lastSeenObsId": 10,
+            "uncertaintyCm": 0.3,
+            "attached": true,
+            "axis3D": [0.999, 0.04, 0.0],
+            "endpointsCm": [[5.95, 1.92, 7.81], [16.45, 2.34, 7.81]],
+            "notes": "horizontal peg held near mid-rear"
+          },
+          {
+            "id": "hole_entry",
+            "posCm": [18.4, 2.1, 7.6],
+            "state": "VISIBLE",
+            "source": "base_rgbd",
+            "lastSeenObsId": 9,
+            "uncertaintyCm": 0.4,
+            "axis3D": [1.0, 0.0, 0.0],
+            "normalBase": [-1.0, 0.0, 0.0],
+            "notes": "side box slot opening seen from base camera"
+          }
+        ],
+        "localHeightmap": {
+          "size": 3,
+          "cellCm": 1.5,
+          "originBaseCm": [10.0, 2.08],
+          "gridCm": [
+            [0.0, 0.0, null],
+            [0.0, 7.8, null],
+            [0.0, 0.0, null]
+          ]
+        }
+      },
+      "rawSummary": {
+        "fingerForceN": [3.2, 3.1],
+        "forceVectorN": [0.05, 0.02, -0.14],
+        "peaks": { "contactN": 0.15 }
+      }
+    }
+  },
+  "goalSyncObservations": {
+    "G1_ALIGN_INSERT": {
+      "episodeId": "ep-side-insert-001",
+      "epoch": 1,
+      "goalId": "G1_ALIGN_INSERT",
+      "observationId": 11,
+      "captureMonoMs": 5500,
+      "physicsStep": 2520,
+      "mosaicAsset": "mosaic_obs11.jpg",
+      "sensor": {
+        "eePosCm": [10.0, 2.08, 7.81],
+        "eeRpyDeg": [0.0, 0.0, 2.3],
+        "eeVelCmS": [0.0, 0.0, 0.0],
+        "depthGridCm": [12.4, 12.2, 12.5, 11.8, 3.1, 11.9, 12.6, 12.1, 12.4],
+        "centerDepthCm": 3.1,
+        "objReliefCm": 0.4,
+        "tcpSurfaceZCm": 0.0,
+        "tcpClearanceCm": 7.81,
+        "holdState": "HOLDING",
+        "holdProfile": "firm",
+        "gripWidthCm": 2.1,
+        "contactState": "FREE",
+        "contactForceN": 0.14,
+        "contactDir": "none",
+        "contactSurface": "none",
+        "activeReflexes": ["GRASP_HOLD"],
+        "reflexLocked": false,
+        "minJointMargin": 24.5,
+        "wsWarn": "none",
+        "motionState": "IDLE",
+        "signals": ["holding_stable"],
+        "graspDepth": {
+          "observationId": 11,
+          "leftClearanceCm": 6.4,
+          "rightClearanceCm": 6.5,
+          "centerSurfaceZCm": 0.0,
+          "leftObservedMinCm": 6.1,
+          "rightObservedMinCm": 6.2,
+          "leftCoverage": 0.88,
+          "rightCoverage": 0.91
+        },
+        "bodyMemory": {
+          "tcpPosCm": [10.0, 2.08, 7.81],
+          "tcpRpyDeg": [0.0, 0.0, 2.3],
+          "jawAxisBase": [-0.04, 0.999, 0.0],
+          "approachAxisBase": [0.0, 0.0, -1.0],
+          "holding": true,
+          "gripWidthCm": 2.1,
+          "minJointMarginDeg": 24.5,
+          "tightestJoint": { "joint": 4, "side": "lower", "marginDeg": 24.5 },
+          "heldObject": {
+            "id": "peg",
+            "source": "tracked_from_grasp",
+            "shape": "elongated",
+            "confidence": "HIGH",
+            "disturbed": false,
+            "clipped": false,
+            "graspObsId": 4,
+            "rotSinceGraspDeg": 1.2,
+            "tcpDeltaSinceGraspCm": [2.4, 0.3, 4.2],
+            "centerCm": [11.2, 2.13, 7.81],
+            "longAxisBase": [0.999, 0.04, 0.0],
+            "axisYawDeg": 2.3,
+            "inclinationDeg": 0.0,
+            "endpointACm": [5.95, 1.92, 7.81],
+            "endpointBCm": [16.45, 2.34, 7.81],
+            "lengthCm": 10.5
+          }
+        },
+        "spatialMemory": [
+          {
+            "id": "peg",
+            "posCm": [11.2, 2.13, 7.81],
+            "state": "ATTACHED",
+            "source": "tracked_from_grasp",
+            "lastSeenObsId": 11,
+            "uncertaintyCm": 0.3,
+            "attached": true,
+            "axis3D": [0.999, 0.04, 0.0],
+            "endpointsCm": [[5.95, 1.92, 7.81], [16.45, 2.34, 7.81]],
+            "notes": "horizontal peg held near mid-rear"
+          },
+          {
+            "id": "hole_entry",
+            "posCm": [18.4, 2.1, 7.6],
+            "state": "VISIBLE",
+            "source": "base_rgbd",
+            "lastSeenObsId": 9,
+            "uncertaintyCm": 0.4,
+            "axis3D": [1.0, 0.0, 0.0],
+            "normalBase": [-1.0, 0.0, 0.0],
+            "notes": "side box slot opening seen from base camera"
+          }
+        ],
+        "localHeightmap": {
+          "size": 3,
+          "cellCm": 1.5,
+          "originBaseCm": [10.0, 2.08],
+          "gridCm": [
+            [0.0, 0.0, null],
+            [0.0, 7.8, null],
+            [0.0, 0.0, null]
+          ]
+        }
+      },
+      "rawSummary": {
+        "fingerForceN": [3.2, 3.1],
+        "forceVectorN": [0.04, 0.01, -0.13],
+        "peaks": { "contactN": 0.14 }
+      }
+    },
+    "G2_MICRO_ALIGN_INSERT": {
+      "episodeId": "ep-side-insert-001",
+      "epoch": 2,
+      "goalId": "G2_MICRO_ALIGN_INSERT",
+      "observationId": 14,
+      "captureMonoMs": 7000,
+      "physicsStep": 2610,
+      "mosaicAsset": "mosaic_obs14.jpg",
+      "sensor": {
+        "eePosCm": [10.85, 2.1, 7.8],
+        "eeRpyDeg": [0.0, 0.0, 2.3],
+        "eeVelCmS": [0.0, 0.0, 0.0],
+        "depthGridCm": [12.3, 12.1, 12.4, 11.7, 3.0, 11.8, 12.5, 12.0, 12.3],
+        "centerDepthCm": 3.0,
+        "objReliefCm": 0.4,
+        "tcpSurfaceZCm": 0.0,
+        "tcpClearanceCm": 7.8,
+        "holdState": "HOLDING",
+        "holdProfile": "firm",
+        "gripWidthCm": 2.1,
+        "contactState": "SOFT_TOUCH",
+        "contactForceN": 2.6,
+        "contactDir": "front",
+        "contactSurface": "object",
+        "activeReflexes": ["GRASP_HOLD", "CONTACT_STOP"],
+        "reflexLocked": false,
+        "minJointMargin": 22.8,
+        "wsWarn": "none",
+        "motionState": "IDLE",
+        "signals": ["holding_stable", "contact_stop"],
+        "graspDepth": {
+          "observationId": 14,
+          "leftClearanceCm": 6.3,
+          "rightClearanceCm": 6.4,
+          "centerSurfaceZCm": 0.0,
+          "leftObservedMinCm": 6.0,
+          "rightObservedMinCm": 6.1,
+          "leftCoverage": 0.87,
+          "rightCoverage": 0.9
+        },
+        "bodyMemory": {
+          "tcpPosCm": [10.85, 2.1, 7.8],
+          "tcpRpyDeg": [0.0, 0.0, 2.3],
+          "jawAxisBase": [-0.04, 0.999, 0.0],
+          "approachAxisBase": [0.0, 0.0, -1.0],
+          "holding": true,
+          "gripWidthCm": 2.1,
+          "minJointMarginDeg": 22.8,
+          "tightestJoint": { "joint": 4, "side": "lower", "marginDeg": 22.8 },
+          "heldObject": {
+            "id": "peg",
+            "source": "tracked_from_grasp",
+            "shape": "elongated",
+            "confidence": "HIGH",
+            "disturbed": false,
+            "clipped": false,
+            "graspObsId": 4,
+            "rotSinceGraspDeg": 1.2,
+            "tcpDeltaSinceGraspCm": [3.25, 0.32, 4.19],
+            "centerCm": [12.05, 2.15, 7.8],
+            "longAxisBase": [0.999, 0.04, 0.0],
+            "axisYawDeg": 2.3,
+            "inclinationDeg": 0.0,
+            "endpointACm": [6.8, 1.94, 7.8],
+            "endpointBCm": [17.3, 2.36, 7.8],
+            "lengthCm": 10.5
+          }
+        },
+        "spatialMemory": [
+          {
+            "id": "peg",
+            "posCm": [12.05, 2.15, 7.8],
+            "state": "ATTACHED",
+            "source": "tracked_from_grasp",
+            "lastSeenObsId": 14,
+            "uncertaintyCm": 0.3,
+            "attached": true,
+            "axis3D": [0.999, 0.04, 0.0],
+            "endpointsCm": [[6.8, 1.94, 7.8], [17.3, 2.36, 7.8]],
+            "notes": "horizontal peg held near mid-rear"
+          },
+          {
+            "id": "hole_entry",
+            "posCm": [18.4, 2.1, 7.45],
+            "state": "VISIBLE",
+            "source": "base_rgbd",
+            "lastSeenObsId": 12,
+            "uncertaintyCm": 0.3,
+            "axis3D": [1.0, 0.0, 0.0],
+            "normalBase": [-1.0, 0.0, 0.0],
+            "notes": "slot center confirmed 0.35cm below peg tip"
+          }
+        ],
+        "localHeightmap": {
+          "size": 3,
+          "cellCm": 1.5,
+          "originBaseCm": [10.85, 2.1],
+          "gridCm": [
+            [0.0, 0.0, null],
+            [0.0, 7.8, null],
+            [0.0, 0.0, null]
+          ]
+        }
+      },
+      "rawSummary": {
+        "fingerForceN": [3.3, 3.2],
+        "forceVectorN": [-2.58, -0.18, -0.25],
+        "peaks": { "contactN": 2.6 }
+      }
+    }
+  },
+  "actionResults": [
+    {
+      "expectOp": "measure_pixel",
+      "receipt": {
+        "status": "COMPLETED",
+        "elapsedMs": 12,
+        "measurement": {
+          "camera": "base",
+          "u": 176,
+          "v": 122,
+          "xCm": 18.4,
+          "yCm": 2.1,
+          "surfaceZCm": 7.45,
+          "tcpZCm": 7.81,
+          "verticalGapCm": 0.36,
+          "confidence": "high"
+        },
+        "completionObservationId": 12,
+        "actionCaptureMonoMs": 5500,
+        "startedMonoMs": 5520,
+        "completedMonoMs": 5532
+      },
+      "telemetry": {
+        "episodeId": "ep-side-insert-001",
+        "epoch": 1,
+        "goalId": "G1_ALIGN_INSERT",
+        "observationId": 12,
+        "captureMonoMs": 6000,
+        "physicsStep": 2520,
+        "mosaicAsset": "mosaic_obs12.jpg",
+        "sensor": {
+          "eePosCm": [10.0, 2.08, 7.81],
+          "eeRpyDeg": [0.0, 0.0, 2.3],
+          "eeVelCmS": [0.0, 0.0, 0.0],
+          "depthGridCm": [12.4, 12.2, 12.5, 11.8, 3.1, 11.9, 12.6, 12.1, 12.4],
+          "centerDepthCm": 3.1,
+          "objReliefCm": 0.4,
+          "tcpSurfaceZCm": 0.0,
+          "tcpClearanceCm": 7.81,
+          "holdState": "HOLDING",
+          "holdProfile": "firm",
+          "gripWidthCm": 2.1,
+          "contactState": "FREE",
+          "contactForceN": 0.14,
+          "contactDir": "none",
+          "contactSurface": "none",
+          "activeReflexes": ["GRASP_HOLD"],
+          "reflexLocked": false,
+          "minJointMargin": 24.5,
+          "wsWarn": "none",
+          "motionState": "IDLE",
+          "signals": ["holding_stable"],
+          "graspDepth": {
+            "observationId": 12,
+            "leftClearanceCm": 6.4,
+            "rightClearanceCm": 6.5,
+            "centerSurfaceZCm": 0.0,
+            "leftObservedMinCm": 6.1,
+            "rightObservedMinCm": 6.2,
+            "leftCoverage": 0.88,
+            "rightCoverage": 0.91
+          },
+          "bodyMemory": {
+            "tcpPosCm": [10.0, 2.08, 7.81],
+            "tcpRpyDeg": [0.0, 0.0, 2.3],
+            "jawAxisBase": [-0.04, 0.999, 0.0],
+            "approachAxisBase": [0.0, 0.0, -1.0],
+            "holding": true,
+            "gripWidthCm": 2.1,
+            "minJointMarginDeg": 24.5,
+            "tightestJoint": { "joint": 4, "side": "lower", "marginDeg": 24.5 },
+            "heldObject": {
+              "id": "peg",
+              "source": "tracked_from_grasp",
+              "shape": "elongated",
+              "confidence": "HIGH",
+              "disturbed": false,
+              "clipped": false,
+              "graspObsId": 4,
+              "rotSinceGraspDeg": 1.2,
+              "tcpDeltaSinceGraspCm": [2.4, 0.3, 4.2],
+              "centerCm": [11.2, 2.13, 7.81],
+              "longAxisBase": [0.999, 0.04, 0.0],
+              "axisYawDeg": 2.3,
+              "inclinationDeg": 0.0,
+              "endpointACm": [5.95, 1.92, 7.81],
+              "endpointBCm": [16.45, 2.34, 7.81],
+              "lengthCm": 10.5
+            }
+          },
+          "spatialMemory": [
+            {
+              "id": "peg",
+              "posCm": [11.2, 2.13, 7.81],
+              "state": "ATTACHED",
+              "source": "tracked_from_grasp",
+              "lastSeenObsId": 12,
+              "uncertaintyCm": 0.3,
+              "attached": true,
+              "axis3D": [0.999, 0.04, 0.0],
+              "endpointsCm": [[5.95, 1.92, 7.81], [16.45, 2.34, 7.81]],
+              "notes": "horizontal peg held near mid-rear"
+            },
+            {
+              "id": "hole_entry",
+              "posCm": [18.4, 2.1, 7.6],
+              "state": "VISIBLE",
+              "source": "base_rgbd",
+              "lastSeenObsId": 12,
+              "uncertaintyCm": 0.4,
+              "axis3D": [1.0, 0.0, 0.0],
+              "normalBase": [-1.0, 0.0, 0.0],
+              "notes": "side box slot opening seen from base camera"
+            }
+          ],
+          "localHeightmap": {
+            "size": 3,
+            "cellCm": 1.5,
+            "originBaseCm": [10.0, 2.08],
+            "gridCm": [
+              [0.0, 0.0, null],
+              [0.0, 7.8, null],
+              [0.0, 0.0, null]
+            ]
+          }
+        },
+        "rawSummary": {
+          "fingerForceN": [3.2, 3.1],
+          "forceVectorN": [0.04, 0.01, -0.13],
+          "peaks": { "contactN": 0.14 }
+        }
+      }
+    },
+    {
+      "expectOp": "move_delta",
+      "receipt": {
+        "status": "COMPLETED",
+        "note": "CONTACT_STOP",
+        "deltaCm": [0.85, 0.02, -0.01],
+        "elapsedMs": 180,
+        "motionFeedback": {
+          "executed": true,
+          "requestedDeltaCm": [2.0, 0.0, 0.0],
+          "boundedDeltaCm": [2.0, 0.0, 0.0],
+          "actualDeltaCm": [0.85, 0.02, -0.01],
+          "remainingCm": 1.15,
+          "contactStopOpposingN": 2.6,
+          "contactStopDir": "front"
+        },
+        "completionObservationId": 13,
+        "actionCaptureMonoMs": 6000,
+        "startedMonoMs": 6020,
+        "completedMonoMs": 6200
+      },
+      "telemetry": {
+        "episodeId": "ep-side-insert-001",
+        "epoch": 1,
+        "goalId": "G1_ALIGN_INSERT",
+        "observationId": 13,
+        "captureMonoMs": 6500,
+        "physicsStep": 2610,
+        "mosaicAsset": "mosaic_obs13.jpg",
+        "sensor": {
+          "eePosCm": [10.85, 2.1, 7.8],
+          "eeRpyDeg": [0.0, 0.0, 2.3],
+          "eeVelCmS": [0.0, 0.0, 0.0],
+          "depthGridCm": [12.3, 12.1, 12.4, 11.7, 3.0, 11.8, 12.5, 12.0, 12.3],
+          "centerDepthCm": 3.0,
+          "objReliefCm": 0.4,
+          "tcpSurfaceZCm": 0.0,
+          "tcpClearanceCm": 7.8,
+          "holdState": "HOLDING",
+          "holdProfile": "firm",
+          "gripWidthCm": 2.1,
+          "contactState": "SOFT_TOUCH",
+          "contactForceN": 2.6,
+          "contactDir": "front",
+          "contactSurface": "object",
+          "activeReflexes": ["GRASP_HOLD", "CONTACT_STOP"],
+          "reflexLocked": false,
+          "minJointMargin": 22.8,
+          "wsWarn": "none",
+          "motionState": "IDLE",
+          "signals": ["holding_stable", "contact_stop"],
+          "graspDepth": {
+            "observationId": 13,
+            "leftClearanceCm": 6.3,
+            "rightClearanceCm": 6.4,
+            "centerSurfaceZCm": 0.0,
+            "leftObservedMinCm": 6.0,
+            "rightObservedMinCm": 6.1,
+            "leftCoverage": 0.87,
+            "rightCoverage": 0.9
+          },
+          "bodyMemory": {
+            "tcpPosCm": [10.85, 2.1, 7.8],
+            "tcpRpyDeg": [0.0, 0.0, 2.3],
+            "jawAxisBase": [-0.04, 0.999, 0.0],
+            "approachAxisBase": [0.0, 0.0, -1.0],
+            "holding": true,
+            "gripWidthCm": 2.1,
+            "minJointMarginDeg": 22.8,
+            "tightestJoint": { "joint": 4, "side": "lower", "marginDeg": 22.8 },
+            "heldObject": {
+              "id": "peg",
+              "source": "tracked_from_grasp",
+              "shape": "elongated",
+              "confidence": "HIGH",
+              "disturbed": false,
+              "clipped": false,
+              "graspObsId": 4,
+              "rotSinceGraspDeg": 1.2,
+              "tcpDeltaSinceGraspCm": [3.25, 0.32, 4.19],
+              "centerCm": [12.05, 2.15, 7.8],
+              "longAxisBase": [0.999, 0.04, 0.0],
+              "axisYawDeg": 2.3,
+              "inclinationDeg": 0.0,
+              "endpointACm": [6.8, 1.94, 7.8],
+              "endpointBCm": [17.3, 2.36, 7.8],
+              "lengthCm": 10.5
+            }
+          },
+          "spatialMemory": [
+            {
+              "id": "peg",
+              "posCm": [12.05, 2.15, 7.8],
+              "state": "ATTACHED",
+              "source": "tracked_from_grasp",
+              "lastSeenObsId": 13,
+              "uncertaintyCm": 0.3,
+              "attached": true,
+              "axis3D": [0.999, 0.04, 0.0],
+              "endpointsCm": [[6.8, 1.94, 7.8], [17.3, 2.36, 7.8]],
+              "notes": "horizontal peg held near mid-rear"
+            },
+            {
+              "id": "hole_entry",
+              "posCm": [18.4, 2.1, 7.6],
+              "state": "VISIBLE",
+              "source": "base_rgbd",
+              "lastSeenObsId": 12,
+              "uncertaintyCm": 0.4,
+              "axis3D": [1.0, 0.0, 0.0],
+              "normalBase": [-1.0, 0.0, 0.0],
+              "notes": "side box slot opening seen from base camera"
+            }
+          ],
+          "localHeightmap": {
+            "size": 3,
+            "cellCm": 1.5,
+            "originBaseCm": [10.85, 2.1],
+            "gridCm": [
+              [0.0, 0.0, null],
+              [0.0, 7.8, null],
+              [0.0, 0.0, null]
+            ]
+          }
+        },
+        "rawSummary": {
+          "fingerForceN": [3.3, 3.2],
+          "forceVectorN": [-2.58, -0.18, -0.25],
+          "peaks": { "contactN": 2.6 }
+        }
+      }
+    },
+    {
+      "expectOp": "move_delta",
+      "receipt": {
+        "status": "COMPLETED",
+        "deltaCm": [0.5, 0.0, -0.4],
+        "elapsedMs": 140,
+        "motionFeedback": {
+          "executed": true,
+          "requestedDeltaCm": [0.5, 0.0, -0.4],
+          "boundedDeltaCm": [0.5, 0.0, -0.4],
+          "actualDeltaCm": [0.5, 0.0, -0.4],
+          "remainingCm": 0.0
+        },
+        "completionObservationId": 15,
+        "actionCaptureMonoMs": 7000,
+        "startedMonoMs": 7020,
+        "completedMonoMs": 7160
+      },
+      "telemetry": {
+        "episodeId": "ep-side-insert-001",
+        "epoch": 2,
+        "goalId": "G2_MICRO_ALIGN_INSERT",
+        "observationId": 15,
+        "captureMonoMs": 7500,
+        "physicsStep": 2680,
+        "mosaicAsset": "mosaic_obs15.jpg",
+        "sensor": {
+          "eePosCm": [11.35, 2.1, 7.4],
+          "eeRpyDeg": [0.0, 0.0, 2.3],
+          "eeVelCmS": [0.0, 0.0, 0.0],
+          "depthGridCm": [12.3, 12.1, 12.4, 11.7, 3.0, 11.8, 12.5, 12.0, 12.3],
+          "centerDepthCm": 3.0,
+          "objReliefCm": 0.4,
+          "tcpSurfaceZCm": 0.0,
+          "tcpClearanceCm": 7.4,
+          "holdState": "HOLDING",
+          "holdProfile": "firm",
+          "gripWidthCm": 2.1,
+          "contactState": "FREE",
+          "contactForceN": 0.2,
+          "contactDir": "none",
+          "contactSurface": "none",
+          "activeReflexes": ["GRASP_HOLD"],
+          "reflexLocked": false,
+          "minJointMargin": 22.4,
+          "wsWarn": "none",
+          "motionState": "IDLE",
+          "signals": ["holding_stable"]
+        }
+      }
+    }
+  ],
+  "highResSnapshots": [
+    {
+      "observationId": 10,
+      "captureMonoMs": 5000,
+      "physicsStep": 2500,
+      "baseAsset": "base_hole_visible_obs10.jpg",
+      "wristAsset": "wrist_occluded_obs10.jpg",
+      "sideAsset": "side_view_obs10.jpg"
+    },
+    {
+      "observationId": 13,
+      "captureMonoMs": 6500,
+      "physicsStep": 2610,
+      "baseAsset": "base_hole_visible_obs13.jpg",
+      "wristAsset": "wrist_occluded_obs13.jpg",
+      "sideAsset": "side_view_obs13.jpg"
+    },
+    {
+      "observationId": 15,
+      "captureMonoMs": 7500,
+      "physicsStep": 2680,
+      "baseAsset": "base_hole_visible_obs13.jpg",
+      "wristAsset": "wrist_occluded_obs13.jpg",
+      "sideAsset": "side_view_obs13.jpg"
+    }
+  ],
+  "brainResponses": [
+    {
+      "diagnosis": "The peg is securely held horizontally along +X while the wrist camera is occluded; measure the box slot from the base camera and perform a bounded advance along +X.",
+      "facts_patch": [
+        "peg_axis: horizontal +X, length 10.5cm, held firm",
+        "wrist_camera: occluded by held peg; use base camera for slot alignment"
+      ],
+      "queue_op": "REPLACE_ALL",
+      "request_recovery": false,
+      "goals": [
+        {
+          "goalId": "G1_ALIGN_INSERT",
+          "kind": "TRANSPORT",
+          "objective": "Measure the slot entry from the base camera and advance the peg tip along +X toward the slot.",
+          "visualAnchor": "Peg tip approaching the box side slot in the base view.",
+          "relevantFacts": [
+            "wrist_camera: occluded by held peg; use base camera for slot alignment"
+          ],
+          "approxTargetCm": [18.4, 2.1, 7.6],
+          "approachHint": "side",
+          "constraints": {
+            "maxStepCm": 2.5,
+            "speedScale": 0.4,
+            "holdProfile": "firm",
+            "keepLevel": true,
+            "touchStopN": 2.5
+          },
+          "successCriteria": "The peg tip enters the side slot without hard collision.",
+          "abortConditions": [
+            "Opposing contact stops forward advance before the peg enters the slot."
+          ],
+          "timeoutMs": 15000
+        }
+      ]
+    },
+    {
+      "diagnosis": "Forward advance paused via CONTACT_STOP after 0.85cm actual +X displacement with 2.6N opposing front contact; base measurement shows slot Z=7.45cm is 0.35cm below peg tip Z=7.8cm.",
+      "facts_patch": [
+        "slot_offset: hole_entry Z=7.45cm is 0.35cm below current peg tip Z=7.8cm",
+        "contact_stop_lesson: front rim touch at x=17.3cm; lower by 0.4cm before advancing"
+      ],
+      "spatial_memory_patch": {
+        "upsert": [
+          {
+            "id": "hole_entry",
+            "posCm": [18.4, 2.1, 7.45],
+            "source": "base_rgbd",
+            "radiusCm": 1.2,
+            "attached": false,
+            "axis3D": [1.0, 0.0, 0.0],
+            "normalBase": [-1.0, 0.0, 0.0],
+            "notes": "slot center confirmed 0.35cm below peg tip"
+          }
+        ]
+      },
+      "queue_op": "REPLACE_ALL",
+      "request_recovery": false,
+      "goals": [
+        {
+          "goalId": "G2_MICRO_ALIGN_INSERT",
+          "kind": "TRANSPORT",
+          "objective": "Lower TCP by 0.4cm and advance gently along +X to seat the peg into the side slot.",
+          "visualAnchor": "Peg tip aligned with the center of the side slot in the base view.",
+          "relevantFacts": [
+            "slot_offset: hole_entry Z=7.45cm is 0.35cm below current peg tip Z=7.8cm",
+            "wrist_camera: occluded by held peg; use base camera for slot alignment"
+          ],
+          "approxTargetCm": [18.4, 2.1, 7.45],
+          "approachHint": "side",
+          "constraints": {
+            "maxStepCm": 2.0,
+            "speedScale": 0.3,
+            "holdProfile": "firm",
+            "keepLevel": true,
+            "touchStopN": 1.8
+          },
+          "successCriteria": "The peg advances smoothly into the slot without rim contact.",
+          "abortConditions": [
+            "Repeated CONTACT_STOP or grip loss."
+          ],
+          "timeoutMs": 15000
+        }
+      ]
+    },
+    {
+      "diagnosis": "The peg has advanced cleanly into the side slot.",
+      "queue_op": "TASK_DONE",
+      "request_recovery": false,
+      "goals": []
+    }
+  ],
+  "cerebellumResponses": [
+    "In the base view, the peg tip appears aligned near the box slot while the wrist view is occluded by the held peg.\nmeasure_pixel base 176 122\nmove_delta 2 0 0 0.4\n",
+    "In the base view, the peg tip appears paused against the slot rim while the wrist view remains occluded.\nalert blocked\n",
+    "In the base view, the peg tip appears slightly above the slot center while the wrist view is occluded.\nmove_delta 0.5 0 -0.4 0.3\ndone\n"
+  ]
+}
