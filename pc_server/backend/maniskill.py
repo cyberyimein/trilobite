@@ -96,6 +96,7 @@ class ManiSkillBackend:
         self._arm_grip_hold: dict[str, float] = {}
         self._arm_grasped: dict[str, bool] = {}
         self._arm_ee_vel: dict[str, tuple[float, float, float]] = {}
+        self._arm_home_rpy_deg: dict[str, tuple[float, float, float]] = {}
         self.env_step_count = 0
         self._init_arm_descriptors()
         if observation_mode not in {"vision", "sensors", "oracle"}:
@@ -160,6 +161,8 @@ class ManiSkillBackend:
         self.active_arm_id = arm_id
         self.grasped = bool(self._arm_grasped.get(arm_id, False))
         self.ee_vel_cm_s = self._arm_ee_vel.get(arm_id, (0.0, 0.0, 0.0))
+        if arm_id in self._arm_home_rpy_deg:
+            self.home_rpy_deg = self._arm_home_rpy_deg[arm_id]
         self._refresh_robot_state()
 
     def get_arms_summary(self) -> dict[str, dict[str, Any]]:
@@ -604,8 +607,15 @@ class ManiSkillBackend:
         self.env_step_count = 0
         if self.is_dual_arm:
             self._init_arm_descriptors()
+            self._arm_home_rpy_deg = {}
+            orig_arm = self.active_arm_id
+            for aid in self.arm_descriptors:
+                self.active_arm_id = aid
+                self._refresh_robot_state()
+                self._arm_home_rpy_deg[aid] = tuple(float(v) for v in self.ee_rpy_deg)
+            self.active_arm_id = orig_arm
         self._refresh_robot_state()
-        self.home_rpy_deg = tuple(float(v) for v in self.ee_rpy_deg)
+        self.home_rpy_deg = getattr(self, "_arm_home_rpy_deg", {}).get(self.active_arm_id, tuple(float(v) for v in self.ee_rpy_deg))
         result: dict[str, Any] = {
             "episodeId": self._episode_id,
             "observation": self.capture_observation(),
@@ -1043,6 +1053,10 @@ class ManiSkillBackend:
             arm = state["arm"]
             delta_cm = tuple(float(next_pos_cm[i]) - float(cur_pos_cm[i]) for i in range(3))
             rot_delta_deg = self._base_rot_delta_deg(cur_rpy_deg, next_rpy_deg)
+            if self.is_dual_arm and self.active_arm_id in self.arm_descriptors:
+                desc = self.arm_descriptors[self.active_arm_id]
+                delta_cm = desc.delta_world_to_base_cm(delta_cm)
+                rot_delta_deg = desc.delta_world_to_base_cm(rot_delta_deg)
             # Construct pure geometric delta action (gain = 1.0, no PD amplification) matching
             # PDEEPoseController's root_translation:root_aligned_body_rotation sign convention.
             raw_pos = [max(-1.0, min(1.0, float(v) / PD_ACTION_POS_SCALE_CM)) for v in delta_cm]

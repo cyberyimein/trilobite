@@ -330,6 +330,7 @@ export class DecisionScheduler {
     let goal = queue.activeGoal
     if (!goal || frame.episodeId !== queue.episodeId || frame.epoch !== queue.epoch) return
     if (frame.goalId && frame.goalId !== goal.goalId) return
+    if (goal.armId && frame.armId && frame.armId !== goal.armId) return
     if (!queue.goalAcked || queue.locked || this.reflexFrozen || this.exploreFrozen) return
     if (frame.sensor.reflexLocked === true) {
       this.reflexFrozen = true
@@ -364,6 +365,7 @@ export class DecisionScheduler {
     }
 
     if (frame.epoch !== goal.epoch || (frame.goalId && frame.goalId !== goal.goalId)) return
+    if (goal.armId && frame.armId && frame.armId !== goal.armId) return
     if (this.lastVisualVerificationObservationId === frame.observationId) return
     if (frame.sensor.holdState === 'CLOSING' || frame.sensor.holdState === 'SLIP_COMPENSATING') return
     if (

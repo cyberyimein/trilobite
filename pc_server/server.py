@@ -309,6 +309,9 @@ def build_telemetry_message(
         "objReliefCm": "unknown" if mode == "vision" else obj_relief,
         "signals": [] if mode == "vision" else signals,
     })
+    if getattr(executor.backend, "is_dual_arm", False) and mode != "vision":
+        sensor["activeArmId"] = raw_dict.get("_snapshotArmId", executor.active_arm_id)
+        sensor["arms"] = raw_dict.get("_snapshotArms", executor.backend.get_arms_summary())
     frame: dict[str, Any] = {
         "type": message_type,
         "episodeId": wire.get("episodeId", executor.episode_id),

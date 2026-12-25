@@ -125,6 +125,19 @@ export function formatSensorPacket(frame: TelemetryFrame, bodyConfig: BodyConfig
     })
     lines.push(`SPATIAL_MEMORY: ${entries.join(' ; ')}`)
   }
+  const arms = (sensor as Record<string, unknown>).arms
+  if (arms && typeof arms === 'object' && !Array.isArray(arms)) {
+    const activeArm = typeof (sensor as Record<string, unknown>).activeArmId === 'string'
+      ? String((sensor as Record<string, unknown>).activeArmId)
+      : ''
+    const armParts = Object.entries(arms as Record<string, Record<string, unknown>>).map(([aid, st]) => {
+      const pos = Array.isArray(st?.tcpWorldCm) ? vector(st.tcpWorldCm) : UNKNOWN
+      const grip = st?.grasped ? 'HOLDING' : 'OPEN'
+      const tag = aid === activeArm ? `${aid}(SELF)` : `${aid}(PEER)`
+      return `${tag}: tcp=(${pos})cm grip=${grip}`
+    })
+    if (armParts.length) lines.push(`DUAL_ARMS: ${armParts.join(' | ')}`)
+  }
   const hm = sensor.localHeightmap
   if (hm && typeof hm === 'object' && Array.isArray(hm.gridCm)) {
     const rows = hm.gridCm.map((row) =>
