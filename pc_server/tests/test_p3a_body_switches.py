@@ -13,7 +13,7 @@ from pc_server.body.config import (
     load_body_config,
     parse_body_config,
 )
-import pc_server.motion_controller as motion_ctrl_mod
+import pc_server.motion.controller as motion_ctrl_mod
 from pc_server.maniskill_env import MockSimBackend
 
 grasp_depth_mod = importlib.import_module("pc_server.body.grasp_depth")

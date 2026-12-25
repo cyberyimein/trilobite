@@ -42,9 +42,9 @@ from .config.perception import (
     MIN_VALID_DEPTH_CM,
 )
 from .config.timing import DEFAULT_FAST_FPS, MANISKILL_WATCHDOG_TIMEOUT_MS, WS_IDLE_TIMEOUT_S
-from .contact import estimate_contact
-from .maniskill_env import ManiSkillBackend, MockSimBackend
-from .simulation_clock import SimulationClock
+from .reflex.contact import estimate_contact
+from .backend.maniskill import ManiSkillBackend, MockSimBackend
+from .backend.clock import SimulationClock
 
 
 class LatestFrameBuffer:

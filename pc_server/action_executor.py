@@ -30,17 +30,17 @@ from .config.timing import (
     PAUSED_MIN_VALIDITY_MS,
     RECOVERY_OBS_MAX_AGE_MS,
 )
-from .body_memory import BodyMemory
-from .contact import estimate_contact
+from .backend.maniskill import MockSimBackend, SimBackend
 from .body.config import BodyConfig, get_body_config
 from .body.grasp_depth import grasp_depth, grasp_depth_center_only
-from .joint_guard import guarded_move
 from .explore_session import ExploreSessionManager
-from .maniskill_env import MockSimBackend, SimBackend
-from .motion_controller import MotionController, MotionError
-from .motion_preview import preview_motion_candidates
-from .reflex_engine import HoldState, ReflexEngine
-from .spatial_memory import DynamicSpatialMemory
+from .memory.body import BodyMemory
+from .memory.spatial import DynamicSpatialMemory
+from .motion.controller import MotionController, MotionError
+from .motion.preview import preview_motion_candidates
+from .reflex.contact import estimate_contact
+from .reflex.engine import HoldState, ReflexEngine
+from .reflex.joint_guard import guarded_move
 
 
 TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED", "STALE"}
