@@ -412,6 +412,7 @@ export type HighResSnapshot = {
   episodeId?: string
   type?: 'snapshot'
   baseRgb?: RgbImageData
+  baseHeightRgb?: RgbImageData
   wristRgb?: RgbImageData
   sideRgb?: RgbImageData
   sensor?: SensorPacket

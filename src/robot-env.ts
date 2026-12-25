@@ -52,7 +52,7 @@ export interface RobotEnv {
   submitOpcode(action: RobotAction): Promise<SubmitResult>
   requestRecovery(episodeId: string, requestId: string, lockId: string): Promise<RecoveryAck>
   preempt(req: PreemptRequest): Promise<PreemptAck>
-  highResSnapshot(signal?: AbortSignal): Promise<HighResSnapshot>
+  highResSnapshot(signal?: AbortSignal, options?: { includeBaseDepth?: boolean }): Promise<HighResSnapshot>
   evaluate(signal?: AbortSignal): Promise<EvaluateResult>
   health(signal?: AbortSignal): Promise<Record<string, unknown>>
   close(): Promise<void> | void
@@ -139,6 +139,7 @@ export function normalizeHighResSnapshot(value: unknown): HighResSnapshot {
     ...value,
     type: 'snapshot',
     ...(baseRgb !== undefined && { baseRgb: baseRgb as HighResSnapshot['baseRgb'] }),
+    ...(value.baseHeightRgb !== undefined && { baseHeightRgb: value.baseHeightRgb as HighResSnapshot['baseHeightRgb'] }),
     ...(wristRgb !== undefined && { wristRgb: wristRgb as HighResSnapshot['wristRgb'] }),
     ...(sideRgb !== undefined && { sideRgb: sideRgb as HighResSnapshot['sideRgb'] }),
   }
@@ -558,8 +559,9 @@ export class ManiSkillRobotEnv implements RobotEnv {
     return (await response) as unknown as ExploreSummaryAck
   }
 
-  async highResSnapshot(signal?: AbortSignal) {
-    return normalizeHighResSnapshot(await this.http('/snapshot/highres', signal ? { signal } : undefined))
+  async highResSnapshot(signal?: AbortSignal, options?: { includeBaseDepth?: boolean }) {
+    const path = options?.includeBaseDepth ? '/snapshot/highres?include_base_depth=1' : '/snapshot/highres'
+    return normalizeHighResSnapshot(await this.http(path, signal ? { signal } : undefined))
   }
 
   async evaluate(signal?: AbortSignal) {
@@ -1197,7 +1199,7 @@ export class MockRobotEnv implements RobotEnv {
     return frame
   }
 
-  async highResSnapshot(): Promise<HighResSnapshot> {
+  async highResSnapshot(_signal?: AbortSignal, options?: { includeBaseDepth?: boolean }): Promise<HighResSnapshot> {
     return {
       type: 'snapshot',
       episodeId: this.episodeId,
@@ -1206,6 +1208,9 @@ export class MockRobotEnv implements RobotEnv {
       physicsStep: this.currentFrame?.physicsStep,
       sensor: { ...this.sensor },
       mosaicJpegB64: this.currentFrame?.mosaicJpegB64,
+      ...(options?.includeBaseDepth && this.currentFrame?.mosaicJpegB64
+        ? { baseHeightRgb: this.currentFrame.mosaicJpegB64 }
+        : {}),
     }
   }
 

@@ -52,6 +52,10 @@ REGION_EDGE_CM = 0.35
 REGION_MAX_SLOPE_STEP_CM = 4.0
 REGION_AXIS_MIN_VARIANCE_RATIO = 3.0
 REGION_PLANAR_RMS_CM = 0.12
+# Fixed base-camera on-demand height map (Z in base frame, cm)
+BASE_HEIGHT_MIN_CM: float = 0.0
+BASE_HEIGHT_MAX_CM: float = 20.0
+BASE_HEIGHT_CONTOUR_STEP_CM: float = 4.0
 # Approximate parallel finger envelope in wrist-image axes, pending calibration.
 FINGER_BELOW_TCP_CM = 1.2
 FINGER_THICKNESS_CM = 1.0

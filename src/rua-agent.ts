@@ -68,6 +68,7 @@ export class RuaAgent {
   private recoveryDenials = new Map<string, number>()
   private brainRetryTimer?: ReturnType<typeof setTimeout>
   private brainValidationFailures = 0
+  private consecutiveBaseDepthViews = 0
   private lookaheadRequestedForGoalId?: string
   private wakes = 0
   private done = false
@@ -120,6 +121,7 @@ export class RuaAgent {
     if (this.brainRetryTimer) clearTimeout(this.brainRetryTimer)
     this.brainRetryTimer = undefined
     this.brainValidationFailures = 0
+    this.consecutiveBaseDepthViews = 0
 
     const terminal = new Promise<RuaResult>((resolve) => {
       this.finish = resolve
@@ -372,14 +374,21 @@ export class RuaAgent {
     if (latest) void this.scheduler.onTelemetry(latest)
   }
 
-  private async buildWakeBundle(events: WakeEvent[], wakeSignal?: AbortSignal): Promise<WakeBundle> {
+  private async buildWakeBundle(
+    events: WakeEvent[],
+    wakeSignal?: AbortSignal,
+    options?: { includeBaseDepth?: boolean },
+  ): Promise<WakeBundle> {
     let highResSnapshot
     let snapshotError: string | undefined
     const snapshotSignal = wakeSignal && this.runAbortController
       ? AbortSignal.any([wakeSignal, this.runAbortController.signal])
       : wakeSignal ?? this.runAbortController?.signal
     try {
-      highResSnapshot = await this.options.env.highResSnapshot(snapshotSignal)
+      highResSnapshot = await this.options.env.highResSnapshot(
+        snapshotSignal,
+        options?.includeBaseDepth ? { includeBaseDepth: true } : undefined,
+      )
     } catch (error) {
       snapshotError = 'High-resolution snapshot unavailable: ' + String(error)
     }
@@ -482,6 +491,48 @@ export class RuaAgent {
       await this.fail(turn.plan.fail_reason ?? 'brain_task_failed')
       return
     }
+    if (turn.plan.queue_op === 'VIEW_BASE_DEPTH') {
+      this.brain.commitTurn(turn.rawText, turn.factsPatch)
+      this.consecutiveBaseDepthViews++
+      const disabledInVision = this.perception.mode === 'vision'
+      const limitReached = this.consecutiveBaseDepthViews > 2
+      if (disabledInVision || limitReached) {
+        const detail = disabledInVision
+          ? 'Fixed base-camera height map is disabled in vision mode; proceed using RGB views only.'
+          : 'Base height map was already inspected twice consecutively without moving; proceed with an actionable plan or terminal decision.'
+        this.traceEvent('base_depth_view', { ok: false, reason: disabledInVision ? 'vision_mode_disabled' : 'consecutive_limit' })
+        const follow = await this.buildWakeBundle([{ code: 'BASE_DEPTH_UNAVAILABLE', priority: 'P2', detail }], context.signal)
+        if (context.isCurrent() && !this.terminalStarted) {
+          await this.handleBrainWake(follow, context)
+        }
+        return
+      }
+      const follow = await this.buildWakeBundle(
+        [{ code: 'BASE_DEPTH_READY', priority: 'P2', detail: 'Fixed base-camera height map Z (cm) attached.' }],
+        context.signal,
+        { includeBaseDepth: true },
+      )
+      const hasHeight = !!follow.highResSnapshot?.baseHeightRgb
+      this.traceEvent('base_depth_view', {
+        ok: hasHeight,
+        observationId: follow.highResSnapshot?.observationId,
+        wakeGeneration: context.wakeGeneration,
+      })
+      if (hasHeight && typeof follow.highResSnapshot?.baseHeightRgb === 'string' && this.options.trace) {
+        const cleaned = follow.highResSnapshot.baseHeightRgb.replace(/^data:image\/jpeg;base64,/, '')
+        if (cleaned) {
+          this.options.trace.frame(
+            { jpeg: Buffer.from(cleaned, 'base64'), cursor: '—', width: 256, height: 304 },
+            `[BASE HEIGHT MAP #${follow.highResSnapshot?.observationId ?? 0}]`,
+          )
+        }
+      }
+      if (context.isCurrent() && !this.terminalStarted) {
+        await this.handleBrainWake(follow, context)
+      }
+      return
+    }
+    this.consecutiveBaseDepthViews = 0
     if (turn.plan.queue_op === 'EXPLORE') {
       this.brain.commitTurn(turn.rawText, turn.factsPatch)
       await this.runExploreSession(turn.plan.explore_objective ?? turn.plan.diagnosis, context)

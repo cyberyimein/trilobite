@@ -23,6 +23,12 @@ except ImportError:
 
 from .action_executor import ActionExecutor, TERMINAL_STATUSES
 from .config.explore import NORMAL_IMAGE_SIZE
+from .config.perception import (
+    BASE_HEIGHT_CONTOUR_STEP_CM,
+    BASE_HEIGHT_MAX_CM,
+    BASE_HEIGHT_MIN_CM,
+    MIN_VALID_DEPTH_CM,
+)
 from .config.timing import DEFAULT_FAST_FPS, MANISKILL_WATCHDOG_TIMEOUT_MS, WS_IDLE_TIMEOUT_S
 from .contact import estimate_contact
 from .maniskill_env import ManiSkillBackend, MockSimBackend
@@ -252,6 +258,147 @@ def _draw_base_axes_hud(
         draw.ellipse((ox - 2, oy - 2, ox + 2, oy + 2), fill=(240, 240, 240))
     except (TypeError, ValueError, IndexError):
         return
+
+
+def _height_colormap_rgb(z_cm: Any, valid: Any) -> Any:
+    """Map base-frame height Z (cm) over [BASE_HEIGHT_MIN_CM, BASE_HEIGHT_MAX_CM] to vivid RGB."""
+    import numpy as np
+
+    lo = float(BASE_HEIGHT_MIN_CM)
+    hi = float(BASE_HEIGHT_MAX_CM)
+    span = max(hi - lo, 1e-6)
+    t = np.clip((z_cm - lo) / span, 0.0, 1.0)
+    # 5-stop perceptual ramp: 0=navy, 5=cyan, 10=green, 15=yellow, 20+=red
+    stops = np.array([0.0, 0.25, 0.50, 0.75, 1.0], dtype=np.float32)
+    colors = np.array(
+        [
+            [18.0, 36.0, 108.0],
+            [0.0, 196.0, 224.0],
+            [48.0, 218.0, 72.0],
+            [248.0, 220.0, 32.0],
+            [235.0, 52.0, 32.0],
+        ],
+        dtype=np.float32,
+    )
+    flat = t.reshape(-1)
+    r = np.interp(flat, stops, colors[:, 0])
+    g = np.interp(flat, stops, colors[:, 1])
+    b = np.interp(flat, stops, colors[:, 2])
+    rgb = np.stack([r, g, b], axis=-1).reshape((*z_cm.shape, 3))
+    rgb[~valid] = 0.0
+    return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+
+
+def render_base_height_jpeg_b64(raw_observation: dict[str, Any] | None) -> str | None:
+    """Render a calibrated base-frame Z height map (cm) from the fixed base RGB-D camera."""
+    if not isinstance(raw_observation, dict):
+        return None
+    calibrations = raw_observation.get("calibrations")
+    cal = calibrations.get("base") if isinstance(calibrations, dict) else None
+    if cal is None or not cal.valid_geometry():
+        return None
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        width = int(getattr(cal, "width", 0))
+        height = int(getattr(cal, "height", 0))
+        if width <= 0 or height <= 0:
+            return None
+
+        # Fast vectorized path when raw numpy depth map is present in cameraViews
+        depth_cm: Any = None
+        views = raw_observation.get("cameraViews")
+        if isinstance(views, dict):
+            base_view = views.get("base_camera")
+            if base_view is None:
+                for name, view in views.items():
+                    if "base" in str(name).lower() and isinstance(view, dict):
+                        base_view = view
+                        break
+            raw_depth = base_view.get("depth") if isinstance(base_view, dict) else None
+            if raw_depth is not None:
+                dtype_str = str(getattr(raw_depth, "dtype", ""))
+                arr = raw_depth.detach().cpu().numpy() if hasattr(raw_depth, "detach") else np.asarray(raw_depth)
+                while arr.ndim > 3 and arr.shape[0] == 1:
+                    arr = arr[0]
+                if arr.ndim == 3 and arr.shape[-1] == 1:
+                    arr = arr[..., 0]
+                if arr.ndim == 2 and arr.shape[0] > 0 and arr.shape[1] > 0:
+                    arr_f = arr.astype(np.float32, copy=False)
+                    if "int" in dtype_str:
+                        arr_f = arr_f / 10.0
+                    else:
+                        arr_f = arr_f * 100.0
+                    if arr_f.shape != (height, width):
+                        ys = np.clip(np.round(np.arange(height, dtype=np.float32) / float(cal.scale_y)).astype(np.int32), 0, arr_f.shape[0] - 1)
+                        xs = np.clip(np.round(np.arange(width, dtype=np.float32) / float(cal.scale_x)).astype(np.int32), 0, arr_f.shape[1] - 1)
+                        depth_cm = arr_f[np.ix_(ys, xs)]
+                    else:
+                        depth_cm = arr_f
+
+        if depth_cm is None:
+            depth_cm = np.full((height, width), np.nan, dtype=np.float32)
+            for row in range(height):
+                for col in range(width):
+                    d_val = cal.depth_at(col, row)
+                    if d_val is not None and math.isfinite(d_val):
+                        depth_cm[row, col] = float(d_val)
+
+        valid = np.isfinite(depth_cm) & (depth_cm > float(MIN_VALID_DEPTH_CM))
+        us = np.arange(width, dtype=np.float32)[None, :]
+        vs = np.arange(height, dtype=np.float32)[:, None]
+        safe_d = np.where(valid, depth_cm, 0.0)
+        x_c = (us / float(cal.scale_x) + float(cal.crop_x) - float(cal.cx)) * safe_d / float(cal.fx)
+        y_c = (vs / float(cal.scale_y) + float(cal.crop_y) - float(cal.cy)) * safe_d / float(cal.fy)
+        row_z = cal.T_base_cam[2]
+        z_base = (
+            float(row_z[0]) * x_c
+            + float(row_z[1]) * y_c
+            + float(row_z[2]) * safe_d
+            + float(row_z[3])
+        )
+        rgb = _height_colormap_rgb(z_base, valid)
+
+        # Crisp contour lines every BASE_HEIGHT_CONTOUR_STEP_CM (4 cm) on valid pixels
+        step = float(BASE_HEIGHT_CONTOUR_STEP_CM)
+        if step > 0:
+            bins = np.floor(np.where(valid, z_base, 0.0) / step).astype(np.int32)
+            contour = np.zeros((height, width), dtype=bool)
+            contour[:, 1:] |= valid[:, 1:] & valid[:, :-1] & (bins[:, 1:] != bins[:, :-1])
+            contour[1:, :] |= valid[1:, :] & valid[:-1, :] & (bins[1:, :] != bins[:-1, :])
+            rgb[contour] = (rgb[contour].astype(np.float32) * 0.35).astype(np.uint8)
+
+        tile = Image.fromarray(rgb, mode="RGB")
+        if tile.size != (NORMAL_IMAGE_SIZE, NORMAL_IMAGE_SIZE) and max(tile.size) < NORMAL_IMAGE_SIZE:
+            tile = tile.resize((NORMAL_IMAGE_SIZE, NORMAL_IMAGE_SIZE), Image.Resampling.NEAREST)
+        tile_w, tile_h = tile.size
+        hud_h = 48
+        canvas = Image.new("RGB", (tile_w, tile_h + hud_h), (12, 16, 20))
+        canvas.paste(tile, (0, 0))
+        hud = ImageDraw.Draw(canvas)
+        hud.line((0, tile_h, tile_w, tile_h), fill=(70, 82, 96), width=1)
+        hud.text((6, tile_h + 4), f"BASE HEIGHT Z (cm) | CONTOUR={int(step)}cm | BLACK=UNK", fill=(235, 245, 255))
+        bar_x0, bar_x1 = 8, tile_w - 8
+        bar_y0, bar_y1 = tile_h + 20, tile_h + 30
+        bar_w = max(1, bar_x1 - bar_x0)
+        grad_z = np.linspace(float(BASE_HEIGHT_MIN_CM), float(BASE_HEIGHT_MAX_CM), bar_w, dtype=np.float32)[None, :]
+        grad_rgb = _height_colormap_rgb(grad_z, np.ones_like(grad_z, dtype=bool))
+        bar_img = Image.fromarray(np.repeat(grad_rgb, bar_y1 - bar_y0, axis=0), mode="RGB")
+        canvas.paste(bar_img, (bar_x0, bar_y0))
+        hud.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline=(140, 155, 170), width=1)
+        ticks = [0, 4, 8, 12, 16, 20]
+        for tick in ticks:
+            frac = (tick - float(BASE_HEIGHT_MIN_CM)) / max(float(BASE_HEIGHT_MAX_CM) - float(BASE_HEIGHT_MIN_CM), 1e-6)
+            tx = int(round(bar_x0 + frac * (bar_w - 1)))
+            label = f"{tick}+" if tick == 20 else str(tick)
+            lx = max(2, min(tile_w - 20, tx - 4))
+            hud.text((lx, tile_h + 33), label, fill=(205, 220, 235))
+        stream = BytesIO()
+        canvas.save(stream, format="JPEG", quality=85)
+        return base64.b64encode(stream.getvalue()).decode("ascii")
+    except Exception:
+        return None
 
 
 def _mosaic_jpeg_b64(
@@ -781,9 +928,14 @@ def create_app(
         return result
 
     @app.get("/snapshot/highres", dependencies=auth_dependencies)
-    async def highres_snapshot() -> dict[str, Any]:
+    async def highres_snapshot(include_base_depth: bool = False) -> dict[str, Any]:
         observation = await asyncio.to_thread(service.capture_observation)
-        return build_telemetry_message(service, observation, message_type="snapshot")
+        payload = build_telemetry_message(service, observation, message_type="snapshot")
+        if include_base_depth and getattr(service.backend, "observation_mode", "sensors") != "vision":
+            height_b64 = await asyncio.to_thread(render_base_height_jpeg_b64, observation)
+            if height_b64:
+                payload["baseHeightRgb"] = height_b64
+        return payload
 
     def _format_explore_response(res: dict[str, Any]) -> dict[str, Any]:
         out = dict(res)

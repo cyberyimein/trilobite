@@ -211,3 +211,44 @@ class DepthTests(unittest.TestCase):
         self.assertEqual(len(r_step["surfaces"]), 2)
         zs = sorted(round(s["posCm"][2], 2) for s in r_step["surfaces"])
         self.assertEqual(zs, [7.35, 8.85])
+
+    def test_render_base_height_map_distinguishes_elevation_and_unknown(self):
+        import base64
+        from io import BytesIO
+        try:
+            import numpy as _np  # noqa: F401
+            from PIL import Image
+        except ImportError:
+            self.skipTest("requires PIL and numpy")
+        from pc_server.server import render_base_height_jpeg_b64
+
+        # Top-down camera at z=30 cm looking straight down (-Z):
+        # left half tabletop z=0 cm (d=30), right-top upright peg z=15 cm (d=15), bottom-right NaN
+        def sampler(u: float, v: float) -> float:
+            if u >= 96 and v >= 96:
+                return math.nan
+            if u >= 96 and v < 64:
+                return 15.0
+            return 30.0
+
+        cal = CameraCalibration(
+            100, 100, 64, 64, 128, 128,
+            T_base_cam=((1, 0, 0, 0), (0, -1, 0, 0), (0, 0, -1, 30), (0, 0, 0, 1)),
+            depth_sampler=sampler,
+        )
+        obs = dict(episodeId="test", observationId=12, captureMonoMs=0, physicsStep=0, calibrations={"base": cal})
+        b64 = render_base_height_jpeg_b64(obs)
+        self.assertIsNotNone(b64)
+        img = Image.open(BytesIO(base64.b64decode(b64)))
+        self.assertEqual(img.size, (256, 304))  # 256x256 height map + 48px legend bar
+        # Tabletop (z=0 cm) -> navy blue (B > R)
+        table_rgb = img.getpixel((40, 40))
+        self.assertGreater(table_rgb[2], table_rgb[0] + 40)
+        # Elevated peg top (z=15 cm) -> bright yellow (R > 200, G > 180, B < 90)
+        peg_rgb = img.getpixel((220, 40))
+        self.assertGreater(peg_rgb[0], 200)
+        self.assertGreater(peg_rgb[1], 180)
+        self.assertLess(peg_rgb[2], 90)
+        # Missing/NaN region -> near-black
+        unk_rgb = img.getpixel((220, 220))
+        self.assertLess(max(unk_rgb), 20)

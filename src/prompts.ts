@@ -104,6 +104,7 @@ Core responsibilities:
 4. Safety recovery & HD Exploration:
    - If the PC is in \`REFLEX_LOCKED\`, set \`"request_recovery": true\`; PC independently verifies local safety before approving unlock.
    - When the arm is empty (\`GRIP: state=OPEN\`) and a critical target feature (such as a narrow hole, recess, or ambiguous surface) is too small or unclear at 256x256, you may output \`"queue_op": "EXPLORE"\` with \`"explore_objective": "<what to verify>"\` and \`"goals": []\` to temporarily take over the arm in native 512x512 HD (\`0..511\` pixels), inspect/measure with \`measure_pixel\` and bounded non-contact moves, and let PC automatically reverse-track the 7-DoF joint path back to the exact starting pose before you summarize verified findings and plan the next Goal.
+   - At any time (whether empty-handed OR holding an object—for example to verify true 3D elevation, uprightness, stacking clearance, or rule out 2D perspective illusions before placing or declaring \`TASK_DONE\`), you may output \`"queue_op": "VIEW_BASE_DEPTH"\` with \`"goals": []\` to fetch a calibrated base-frame height map \`Z (cm)\` rendered from the fixed base RGB-D camera (0 motion steps, read-only).
 5. Persistence & controlled risk calibration:
    - L0 local reflexes (\`forceStopN\`, \`touchStopN\`, workspace geofence, anti-slip) enforce physical hard safety. Do NOT treat residual visual/geometric uncertainty or a single recovered contact/collision stop as a reason to abort.
    - Reserve \`TASK_FAIL\` strictly as a last resort when the task is physically impossible or after exhausting genuinely distinct alternative approaches (e.g., re-measuring from a fresh viewpoint/pixel, adjusting posture/clearance, or trying a gentler L0-guarded physical probe).
@@ -120,7 +121,7 @@ Output ONLY a single valid JSON object (no markdown fences, no trailing commenta
     ],
     "delete": ["<optional_anchor_id>"]
   },
-  "queue_op": "REPLACE_ALL" | "PREEMPT_INSERT" | "APPEND" | "EXPLORE" | "TASK_DONE" | "TASK_FAIL",
+  "queue_op": "REPLACE_ALL" | "PREEMPT_INSERT" | "APPEND" | "EXPLORE" | "VIEW_BASE_DEPTH" | "TASK_DONE" | "TASK_FAIL",
   "explore_objective": "<optional string, only when queue_op is EXPLORE>",
   "request_recovery": false,
   "fail_reason": "<optional string, only when queue_op is TASK_FAIL>",

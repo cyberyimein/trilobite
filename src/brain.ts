@@ -14,7 +14,7 @@ import type {
 } from './robot-types.ts'
 import type { WakeBundle } from './wake-manager.ts'
 
-export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'EXPLORE' | 'TASK_DONE' | 'TASK_FAIL'
+export type QueueOperation = 'REPLACE_ALL' | 'PREEMPT_INSERT' | 'APPEND' | 'EXPLORE' | 'VIEW_BASE_DEPTH' | 'TASK_DONE' | 'TASK_FAIL'
 
 export type GoalPlan = {
   diagnosis: string
@@ -89,7 +89,7 @@ const goalKinds = new Set<GoalKind>([
   'APPROACH', 'ALIGN', 'GRASP', 'TRANSPORT', 'PLACE', 'PUSH', 'INSPECT', 'RECOVER',
 ])
 const queueOperations = new Set<QueueOperation>([
-  'REPLACE_ALL', 'PREEMPT_INSERT', 'APPEND', 'EXPLORE', 'TASK_DONE', 'TASK_FAIL',
+  'REPLACE_ALL', 'PREEMPT_INSERT', 'APPEND', 'EXPLORE', 'VIEW_BASE_DEPTH', 'TASK_DONE', 'TASK_FAIL',
 ])
 const holdProfiles = new Set(['off', 'fragile', 'normal', 'firm'])
 const approachHints = new Set(['top_down', 'front', 'side', 'any'])
@@ -328,8 +328,8 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
     throw new Error('Invalid Brain response: goals must be an array with at most forty entries.')
   }
   const goals = value.goals.map((goal) => validateGoal(goal, epoch, usedIds))
-  if (queueOp === 'TASK_DONE' || queueOp === 'TASK_FAIL' || queueOp === 'EXPLORE') {
-    if (goals.length) throw new Error('Invalid Brain response: terminal/explore queue operations cannot include goals.')
+  if (queueOp === 'TASK_DONE' || queueOp === 'TASK_FAIL' || queueOp === 'EXPLORE' || queueOp === 'VIEW_BASE_DEPTH') {
+    if (goals.length) throw new Error('Invalid Brain response: terminal/explore/depth-view queue operations cannot include goals.')
   } else if (!goals.length) {
     throw new Error('Invalid Brain response: queue operations require at least one goal.')
   }
@@ -395,6 +395,14 @@ async function addSnapshotImages(parts: Array<TextPart | ImagePart>, snapshot: H
   ]
   if (!views.some(([, image]) => image !== undefined) && snapshot.mosaicJpegB64) {
     views.push(['multi-view camera mosaic', snapshot.mosaicJpegB64, 512, 256])
+  }
+  if (snapshot.baseHeightRgb !== undefined) {
+    views.push([
+      'fixed base-camera height map Z in base frame (cm: 0=navy tabletop, 5=cyan, 10=green, 15=yellow, 20+=red, black=unknown, contour lines every 4 cm)',
+      snapshot.baseHeightRgb,
+      256,
+      304,
+    ])
   }
   for (const [name, raw, width, height] of views) {
     const url = await imageUrl(raw, width, height)

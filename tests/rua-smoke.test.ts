@@ -820,3 +820,88 @@ test('non-GRASP hold-preserving lift goal is allowed and Brain validation failur
   assert.equal(result.status, 'done')
   assert.ok(calls >= 5)
 })
+
+test('Brain can request VIEW_BASE_DEPTH on demand and vision mode blocks it cleanly', async () => {
+  const seenPrompts: string[] = []
+  let depthRequested = 0
+  class DepthTrackingEnv extends MockRobotEnv {
+    override async highResSnapshot(signal?: AbortSignal, options?: { includeBaseDepth?: boolean }) {
+      if (options?.includeBaseDepth) depthRequested++
+      const snap = await super.highResSnapshot(signal, options)
+      if (options?.includeBaseDepth) {
+        return { ...snap, baseHeightRgb: Buffer.from('fake-height-jpeg').toString('base64') }
+      }
+      return snap
+    }
+  }
+  const env = new DepthTrackingEnv()
+  let calls = 0
+  const brain = {
+    async chat(messages: Array<{ role: string; content: unknown }>) {
+      calls++
+      const last = messages.at(-1)
+      seenPrompts.push(typeof last?.content === 'string' ? last.content : JSON.stringify(last?.content))
+      if (calls === 1) {
+        return {
+          content: JSON.stringify({
+            diagnosis: 'Need fixed base height map to verify 3D uprightness.',
+            queue_op: 'VIEW_BASE_DEPTH',
+            request_recovery: false,
+            goals: [],
+          }),
+        }
+      }
+      return { content: response('TASK_DONE') }
+    },
+  }
+  const agent = new RuaAgent({
+    env,
+    brainModel: brain,
+    cerebellumModel: deterministicCerebellum(),
+    timeoutMs: 5000,
+  })
+  const result = await agent.run('Verify upright peg with base depth.', 'LiftPegUpright-v1')
+  assert.equal(result.status, 'done')
+  assert.equal(depthRequested, 1)
+  assert.match(seenPrompts[1] ?? '', /BASE_DEPTH_READY/)
+  assert.match(seenPrompts[1] ?? '', /fixed base-camera height map Z/)
+
+  // Vision mode must refuse VIEW_BASE_DEPTH without requesting depth
+  let visionDepthRequested = 0
+  let visionCalls = 0
+  const visionSeen: string[] = []
+  const visionEnv = new DepthTrackingEnv()
+  const origSnap = visionEnv.highResSnapshot.bind(visionEnv)
+  visionEnv.highResSnapshot = async (signal?: AbortSignal, options?: { includeBaseDepth?: boolean }) => {
+    if (options?.includeBaseDepth) visionDepthRequested++
+    return origSnap(signal, options)
+  }
+  const visionAgent = new RuaAgent({
+    env: visionEnv,
+    observationMode: 'vision',
+    brainModel: {
+      async chat(messages: Array<{ role: string; content: unknown }>) {
+        visionCalls++
+        const last = messages.at(-1)
+        visionSeen.push(typeof last?.content === 'string' ? last.content : JSON.stringify(last?.content))
+        if (visionCalls === 1) {
+          return {
+            content: JSON.stringify({
+              diagnosis: 'Try requesting depth in vision mode.',
+              queue_op: 'VIEW_BASE_DEPTH',
+              request_recovery: false,
+              goals: [],
+            }),
+          }
+        }
+        return { content: response('TASK_DONE') }
+      },
+    },
+    cerebellumModel: deterministicCerebellum(),
+    timeoutMs: 5000,
+  })
+  const visionResult = await visionAgent.run('Vision mode check.', 'LiftPegUpright-v1')
+  assert.equal(visionResult.status, 'done')
+  assert.equal(visionDepthRequested, 0)
+  assert.match(visionSeen[1] ?? '', /BASE_DEPTH_UNAVAILABLE/)
+})
