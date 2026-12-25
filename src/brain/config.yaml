@@ -1,0 +1,11 @@
+# L2 Brain role configuration defaults (docs/RUA_REFACTOR_PLAN.md Section 3.2).
+model:
+  reasoningEffort: xhigh
+  maxTokens: 4096
+memory:
+  includeBodyMemory: true
+  includeSpatialMemory: true
+context:
+  compactAfterWakes: 6
+  compactAboveImages: 12
+  keepRecentUserTurns: 2

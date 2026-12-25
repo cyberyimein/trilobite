@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { config } from './config.ts'
 import { Brain, type BrainModel, type GoalPlan } from './brain.ts'
+import { formatExploreReviewPrompt, formatExploreStepPrompt } from './brain/context.ts'
 import { Cerebellum } from './cerebellum.ts'
 import { DecisionScheduler } from './decision-scheduler.ts'
 import { GoalQueue } from './goal-queue.ts'
@@ -810,16 +811,16 @@ export class RuaAgent {
         endReason = 'interrupted'
         break
       }
-      const prompt = [
-        `EXPLORE session ${sessionId} (step ${step + 1}/12, native 512x512 HD, pixels u,v in 0..511 per tile).`,
-        `Objective: ${objective}`,
-        `Current observationId=${currentObsId}, pose=${JSON.stringify(currentObs?.sensor?.eePosCm)}, rpy=${JSON.stringify(currentObs?.sensor?.eeRpyDeg)}, tcpSurfaceZCm=${JSON.stringify(currentObs?.sensor?.tcpSurfaceZCm ?? 'unknown')}, tcpClearanceCm=${JSON.stringify(currentObs?.sensor?.tcpClearanceCm ?? 'unknown')}`,
-        collectedMeasurements.length ? `Measurements so far: ${JSON.stringify(collectedMeasurements.slice(-6))}` : '',
-        collectedActions.length ? `Last action: ${JSON.stringify(collectedActions.at(-1))}` : '',
-        `For a patch use measure_pixel args [camera,u,v,sidePx] with integer side ${REGION_MIN_SIDE_PX}..${REGION_MAX_SIDE_PX}. Each surface has its own measurementId. Validate identity before use.`,
-        'You may also run read-only multi-step kinematic rehearsal {"thought":"...","op":"preview_motion","args":[{"id":"plan_a","steps":[{"op":"rotate","args":[90]},{"op":"descend","args":[-8]},{"op":"move_delta","args":[0,0,12]},{"op":"orient","args":[180,-85,90]}]}]} (1..4 candidates; ops: move_delta/move_to/move_ee/descend/rotate/orient; 0 physics steps, does not consume EXPLORE motion budget; collisionChecked=false).',
-        'Return ONLY a JSON object: either {"thought":"...","op":"measure_pixel","args":["base"|"wrist",u,v]} or {"thought":"...","op":"preview_motion","args":[...]} (or read-only batch {"actions":[...]}), or ONE bounded non-contact motion {"thought":"...","op":"move_delta"|"move_ee"|"move_to"|"orient"|"rotate"|"align_pixel","args":[...]}, or {"thought":"...","end":true,"reason":"..."} to return to start.',
-      ].filter(Boolean).join('\n')
+      const prompt = formatExploreStepPrompt({
+        sessionId,
+        step: step + 1,
+        maxSteps: 12,
+        objective,
+        observationId: currentObsId,
+        sensor: currentObs?.sensor,
+        collectedMeasurements,
+        collectedActions,
+      })
       let decision
       try {
         decision = this.options.trace
@@ -910,13 +911,14 @@ export class RuaAgent {
     }
 
     // REVIEWING phase: independent read-only Brain summary verified by PC (Section 7.2)
-    const reviewPrompt = [
-      `EXPLORE REVIEWING for session ${sessionId} (returnResult=${endResult.returnResult}, sceneCheck=${endResult.sceneCheck}).`,
-      `Objective: ${objective}`,
-      `PC verified measurements: ${JSON.stringify(collectedMeasurements)}`,
-      `PC verified actions: ${JSON.stringify(collectedActions)}`,
-      'Return ONLY a JSON object with optional fields: {"readiness":"COMPLETE"|"INCOMPLETE","unresolved":["..."],"observations":[{"object":"<name>","measurementId":<id>}],"viewpoints":[{"observationId":<id>,"actionId":<id>,"purpose":"..."}],"inferences":["..."],"experience":["..."],"nextSteps":["..."],"facts_patch":["key: value"],"spatial_memory_patch":{"upsert":[...]}}. Explicitly assess whether all critical pre-grasp features (especially those at risk of occlusion after grasp) are verified before setting readiness="COMPLETE".',
-    ].join('\n')
+    const reviewPrompt = formatExploreReviewPrompt({
+      sessionId,
+      returnResult: endResult.returnResult,
+      sceneCheck: endResult.sceneCheck,
+      objective,
+      collectedMeasurements,
+      collectedActions,
+    })
     try {
       const review = this.options.trace
         ? await this.options.trace.inferLayer('brain', () => this.brain.reviewExplore(reviewPrompt, endResult.observation, context.signal))

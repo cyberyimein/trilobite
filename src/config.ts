@@ -1,4 +1,6 @@
 import { existsSync } from 'node:fs'
+import { getBrainConfig } from './brain/context.ts'
+import { getCerebellumConfig } from './cerebellum/context.ts'
 if (existsSync('.env')) process.loadEnvFile('.env')
 const e = process.env
 function positive(name: string, fallback: number) {
@@ -42,6 +44,15 @@ const sharedProfile = {
   providerAllowFallbacks,
   cache,
 }
+const brainMaxTokensOverride = e.BRAIN_MAX_TOKENS !== undefined ? positive('BRAIN_MAX_TOKENS', 4096) : undefined
+const cerebellumMaxTokensOverride = e.CEREBELLUM_MAX_TOKENS !== undefined ? positive('CEREBELLUM_MAX_TOKENS', 256) : undefined
+let cachedBrainProfile:
+  | (typeof sharedProfile & { reasoningEffort: string; maxTokens: number })
+  | undefined
+let cachedCerebellumProfile:
+  | (typeof sharedProfile & { reasoningEffort: string; maxTokens: number })
+  | undefined
+
 export const config = {
   base,
   key: e.LLM_API_KEY,
@@ -65,17 +76,29 @@ export const config = {
   rulerOverlay: e.RULER_OVERLAY !== 'false',
   verifyBeforeDone: e.VERIFY_BEFORE_DONE !== 'false',
   protocol: (e.MODE2_PROTOCOL || 'rolling') as 'rolling' | 'plain',
-  brain: {
-    ...sharedProfile,
-    model: e.BRAIN_MODEL || model,
-    reasoningEffort: e.BRAIN_REASONING_EFFORT?.trim() || 'xhigh',
-    maxTokens: positive('BRAIN_MAX_TOKENS', 4096),
+  get brain() {
+    if (!cachedBrainProfile) {
+      const defaults = getBrainConfig().model
+      cachedBrainProfile = {
+        ...sharedProfile,
+        model: e.BRAIN_MODEL || model,
+        reasoningEffort: e.BRAIN_REASONING_EFFORT?.trim() || defaults.reasoningEffort,
+        maxTokens: brainMaxTokensOverride ?? defaults.maxTokens,
+      }
+    }
+    return cachedBrainProfile
   },
-  cerebellum: {
-    ...sharedProfile,
-    model: e.CEREBELLUM_MODEL || model,
-    reasoningEffort: e.CEREBELLUM_REASONING_EFFORT?.trim() || 'low',
-    maxTokens: positive('CEREBELLUM_MAX_TOKENS', 256),
+  get cerebellum() {
+    if (!cachedCerebellumProfile) {
+      const defaults = getCerebellumConfig().model
+      cachedCerebellumProfile = {
+        ...sharedProfile,
+        model: e.CEREBELLUM_MODEL || model,
+        reasoningEffort: e.CEREBELLUM_REASONING_EFFORT?.trim() || defaults.reasoningEffort,
+        maxTokens: cerebellumMaxTokensOverride ?? defaults.maxTokens,
+      }
+    }
+    return cachedCerebellumProfile
   },
   maniskillUrl: (e.MANISKILL_URL || 'http://127.0.0.1:8000').replace(/\/$/, ''),
   maniskillTask: e.MANISKILL_TASK || 'PickCube-v1',
