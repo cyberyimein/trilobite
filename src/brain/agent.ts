@@ -449,11 +449,18 @@ export class Brain {
   private readonly context: BrainContext
 
   constructor(private readonly model: BrainModel, options: BrainOptions = {}) {
+    const config = options.config ?? getBrainConfig()
     const bodyConfig = options.bodyConfig ?? getBodyConfig()
+    const customPromptVisibility =
+      options.bodyConfig !== undefined ||
+      !config.memory.includeBodyMemory ||
+      !config.memory.includeSpatialMemory
     const prompts =
       options.prompts ??
-      (options.bodyConfig ? loadBrainPrompts(undefined, loadSharedPrompts(undefined, bodyConfig)) : getBrainPrompts())
-    this.context = new BrainContext(options.config ?? getBrainConfig(), prompts, bodyConfig)
+      (customPromptVisibility
+        ? loadBrainPrompts(undefined, loadSharedPrompts(undefined, bodyConfig, config.memory))
+        : getBrainPrompts())
+    this.context = new BrainContext(config, prompts, bodyConfig)
   }
 
   get brainMessages() {

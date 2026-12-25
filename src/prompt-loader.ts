@@ -114,17 +114,30 @@ export function assembleOrderedFragments(
   return resolved.join('\n\n')
 }
 
+export type SharedPromptVisibility = {
+  includeBodyMemory?: boolean
+  includeSpatialMemory?: boolean
+}
+
 export function parseSharedPrompts(
   source: string,
   filename = 'src/prompts.yaml',
   bodyConfig: BodyConfig = getBodyConfig(),
+  visibility: SharedPromptVisibility = {},
 ): SharedPromptFragments {
   const root = assertRecord(parseYaml(source, filename), filename)
   assertExactKeys(root, ['fragments'], filename)
   const fragments = assertRecord(root.fragments, `${filename}.fragments`)
   assertExactKeys(
     fragments,
-    ['robotCapabilities', 'graspDepthCapabilityEnabled', 'graspDepthCapabilityDisabled', 'opcodeReference'],
+    [
+      'robotCapabilities',
+      'graspDepthCapabilityEnabled',
+      'graspDepthCapabilityDisabled',
+      'bodyMemoryCapability',
+      'spatialMemoryCapability',
+      'opcodeReference',
+    ],
     `${filename}.fragments`,
   )
   const rawCapabilities = assertNonEmptyString(fragments.robotCapabilities, `${filename}.fragments.robotCapabilities`)
@@ -136,9 +149,20 @@ export function parseSharedPrompts(
     fragments.graspDepthCapabilityDisabled,
     `${filename}.fragments.graspDepthCapabilityDisabled`,
   )
+  const bodyCap = assertNonEmptyString(fragments.bodyMemoryCapability, `${filename}.fragments.bodyMemoryCapability`)
+  const spatialCap = assertNonEmptyString(
+    fragments.spatialMemoryCapability,
+    `${filename}.fragments.spatialMemoryCapability`,
+  )
+  const includeBody = visibility.includeBodyMemory !== false
+  const includeSpatial = visibility.includeSpatialMemory !== false
   const robotCapabilities = substitutePlaceholders(
     rawCapabilities,
-    { graspDepthCapability: bodyConfig.advisory.fingerDescentClearance ? capEnabled : capDisabled },
+    {
+      graspDepthCapability: bodyConfig.advisory.fingerDescentClearance ? capEnabled : capDisabled,
+      bodyMemoryCapability: includeBody ? '\n  - ' + bodyCap : '',
+      spatialMemoryCapability: includeSpatial ? '\n  - ' + spatialCap : '',
+    },
     `${filename}.fragments.robotCapabilities`,
   )
   const rawOpcodeReference = assertNonEmptyString(fragments.opcodeReference, `${filename}.fragments.opcodeReference`)
@@ -155,9 +179,10 @@ let cachedSharedPrompts: SharedPromptFragments | undefined
 export function loadSharedPrompts(
   url: URL = new URL('./prompts.yaml', import.meta.url),
   bodyConfig: BodyConfig = getBodyConfig(),
+  visibility: SharedPromptVisibility = {},
 ): SharedPromptFragments {
   const path = fileURLToPath(url)
-  return parseSharedPrompts(readFileSync(path, 'utf8'), path, bodyConfig)
+  return parseSharedPrompts(readFileSync(path, 'utf8'), path, bodyConfig, visibility)
 }
 
 export function getSharedPrompts(): SharedPromptFragments {

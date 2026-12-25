@@ -8,5 +8,5 @@ memory:
   relevantFactsLimit: 2
 context:
   compactAfterFrames: 8
-  keepRecentMessages: 8
+  keepRecentTurns: 4
   imageLimit: 2

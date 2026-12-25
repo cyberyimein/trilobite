@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { getBrainConfig } from '../src/brain/context.ts'
+import { getCerebellumConfig } from '../src/cerebellum/context.ts'
 import { BRAIN_SYSTEM_PROMPT, CEREBELLUM_SYSTEM_PROMPT } from '../src/prompts.ts'
 import {
   BRAIN_FIXTURE_PATH,
@@ -154,4 +156,26 @@ test('P0 context fixture replay is deterministic and matches frozen brain.md and
     expectedCerebellumMd,
     'Rebuilt Cerebellum context must exactly match fixtures/rua/context/cerebellum.md',
   )
+})
+
+test('P0 context fixture harness resolves model parameters from role configs rather than static scenario fields', async () => {
+  const scenario = loadScenario()
+  const customBrainCfg = {
+    ...getBrainConfig(),
+    model: { reasoningEffort: 'medium', maxTokens: 2048 },
+  }
+  const customCerebCfg = {
+    ...getCerebellumConfig(),
+    model: { reasoningEffort: 'high', maxTokens: 512 },
+    context: { ...getCerebellumConfig().context, compactAfterFrames: 6 },
+  }
+  const replayed = await replayScenario(scenario, {
+    brainConfig: customBrainCfg,
+    cerebellumConfig: customCerebCfg,
+  })
+  assert.equal(replayed.brainCapture.params.reasoningEffort, 'medium')
+  assert.equal(replayed.brainCapture.params.maxTokens, 2048)
+  assert.equal(replayed.cerebellumCapture.params.reasoningEffort, 'high')
+  assert.equal(replayed.cerebellumCapture.params.maxTokens, 512)
+  assert.equal(replayed.cerebellumCapture.params.compactAfterFrames, 6)
 })

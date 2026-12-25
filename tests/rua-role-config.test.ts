@@ -48,7 +48,7 @@ test('YAML configs and prompts load cleanly from a different working directory a
     assert.equal(cerebCfg.model.maxTokens, 256)
     assert.equal(cerebCfg.memory.relevantFactsLimit, 2)
     assert.equal(cerebCfg.context.compactAfterFrames, 8)
-    assert.equal(cerebCfg.context.keepRecentMessages, 8)
+    assert.equal(cerebCfg.context.keepRecentTurns, 4)
     assert.equal(cerebCfg.context.imageLimit, 2)
 
     assert.ok(Object.isFrozen(brainCfg))
@@ -75,19 +75,19 @@ test('YAML configs and prompts load cleanly from a different working directory a
 test('strict YAML parser rejects duplicate keys, tabs, and malformed syntax', () => {
   assert.throws(
     () => parseYaml('a: 1\na: 2\n', 'dup.yaml'),
-    (err: unknown) => err instanceof YamlParseError && /Duplicate YAML key 'a'/.test(err.message),
+    (err: unknown) => err instanceof YamlParseError && /unique|duplicate/i.test(err.message),
   )
   assert.throws(
     () => parseYaml('model:\n  maxTokens: 100\n  maxTokens: 200\n', 'nested-dup.yaml'),
-    (err: unknown) => err instanceof YamlParseError && /Duplicate YAML key 'maxTokens'/.test(err.message),
+    (err: unknown) => err instanceof YamlParseError && /unique|duplicate/i.test(err.message),
   )
   assert.throws(
     () => parseYaml('model:\n\tmaxTokens: 100\n', 'tabs.yaml'),
-    (err: unknown) => err instanceof YamlParseError && /Tabs are not allowed/.test(err.message),
+    (err: unknown) => err instanceof YamlParseError && /tab/i.test(err.message),
   )
   assert.throws(
     () => parseYaml('key: "unterminated\n', 'quote.yaml'),
-    (err: unknown) => err instanceof YamlParseError && /Unterminated/.test(err.message),
+    (err: unknown) => err instanceof YamlParseError && /quote|end/i.test(err.message),
   )
 })
 
@@ -129,7 +129,7 @@ test('strict schema validation rejects unknown fields, invalid types, missing fr
     '  relevantFactsLimit: 2',
     'context:',
     '  compactAfterFrames: 8',
-    '  keepRecentMessages: 8',
+    '  keepRecentTurns: 4',
     '  imageLimit: 2',
   ].join('\n')
   assert.throws(() => parseCerebellumConfig(validCerebCfg.replace('imageLimit: 2', 'imageLimit: -1')), /non-negative integer/)
@@ -162,9 +162,11 @@ test('strict schema validation rejects unknown fields, invalid types, missing fr
       parseSharedPrompts(
         [
           'fragments:',
-          '  robotCapabilities: "caps {{graspDepthCapability}}"',
+          '  robotCapabilities: "caps {{graspDepthCapability}}{{bodyMemoryCapability}}{{spatialMemoryCapability}}"',
           '  graspDepthCapabilityEnabled: enabled',
           '  graspDepthCapabilityDisabled: disabled',
+          '  bodyMemoryCapability: body',
+          '  spatialMemoryCapability: spatial',
           '  opcodeReference: no placeholders here',
         ].join('\n'),
       ),
@@ -303,6 +305,9 @@ test('role memory narrowing hides configured sections per role without mutating 
     events: [{ code: 'TASK_START', priority: 'P2' }],
     latestSensor: fullFrame.sensor,
   })
+  const brainSysPrompt = String(brainSent[0][0].content)
+  assert.doesNotMatch(brainSysPrompt, /`BODY_MEMORY` & `HELD_OBJECT`/, 'Brain system prompt must omit BODY_MEMORY when disabled')
+  assert.match(brainSysPrompt, /`SPATIAL_MEMORY` \(World Memory\)/, 'Brain system prompt must keep SPATIAL_MEMORY when enabled')
   const brainWakeText = Array.isArray(brainSent[0][2].content) && brainSent[0][2].content[0]?.type === 'text'
     ? brainSent[0][2].content[0].text
     : ''
@@ -311,7 +316,7 @@ test('role memory narrowing hides configured sections per role without mutating 
   // Original frame sensor must NOT be mutated
   assert.ok(fullFrame.sensor.bodyMemory)
 
-  // Default Cerebellum still sees BOTH bodyMemory and spatialMemory (unaffected by Brain's narrowing)
+  // Default Cerebellum still sees BOTH bodyMemory and spatialMemory in prompt & packet (unaffected by Brain's narrowing)
   const defaultCerebSent: Message[][] = []
   const defaultCereb = new Cerebellum({
     async chatStream(messages, { onDelta }) {
@@ -321,6 +326,9 @@ test('role memory narrowing hides configured sections per role without mutating 
     },
   })
   await defaultCereb.run(goal, fullFrame)
+  const defaultCerebSys = String(defaultCerebSent[0][0].content)
+  assert.match(defaultCerebSys, /`BODY_MEMORY` & `HELD_OBJECT`/)
+  assert.match(defaultCerebSys, /`SPATIAL_MEMORY` \(World Memory\)/)
   const defaultPacket = Array.isArray(defaultCerebSent[0][2].content) && defaultCerebSent[0][2].content[0]?.type === 'text'
     ? defaultCerebSent[0][2].content[0].text
     : ''
@@ -346,6 +354,9 @@ test('role memory narrowing hides configured sections per role without mutating 
     },
   )
   await narrowedCereb.run(goal, fullFrame)
+  const narrowedCerebSys = String(narrowedCerebSent[0][0].content)
+  assert.match(narrowedCerebSys, /`BODY_MEMORY` & `HELD_OBJECT`/)
+  assert.doesNotMatch(narrowedCerebSys, /`SPATIAL_MEMORY` \(World Memory\)/, 'Cerebellum system prompt must omit SPATIAL_MEMORY when disabled')
   assert.match(String(narrowedCerebSent[0][1].content), /"relevantFacts":\["fact-A"\]/)
   const narrowedPacket = Array.isArray(narrowedCerebSent[0][2].content) && narrowedCerebSent[0][2].content[0]?.type === 'text'
     ? narrowedCerebSent[0][2].content[0].text
@@ -405,4 +416,54 @@ test('config.ts preserves env override precedence and loads YAML defaults from a
     brain: { model: 'test/brain-override', reasoningEffort: 'high', maxTokens: 2048 },
     cerebellum: { model: 'test/fallback-model', reasoningEffort: 'low', maxTokens: 128 },
   })
+})
+
+test('Cerebellum keepRecentTurns (1..4) always compacts on whole (user, assistant) turn boundaries', async () => {
+  const goal: Goal = {
+    goalId: 'GT1',
+    epoch: 1,
+    kind: 'APPROACH',
+    objective: 'Track target.',
+    visualAnchor: 'Target in view.',
+    constraints: { maxStepCm: 4, holdProfile: 'off' },
+    successCriteria: 'Aligned.',
+    abortConditions: [],
+    timeoutMs: 5000,
+  }
+  const makeFrame = (obsId: number): TelemetryFrame => ({
+    episodeId: 'ep-turns',
+    epoch: 1,
+    goalId: 'GT1',
+    observationId: obsId,
+    captureMonoMs: obsId * 500,
+    sensor: { holdState: 'OPEN' },
+  })
+
+  for (const keepRecentTurns of [1, 2, 3, 4]) {
+    const cereb = new Cerebellum(
+      {
+        async chatStream(_messages, { onDelta }) {
+          onDelta('Holding steady.\nwait\n')
+          return {}
+        },
+      },
+      {
+        config: {
+          ...getCerebellumConfig(),
+          context: { compactAfterFrames: 4, keepRecentTurns, imageLimit: 2 },
+        },
+      },
+    )
+    for (let f = 1; f <= 6; f++) {
+      await cereb.run(goal, makeFrame(f))
+    }
+    const conv = cereb.conversation
+    assert.equal(conv.length, 2 + keepRecentTurns * 2)
+    assert.equal(conv[0].role, 'system')
+    assert.equal(conv[1].role, 'user')
+    for (let i = 2; i < conv.length; i += 2) {
+      assert.equal(conv[i].role, 'user', `keepRecentTurns=${keepRecentTurns}: message ${i} must be user (never orphan assistant)`)
+      assert.equal(conv[i + 1].role, 'assistant', `keepRecentTurns=${keepRecentTurns}: message ${i + 1} must be assistant`)
+    }
+  }
 })

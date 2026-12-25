@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { RuaAgent } from '../../src/rua-agent.ts'
 import type { BrainModel } from '../../src/brain.ts'
+import { getBrainConfig, type BrainConfig } from '../../src/brain/context.ts'
+import { getCerebellumConfig, type CerebellumConfig } from '../../src/cerebellum/context.ts'
 import type { Message, Model } from '../../src/llm.ts'
 import type { RobotEnv, SubmitResult } from '../../src/robot-env.ts'
 import type {
@@ -268,7 +270,12 @@ class ScenarioRobotEnv implements RobotEnv {
   }
 }
 
-export async function replayScenario(scenario: ContextFixtureScenario) {
+export async function replayScenario(
+  scenario: ContextFixtureScenario,
+  overrides?: { brainConfig?: BrainConfig; cerebellumConfig?: CerebellumConfig },
+) {
+  const brainCfg = overrides?.brainConfig ?? getBrainConfig()
+  const cerebCfg = overrides?.cerebellumConfig ?? getCerebellumConfig()
   const assets = buildAssetIndex(scenario.assets)
   const env = new ScenarioRobotEnv(scenario, assets)
   const brainCaptures: CapturedModelCall[] = []
@@ -288,7 +295,11 @@ export async function replayScenario(scenario: ContextFixtureScenario) {
             : `wake#${brainIdx + 1}`,
         observationMode: scenario.envOverrides.observationMode,
         params: {
-          ...structuredClone(scenario.modelParams.brain),
+          callMethod: 'chat',
+          model: scenario.modelParams.brain.model,
+          cache: scenario.modelParams.brain.cache,
+          reasoningEffort: brainCfg.model.reasoningEffort,
+          maxTokens: brainCfg.model.maxTokens,
           toolsCount: tools.length,
         },
         messages: structuredClone(messages),
@@ -312,7 +323,15 @@ export async function replayScenario(scenario: ContextFixtureScenario) {
             ? scenario.captureTargets.cerebellumCapturePoint
             : `frame#${cerebellumIdx + 1}`,
         observationMode: scenario.envOverrides.observationMode,
-        params: structuredClone(scenario.modelParams.cerebellum),
+        params: {
+          callMethod: 'chatStream',
+          model: scenario.modelParams.cerebellum.model,
+          cache: scenario.modelParams.cerebellum.cache,
+          reasoningEffort: cerebCfg.model.reasoningEffort,
+          maxTokens: cerebCfg.model.maxTokens,
+          opcodeOnly: scenario.envOverrides.opcodeOnly,
+          compactAfterFrames: cerebCfg.context.compactAfterFrames,
+        },
         messages: structuredClone(messages),
       })
       const text = scenario.cerebellumResponses[Math.min(cerebellumIdx, scenario.cerebellumResponses.length - 1)]

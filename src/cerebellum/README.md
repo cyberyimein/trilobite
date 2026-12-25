@@ -9,7 +9,7 @@
   3. `CerebellumContext.pushFrame(frame)` applies pure memory narrowing (`selectCerebellumFrameMemory`), formats `SENSOR_PACKET`, and appends the mosaic image.
   4. `Cerebellum.run()` streams tokens via `model.chatStream`, incrementally parsing opcodes with `StreamingRobotOpcodeParser` and dispatching valid actions via `onAction` before stream completion.
   5. On stream error/abort, the pending user frame message is rolled back (`rollbackLastUserMessage`) while already-dispatched actions remain tracked by the scheduler.
-  6. On success, `commitAssistantAndCompact()` appends the assistant reply, increments `frameCount`, and compacts post-return once `frameCount > context.compactAfterFrames` (retaining prefix + `keepRecentMessages` and pruning to `imageLimit` images; `frameCount` is not reset).
+  6. On success, `commitAssistantAndCompact()` appends the assistant reply, increments `frameCount`, and compacts post-return once `frameCount > context.compactAfterFrames` (retaining prefix + `keepRecentTurns` complete `(user, assistant)` turns and pruning to `imageLimit` images; `frameCount` is not reset).
 - Compare an exact frozen streaming request in [../../fixtures/rua/context/cerebellum.md](../../fixtures/rua/context/cerebellum.md).
 
 ## 2. Inputs, Outputs & Units

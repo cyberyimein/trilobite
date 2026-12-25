@@ -30,7 +30,7 @@ export type CerebellumConfig = Readonly<{
   }>
   context: Readonly<{
     compactAfterFrames: number
-    keepRecentMessages: number
+    keepRecentTurns: number
     imageLimit: number
   }>
 }>
@@ -58,15 +58,15 @@ export function parseCerebellumConfig(source: string, filename = 'src/cerebellum
   const relevantFactsLimit = assertNonNegativeInteger(memory.relevantFactsLimit, `${filename}.memory.relevantFactsLimit`)
 
   const context = assertRecord(root.context, `${filename}.context`)
-  assertExactKeys(context, ['compactAfterFrames', 'keepRecentMessages', 'imageLimit'], `${filename}.context`)
+  assertExactKeys(context, ['compactAfterFrames', 'keepRecentTurns', 'imageLimit'], `${filename}.context`)
   const compactAfterFrames = assertPositiveInteger(context.compactAfterFrames, `${filename}.context.compactAfterFrames`)
-  const keepRecentMessages = assertPositiveInteger(context.keepRecentMessages, `${filename}.context.keepRecentMessages`)
+  const keepRecentTurns = assertPositiveInteger(context.keepRecentTurns, `${filename}.context.keepRecentTurns`)
   const imageLimit = assertNonNegativeInteger(context.imageLimit, `${filename}.context.imageLimit`)
 
   return deepFreeze({
     model: { reasoningEffort, maxTokens },
     memory: { includeBodyMemory, includeSpatialMemory, relevantFactsLimit },
-    context: { compactAfterFrames, keepRecentMessages, imageLimit },
+    context: { compactAfterFrames, keepRecentTurns, imageLimit },
   })
 }
 
@@ -229,8 +229,14 @@ export class CerebellumContext {
 
   private compact() {
     const prefix = this.messages.slice(0, 2)
-    const recent = this.messages.slice(2).slice(-this.config.context.keepRecentMessages)
-    this.messages = [...prefix, ...recent]
+    const rest = this.messages.slice(2)
+    const userIndices: number[] = []
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i].role === 'user') userIndices.push(i)
+    }
+    const keepTurns = this.config.context.keepRecentTurns
+    const keepFrom = userIndices.length > keepTurns ? userIndices[userIndices.length - keepTurns] : 0
+    this.messages = [...prefix, ...rest.slice(keepFrom)]
     pruneOldImages(this.messages, this.config.context.imageLimit)
   }
 }

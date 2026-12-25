@@ -43,12 +43,19 @@ export class Cerebellum {
   private readonly context: CerebellumContext
 
   constructor(private model: Pick<Model, 'chatStream'>, options: CerebellumOptions = {}) {
+    const config = options.config ?? getCerebellumConfig()
     const bodyConfig = options.bodyConfig ?? getBodyConfig()
+    const customPromptVisibility =
+      options.bodyConfig !== undefined ||
+      !config.memory.includeBodyMemory ||
+      !config.memory.includeSpatialMemory
     const prompts =
       options.prompts ??
-      (options.bodyConfig ? loadCerebellumPrompts(undefined, loadSharedPrompts(undefined, bodyConfig)) : getCerebellumPrompts())
+      (customPromptVisibility
+        ? loadCerebellumPrompts(undefined, loadSharedPrompts(undefined, bodyConfig, config.memory))
+        : getCerebellumPrompts())
     this.context = new CerebellumContext(
-      options.config ?? getCerebellumConfig(),
+      config,
       prompts,
       { opcodeOnly: options.opcodeOnly, compactAfterFrames: options.compactAfterFrames, bodyConfig },
     )
