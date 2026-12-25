@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { config } from './config.ts'
 import { Brain, type BrainModel, type GoalPlan } from './brain.ts'
-import { formatExploreReviewPrompt, formatExploreStepPrompt } from './brain/context.ts'
+import { EXPLORE_MAX_MODEL_TURNS, formatExploreReviewPrompt, formatExploreStepPrompt } from './brain/context.ts'
 import { Cerebellum } from './cerebellum.ts'
 import { DecisionScheduler } from './decision-scheduler.ts'
 import { GoalQueue } from './goal-queue.ts'
@@ -806,7 +806,7 @@ export class RuaAgent {
     const collectedActions: Array<Record<string, unknown>> = []
     let endReason = 'evidence_collected'
 
-    for (let step = 0; step < 12; step++) {
+    for (let step = 0; step < EXPLORE_MAX_MODEL_TURNS; step++) {
       if (this.terminalStarted || !context.isCurrent()) {
         endReason = 'interrupted'
         break
@@ -814,7 +814,7 @@ export class RuaAgent {
       const prompt = formatExploreStepPrompt({
         sessionId,
         step: step + 1,
-        maxSteps: 12,
+        maxSteps: EXPLORE_MAX_MODEL_TURNS,
         objective,
         observationId: currentObsId,
         sensor: currentObs?.sensor,

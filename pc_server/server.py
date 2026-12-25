@@ -22,7 +22,7 @@ except ImportError:
     _FastAPIWebSocket = Any  # type: ignore[misc,assignment]
 
 from .action_executor import ActionExecutor, TERMINAL_STATUSES
-from .config.explore import NORMAL_IMAGE_SIZE
+from .config.explore import EXPLORE_IMAGE_SIZE, NORMAL_IMAGE_SIZE
 from .config.perception import (
     BASE_HEIGHT_CONTOUR_STEP_CM,
     BASE_HEIGHT_MAX_CM,
@@ -444,7 +444,7 @@ def _mosaic_jpeg_b64(
         view_extrinsics: list[Any] = []
         ordered = sorted(views.items(), key=lambda item: ("wrist" not in item[0].lower() and "hand" not in item[0].lower(), item[0]))
         raw_img_size = raw_observation.get("imageSize") if isinstance(raw_observation, dict) else None
-        tile_w = int(raw_img_size) if isinstance(raw_img_size, int) and raw_img_size in (256, 512) else NORMAL_IMAGE_SIZE
+        tile_w = int(raw_img_size) if isinstance(raw_img_size, int) and raw_img_size in (NORMAL_IMAGE_SIZE, EXPLORE_IMAGE_SIZE) else NORMAL_IMAGE_SIZE
         tile_h = tile_w
         for view_index, (view_name, view) in enumerate(ordered[:2]):
             pixels = view.get("rgb") if isinstance(view, dict) else None

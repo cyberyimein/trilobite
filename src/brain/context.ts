@@ -15,7 +15,15 @@ import {
   substitutePlaceholders,
   type SharedPromptFragments,
 } from '../prompt-loader.ts'
-import { REGION_MAX_SIDE_PX, REGION_MIN_SIDE_PX } from '../robot-opcode.ts'
+import {
+  EXPLORE_TILE_SIZE_PX,
+  REGION_MAX_SIDE_PX,
+  REGION_MIN_SIDE_PX,
+  pixelMaxCoord,
+} from '../robot-opcode.ts'
+
+/** Maximum Brain model turns per EXPLORE session (distinct from PC EXPLORE_MAX_ACTIONS). */
+export const EXPLORE_MAX_MODEL_TURNS = 12
 import type { HighResSnapshot, SensorPacket, TelemetryFrame } from '../robot-types.ts'
 import type { WakeBundle } from '../wake-manager.ts'
 import { deepFreeze, parseYaml } from '../yaml.ts'
@@ -189,8 +197,9 @@ export function formatExploreStepPrompt(
   },
   prompts: BrainPrompts = getBrainPrompts(),
 ): string {
+  const hdMaxPx = pixelMaxCoord(EXPLORE_TILE_SIZE_PX)
   return [
-    `EXPLORE session ${params.sessionId} (step ${params.step}/${params.maxSteps}, native 512x512 HD, pixels u,v in 0..511 per tile).`,
+    `EXPLORE session ${params.sessionId} (step ${params.step}/${params.maxSteps}, native ${EXPLORE_TILE_SIZE_PX}x${EXPLORE_TILE_SIZE_PX} HD, pixels u,v in 0..${hdMaxPx} per tile).`,
     `Objective: ${params.objective}`,
     `Current observationId=${params.observationId}, pose=${JSON.stringify(params.sensor?.eePosCm)}, rpy=${JSON.stringify(params.sensor?.eeRpyDeg)}, tcpSurfaceZCm=${JSON.stringify(params.sensor?.tcpSurfaceZCm ?? 'unknown')}, tcpClearanceCm=${JSON.stringify(params.sensor?.tcpClearanceCm ?? 'unknown')}`,
     params.collectedMeasurements.length ? `Measurements so far: ${JSON.stringify(params.collectedMeasurements.slice(-6))}` : '',

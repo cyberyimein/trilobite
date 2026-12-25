@@ -23,9 +23,13 @@ from .config.perception import (
     BODY_ELONGATED_MIN_RATIO,
     BODY_GRASP_BIND_RADIUS_CM,
     BODY_PREGRASP_BUFFER_SIZE,
+    BODY_RGBD_ELONGATED_BONUS,
     BODY_RGBD_MATCH_TCP_RADIUS_CM,
     BODY_RGBD_MAX_ABOVE_TCP_CM,
     BODY_RGBD_MIN_COMPONENT_POINTS,
+    BODY_RGBD_MIN_HALF_WINDOW_PX,
+    BODY_RGBD_SAMPLE_SCORE_CAP,
+    BODY_RGBD_SAMPLE_SCORE_DIVISOR,
     BODY_RGBD_SEARCH_WINDOW_FRAC,
     BODY_RGBD_STEP_PX,
     BODY_RGBD_TABLE_MARGIN_CM,
@@ -114,8 +118,8 @@ def _estimate_held_geometry_from_rgbd(
             if not (0.0 <= pu < width and 0.0 <= pv < height):
                 continue
 
-            half_w = max(24, int(width * BODY_RGBD_SEARCH_WINDOW_FRAC * 0.5))
-            half_h = max(24, int(height * BODY_RGBD_SEARCH_WINDOW_FRAC * 0.5))
+            half_w = max(BODY_RGBD_MIN_HALF_WINDOW_PX, int(width * BODY_RGBD_SEARCH_WINDOW_FRAC * 0.5))
+            half_h = max(BODY_RGBD_MIN_HALF_WINDOW_PX, int(height * BODY_RGBD_SEARCH_WINDOW_FRAC * 0.5))
             x0 = max(0, int(round(pu)) - half_w)
             x1 = min(width, int(round(pu)) + half_w)
             y0 = max(0, int(round(pv)) - half_h)
@@ -218,9 +222,9 @@ def _estimate_held_geometry_from_rgbd(
                 # Score prefers closer to TCP, unclipped, elongated, larger point count
                 score = (
                     -min_tcp_dist * 3.0
-                    + (8.0 if shape == "elongated" else 0.0)
+                    + (BODY_RGBD_ELONGATED_BONUS if shape == "elongated" else 0.0)
                     + (4.0 if not clipped_at_image_edge else -3.0)
-                    + min(5.0, n / 40.0)
+                    + min(BODY_RGBD_SAMPLE_SCORE_CAP, n / BODY_RGBD_SAMPLE_SCORE_DIVISOR)
                 )
                 if score > best_score:
                     best_score = score
