@@ -115,6 +115,9 @@ class ManiSkillBackend:
                 quat = (float(bq[0]), float(bq[1]), float(bq[2]), float(bq[3]))
                 entries.append((base_cm[1], str(uid), base_cm, quat))
             entries.sort(key=lambda item: item[0])
+            uids = [entry[1] for entry in entries[:2]]
+            if len(uids) < 2 or any(not u for u in uids) or len(set(uids)) != len(uids):
+                raise ValueError(f"invalid_dual_arm_descriptors:{uids}")
             self.is_dual_arm = True
             self.arm_descriptors = {}
             for arm_id, (_, uid, base_cm, quat) in zip(("left", "right"), entries):
@@ -129,6 +132,19 @@ class ManiSkillBackend:
             self._arm_grip_hold = {aid: 1.0 for aid in self.arm_descriptors}
             self._arm_grasped = {aid: False for aid in self.arm_descriptors}
             self._arm_ee_vel = {aid: (0.0, 0.0, 0.0) for aid in self.arm_descriptors}
+            self._arm_backend_state: dict[str, dict[str, Any]] = {
+                aid: {
+                    "hold_force_cap_n": float(getattr(self, "hold_force_cap_n", 14.0)),
+                    "commanded_squeeze_target_n": 0.0,
+                    "_hold_finger_residual_local_n": None,
+                    "_last_opposing_squeeze": False,
+                    "left_finger_contact_force_n": None,
+                    "right_finger_contact_force_n": None,
+                    "contact_force_n": None,
+                    "contact_force_vector_n": None,
+                }
+                for aid in self.arm_descriptors
+            }
         else:
             self.is_dual_arm = False
             self.arm_descriptors = {}
@@ -136,6 +152,7 @@ class ManiSkillBackend:
             self._arm_grip_hold = {}
             self._arm_grasped = {}
             self._arm_ee_vel = {}
+            self._arm_backend_state = {}
 
     @property
     def arm_ids(self) -> tuple[str, ...]:
@@ -155,38 +172,251 @@ class ManiSkillBackend:
             return
         if arm_id not in self.arm_descriptors:
             raise ValueError(f"unknown_arm_id:{arm_id}")
+        arm_state_store = getattr(self, "_arm_backend_state", None)
+        if not isinstance(arm_state_store, dict):
+            arm_state_store = {}
+            self._arm_backend_state = arm_state_store
         if self.active_arm_id in self.arm_descriptors:
             self._arm_grasped[self.active_arm_id] = bool(self.grasped)
             self._arm_ee_vel[self.active_arm_id] = self.ee_vel_cm_s
+            arm_state_store[self.active_arm_id] = {
+                "hold_force_cap_n": float(getattr(self, "hold_force_cap_n", 14.0)),
+                "commanded_squeeze_target_n": float(getattr(self, "commanded_squeeze_target_n", 0.0)),
+                "_hold_finger_residual_local_n": getattr(self, "_hold_finger_residual_local_n", None),
+                "_last_opposing_squeeze": bool(getattr(self, "_last_opposing_squeeze", False)),
+                "left_finger_contact_force_n": getattr(self, "left_finger_contact_force_n", None),
+                "right_finger_contact_force_n": getattr(self, "right_finger_contact_force_n", None),
+                "contact_force_n": getattr(self, "contact_force_n", None),
+                "contact_force_vector_n": getattr(self, "contact_force_vector_n", None),
+            }
         self.active_arm_id = arm_id
         self.grasped = bool(self._arm_grasped.get(arm_id, False))
         self.ee_vel_cm_s = self._arm_ee_vel.get(arm_id, (0.0, 0.0, 0.0))
+        restored = arm_state_store.get(arm_id)
+        if isinstance(restored, dict):
+            self.hold_force_cap_n = float(restored.get("hold_force_cap_n", 14.0))
+            self.commanded_squeeze_target_n = float(restored.get("commanded_squeeze_target_n", 0.0))
+            self._hold_finger_residual_local_n = restored.get("_hold_finger_residual_local_n")
+            self._last_opposing_squeeze = bool(restored.get("_last_opposing_squeeze", False))
+            self.left_finger_contact_force_n = restored.get("left_finger_contact_force_n")
+            self.right_finger_contact_force_n = restored.get("right_finger_contact_force_n")
+            self.contact_force_n = restored.get("contact_force_n")
+            self.contact_force_vector_n = restored.get("contact_force_vector_n")
         if arm_id in self._arm_home_rpy_deg:
             self.home_rpy_deg = self._arm_home_rpy_deg[arm_id]
         self._refresh_robot_state()
 
+    def _read_agent_live_telemetry(self, arm_id: str, agent: Any) -> dict[str, Any]:
+        """Read live pose, gripper width, finger forces, and grasp state for any ManiSkill agent."""
+        desc = self.arm_descriptors.get(arm_id)
+        tcp = getattr(agent, "tcp", None)
+        pose = getattr(tcp, "pose", None)
+        position = self._unbatch(getattr(pose, "p", None))
+        quaternion = self._unbatch(getattr(pose, "q", None))
+        tcp_world: tuple[float, float, float] | None = None
+        if isinstance(position, (tuple, list)) and len(position) >= 3:
+            try:
+                cand = tuple(float(v) * 100.0 for v in position[:3])
+                if all(math.isfinite(v) for v in cand):
+                    tcp_world = cand
+            except (TypeError, ValueError, OverflowError):
+                tcp_world = None
+        tcp_rpy: tuple[float, float, float] | None = None
+        if isinstance(quaternion, (tuple, list)) and len(quaternion) >= 4:
+            try:
+                cand_rpy = self._quaternion_to_rpy(list(quaternion))
+                if all(math.isfinite(v) for v in cand_rpy):
+                    tcp_rpy = cand_rpy
+            except (TypeError, ValueError, OverflowError):
+                tcp_rpy = None
+        tcp_base: tuple[float, float, float] | None = (
+            desc.point_world_to_base_cm(tcp_world)
+            if (tcp_world is not None and desc is not None)
+            else tcp_world
+        )
+        grip_width: float | None = None
+        min_joint_margin: float | None = None
+        robot = getattr(agent, "robot", None)
+        get_qpos = getattr(robot, "get_qpos", None)
+        if callable(get_qpos):
+            qpos = self._unbatch(get_qpos())
+            if isinstance(qpos, (tuple, list)) and len(qpos) >= 2:
+                try:
+                    gw = abs(float(qpos[-1]) + float(qpos[-2])) * 100.0
+                    if math.isfinite(gw):
+                        grip_width = gw
+                except (TypeError, ValueError, OverflowError):
+                    grip_width = None
+                get_qlimits = getattr(robot, "get_qlimits", None)
+                if callable(get_qlimits):
+                    limits = self._unbatch(get_qlimits())
+                    count = len(qpos) - 2
+                    if count and isinstance(limits, list) and len(limits) >= count:
+                        try:
+                            jm = margins_deg(qpos[:count], limits[:count])
+                            min_joint_margin = min(map(min, jm))
+                        except (TypeError, ValueError):
+                            min_joint_margin = None
+        left_f: float | None = None
+        right_f: float | None = None
+        opposing_squeeze = False
+        contact_force_n: float | None = None
+        contact_force_vec: tuple[float, float, float] | None = None
+        robot_links = getattr(robot, "links_map", None)
+        get_link_forces = getattr(robot, "get_net_contact_forces", None)
+        if callable(get_link_forces) and isinstance(robot_links, dict) and robot_links:
+            link_names = list(robot_links)
+            try:
+                raw_forces = self._plain(get_link_forces(link_names))
+                while isinstance(raw_forces, list) and len(raw_forces) == 1 and isinstance(raw_forces[0], list):
+                    raw_forces = raw_forces[0]
+                left_vec: tuple[float, float, float] | None = None
+                right_vec: tuple[float, float, float] | None = None
+                max_arm_mag = 0.0
+                max_arm_vec: tuple[float, float, float] = (0.0, 0.0, 0.0)
+                if isinstance(raw_forces, list):
+                    for idx, entry in enumerate(raw_forces[:len(link_names)]):
+                        while isinstance(entry, list) and len(entry) == 1 and isinstance(entry[0], list):
+                            entry = entry[0]
+                        if not isinstance(entry, list) or len(entry) < 3:
+                            continue
+                        vec = (float(entry[0]), float(entry[1]), float(entry[2]))
+                        mag = math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
+                        lname = str(link_names[idx]).lower()
+                        if "finger" in lname and "left" in lname:
+                            left_f = mag
+                            left_vec = vec
+                        elif "finger" in lname and "right" in lname:
+                            right_f = mag
+                            right_vec = vec
+                        elif "finger" not in lname and "hand" not in lname:
+                            if mag >= max_arm_mag:
+                                max_arm_mag = mag
+                                max_arm_vec = vec
+                contact_force_n = max_arm_mag
+                contact_force_vec = max_arm_vec
+                if (
+                    left_vec is not None
+                    and right_vec is not None
+                    and left_f is not None
+                    and right_f is not None
+                    and left_f >= GRASP_MIN_FINGER_FORCE_N
+                    and right_f >= GRASP_MIN_FINGER_FORCE_N
+                ):
+                    dot = sum(left_vec[i] * right_vec[i] for i in range(3))
+                    denom = left_f * right_f
+                    opposing_squeeze = (dot / denom) <= OPPOSING_SQUEEZE_COS_MAX if denom > 1e-9 else False
+            except Exception:
+                left_f = None
+                right_f = None
+        grasped_live = bool(
+            grip_width is not None
+            and math.isfinite(grip_width)
+            and GRASP_MIN_WIDTH_CM <= grip_width <= GRASP_MAX_WIDTH_CM
+            and left_f is not None
+            and right_f is not None
+            and left_f >= GRASP_MIN_FINGER_FORCE_N
+            and right_f >= GRASP_MIN_FINGER_FORCE_N
+            and opposing_squeeze
+        )
+        return {
+            "armId": arm_id,
+            "agentUid": desc.agent_uid if desc is not None else arm_id,
+            "tcpWorldCm": tcp_world,
+            "tcpBaseCm": tcp_base,
+            "tcpRpyDeg": tcp_rpy,
+            "gripWidthCm": grip_width,
+            "grasped": grasped_live,
+            "contactForceN": contact_force_n,
+            "contactForceVectorN": contact_force_vec,
+            "leftFingerForceN": left_f,
+            "rightFingerForceN": right_f,
+            "minJointMarginDeg": min_joint_margin,
+            "sensorValid": bool(tcp_world is not None and grip_width is not None),
+        }
+
+    def get_arm_live_state(self, arm_id: str) -> dict[str, Any]:
+        """Return live physical telemetry for the requested arm (active or inactive)."""
+        if not self.is_dual_arm:
+            return {
+                "armId": self.active_arm_id,
+                "agentUid": self.active_arm_id,
+                "tcpWorldCm": tuple(float(v) for v in self.ee_pos_cm),
+                "tcpBaseCm": tuple(float(v) for v in self.ee_pos_cm),
+                "tcpRpyDeg": tuple(float(v) for v in self.ee_rpy_deg),
+                "gripWidthCm": float(self.grip_width_cm) if math.isfinite(self.grip_width_cm) else None,
+                "grasped": bool(self.grasped),
+                "contactForceN": self.contact_force_n,
+                "contactForceVectorN": self.contact_force_vector_n,
+                "leftFingerForceN": self.left_finger_contact_force_n,
+                "rightFingerForceN": self.right_finger_contact_force_n,
+                "minJointMarginDeg": self.min_joint_margin_deg,
+                "sensorValid": True,
+            }
+        if arm_id == self.active_arm_id:
+            desc = self.arm_descriptors.get(arm_id)
+            tcp_world = tuple(float(v) for v in self.ee_pos_cm)
+            return {
+                "armId": arm_id,
+                "agentUid": desc.agent_uid if desc is not None else arm_id,
+                "tcpWorldCm": tcp_world,
+                "tcpBaseCm": desc.point_world_to_base_cm(tcp_world) if desc is not None else tcp_world,
+                "tcpRpyDeg": tuple(float(v) for v in self.ee_rpy_deg),
+                "gripWidthCm": float(self.grip_width_cm) if math.isfinite(self.grip_width_cm) else None,
+                "grasped": bool(self.grasped),
+                "contactForceN": self.contact_force_n,
+                "contactForceVectorN": self.contact_force_vector_n,
+                "leftFingerForceN": self.left_finger_contact_force_n,
+                "rightFingerForceN": self.right_finger_contact_force_n,
+                "minJointMarginDeg": self.min_joint_margin_deg,
+                "sensorValid": all(math.isfinite(v) for v in tcp_world) and math.isfinite(self.grip_width_cm),
+            }
+        unwrapped = getattr(self.env, "unwrapped", self.env)
+        agents_dict = getattr(getattr(unwrapped, "agent", None), "agents_dict", None)
+        desc = self.arm_descriptors.get(arm_id)
+        if isinstance(agents_dict, dict) and desc is not None and desc.agent_uid in agents_dict:
+            live = self._read_agent_live_telemetry(arm_id, agents_dict[desc.agent_uid])
+            self._arm_grasped[arm_id] = bool(live["grasped"])
+            return live
+        return {
+            "armId": arm_id,
+            "agentUid": desc.agent_uid if desc is not None else arm_id,
+            "tcpWorldCm": None,
+            "tcpBaseCm": None,
+            "tcpRpyDeg": None,
+            "gripWidthCm": None,
+            "grasped": False,
+            "contactForceN": None,
+            "contactForceVectorN": None,
+            "leftFingerForceN": None,
+            "rightFingerForceN": None,
+            "minJointMarginDeg": None,
+            "sensorValid": False,
+        }
+
     def get_arms_summary(self) -> dict[str, dict[str, Any]]:
         if not self.is_dual_arm:
             return {}
-        unwrapped = getattr(self.env, "unwrapped", self.env)
-        agents_dict = getattr(getattr(unwrapped, "agent", None), "agents_dict", None)
-        if not isinstance(agents_dict, dict):
-            return {}
         summary: dict[str, dict[str, Any]] = {}
-        for aid, desc in self.arm_descriptors.items():
-            ag = agents_dict.get(desc.agent_uid)
-            if ag is None:
-                continue
-            pos = self._unbatch(getattr(getattr(getattr(ag, "tcp", None), "pose", None), "p", (0.0, 0.0, 0.15)))
-            qpos = self._unbatch(ag.robot.get_qpos()) if hasattr(getattr(ag, "robot", None), "get_qpos") else []
-            grip_w = abs(float(qpos[-1]) + float(qpos[-2])) * 100.0 if isinstance(qpos, (list, tuple)) and len(qpos) >= 2 else 8.0
-            grasped = bool(self.grasped) if aid == self.active_arm_id else bool(self._arm_grasped.get(aid, False))
+        for aid in self.arm_descriptors:
+            live = self.get_arm_live_state(aid)
+            tcp_w = live["tcpWorldCm"]
+            tcp_b = live["tcpBaseCm"]
+            tcp_r = live["tcpRpyDeg"]
+            gw = live["gripWidthCm"]
+            cf = live["contactForceN"]
+            jm = live["minJointMarginDeg"]
             summary[aid] = {
                 "armId": aid,
-                "agentUid": desc.agent_uid,
-                "tcpWorldCm": [round(float(v) * 100.0, 2) for v in pos[:3]] if isinstance(pos, (list, tuple)) and len(pos) >= 3 else [0.0, 0.0, 15.0],
-                "gripWidthCm": round(grip_w, 2),
-                "grasped": grasped,
+                "agentUid": live["agentUid"],
+                "tcpWorldCm": [round(float(v), 2) for v in tcp_w] if tcp_w is not None else None,
+                "tcpBaseCm": [round(float(v), 2) for v in tcp_b] if tcp_b is not None else None,
+                "tcpRpyDeg": [round(float(v), 2) for v in tcp_r] if tcp_r is not None else None,
+                "gripWidthCm": round(float(gw), 2) if gw is not None else None,
+                "grasped": bool(live["grasped"]),
+                "contactForceN": round(float(cf), 3) if cf is not None and math.isfinite(float(cf)) else None,
+                "minJointMarginDeg": round(float(jm), 2) if jm is not None and math.isfinite(float(jm)) else None,
+                "sensorValid": bool(live["sensorValid"]),
             }
         return summary
 
@@ -852,6 +1082,7 @@ class ManiSkillBackend:
             "observationId": self._next_observation_id,
             "captureMonoMs": self.clock.capture_mono_ms(),
             "physicsStep": self.clock.physics_steps,
+            **({"armId": self.active_arm_id} if self.is_dual_arm else {}),
             "calibration": camera_calibration,
             "calibrations": calibrations,
             "imageSize": int(image_size),
@@ -1138,6 +1369,10 @@ class ManiSkillBackend:
         if self.is_dual_arm:
             self._arm_grasped[self.active_arm_id] = bool(self.grasped)
             self._arm_ee_vel[self.active_arm_id] = tuple((self.ee_pos_cm[index] - old_position[index]) * self.clock.control_hz for index in range(3))
+            # Refresh live grasp status of inactive arms after joint env.step
+            for aid in self.arm_descriptors:
+                if aid != self.active_arm_id:
+                    self.get_arm_live_state(aid)
         self.ee_vel_cm_s = tuple((self.ee_pos_cm[index] - old_position[index]) * self.clock.control_hz for index in range(3))
         if terminated or truncated:
             self.clock._seal("terminated" if terminated else "truncated")

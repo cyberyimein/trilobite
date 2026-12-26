@@ -70,6 +70,8 @@ type LayerTotals = {
 
 export type RobotSensorSample = {
   observationId: number
+  armId?: string
+  worldRevision?: number
   captureMonoMs?: number
   physicsStep?: number
   holdState?: string
@@ -287,6 +289,7 @@ export class Trace {
   reflex(event: {
     code: string
     severity: string
+    armId?: string
     locked?: boolean
     lockId?: string
     selfRecovered?: boolean
@@ -306,6 +309,8 @@ export class Trace {
     id: number
     op: string
     status: string
+    armId?: string
+    worldRevision?: number
     obsAgeMs?: number
     staleRejected?: boolean
   }) {
@@ -317,7 +322,7 @@ export class Trace {
     this.event('robot_action', event)
   }
 
-  robotActionSubmitError(event: { id: number; op: string; error: string }) {
+  robotActionSubmitError(event: { id: number; op: string; armId?: string; error: string }) {
     this.actionSubmitErrors++
     this.event('robot_action_submit_error', event)
   }

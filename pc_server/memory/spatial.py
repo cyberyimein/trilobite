@@ -81,6 +81,7 @@ class SpatialAnchor:
     uncertainty_cm: float = SPATIAL_BASE_UNCERTAINTY_CM
     radius_cm: float = SPATIAL_DEFAULT_ANCHOR_RADIUS_CM
     attached: bool = False
+    attached_arm_id: str | None = None
     tcp_local_offset_cm: tuple[float, float, float] | None = None
     axis3d: tuple[float, float, float] | None = None
     normal_base: tuple[float, float, float] | None = None
@@ -99,6 +100,9 @@ class SpatialAnchor:
             "radiusCm": round(float(self.radius_cm), 2),
             "attached": bool(self.attached),
         }
+        if self.attached and self.attached_arm_id is not None:
+            payload["attachedArmId"] = self.attached_arm_id
+            payload["holders"] = [self.attached_arm_id]
         if self.axis3d is not None:
             payload["axis3D"] = [round(v, 4) for v in self.axis3d]
         if self.normal_base is not None:
@@ -132,6 +136,7 @@ class DynamicSpatialMemory:
         tcp_pos_cm: tuple[float, float, float] = (0.0, 0.0, 0.0),
         tcp_rpy_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
         holding: bool = False,
+        arm_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if not isinstance(patch, dict):
             return self.snapshot()
@@ -176,6 +181,7 @@ class DynamicSpatialMemory:
                 size_cm = self._parse_vec3(entry.get("sizeCm"))
                 endpoints_cm = self._parse_endpoints(entry.get("endpointsCm"))
                 attached = bool(entry.get("attached", False))
+                attached_arm_id: str | None = None
                 tcp_local: tuple[float, float, float] | None = None
                 state = "VISIBLE"
                 if attached:
@@ -187,6 +193,7 @@ class DynamicSpatialMemory:
                             sum(r_tcp[row][col] * rel[row] for row in range(3))
                             for col in range(3)
                         )
+                        attached_arm_id = str(arm_id) if arm_id is not None else None
                         state = "ATTACHED"
                         if source == "brain_recorded":
                             source = "tracked_from_grasp"
@@ -202,6 +209,7 @@ class DynamicSpatialMemory:
                     uncertainty_cm=SPATIAL_BASE_UNCERTAINTY_CM,
                     radius_cm=radius,
                     attached=attached,
+                    attached_arm_id=attached_arm_id,
                     tcp_local_offset_cm=tcp_local,
                     axis3d=axis3d,
                     normal_base=normal_base,
@@ -243,13 +251,16 @@ class DynamicSpatialMemory:
         self,
         tcp_pos_cm: tuple[float, float, float],
         max_dist_cm: float = 8.0,
+        arm_id: str | None = None,
     ) -> SpatialAnchor | None:
         """Migrate the closest World Memory anchor near TCP into Body Memory on grasp."""
         best_id: str | None = None
         best_dist = float("inf")
         for aid, anchor in self._anchors.items():
             if anchor.attached:
-                return self._anchors.pop(aid)
+                if anchor.attached_arm_id is None or arm_id is None or anchor.attached_arm_id == arm_id:
+                    return self._anchors.pop(aid)
+                continue
             if anchor.endpoints_cm is not None:
                 dist = _point_to_segment_distance_cm(tcp_pos_cm, anchor.endpoints_cm[0], anchor.endpoints_cm[1])
             else:
@@ -382,6 +393,8 @@ class DynamicSpatialMemory:
         holding: bool,
         hold_state: str,
         contact_state: str,
+        arm_id: str | None = None,
+        arm_states: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         if not self._anchors:
             return []
@@ -397,23 +410,40 @@ class DynamicSpatialMemory:
         elif observation.get("calibration") is not None:
             cam_list.append(observation.get("calibration"))
 
-        r_tcp = _rpy_deg_to_matrix(tcp_rpy_deg)
         for anchor in self._anchors.values():
             if anchor.attached:
-                if not holding or hold_state in {"OPEN", "EMPTY", "LOST"}:
+                owner = anchor.attached_arm_id
+                if owner is not None and arm_id is not None and owner != arm_id:
+                    owner_state = arm_states.get(owner) if isinstance(arm_states, dict) else None
+                    if not isinstance(owner_state, dict):
+                        continue
+                    a_tcp_pos = owner_state.get("tcp_pos_cm")
+                    a_tcp_rpy = owner_state.get("tcp_rpy_deg")
+                    a_holding = bool(owner_state.get("holding", False))
+                    a_hold_state = str(owner_state.get("hold_state", "OPEN"))
+                    a_contact_state = str(owner_state.get("contact_state", "FREE"))
+                else:
+                    a_tcp_pos = tcp_pos_cm
+                    a_tcp_rpy = tcp_rpy_deg
+                    a_holding = holding
+                    a_hold_state = hold_state
+                    a_contact_state = contact_state
+                if not a_holding or a_hold_state in {"OPEN", "EMPTY", "LOST"}:
                     anchor.attached = False
+                    anchor.attached_arm_id = None
                     anchor.tcp_local_offset_cm = None
                     anchor.state = "DISTURBED"
                     anchor.uncertainty_cm = min(SPATIAL_MAX_UNCERTAINTY_CM, max(anchor.uncertainty_cm, 2.0))
                     continue
-                if anchor.tcp_local_offset_cm is not None:
+                if anchor.tcp_local_offset_cm is not None and a_tcp_pos is not None and a_tcp_rpy is not None:
+                    r_tcp = _rpy_deg_to_matrix(a_tcp_rpy)
                     lx, ly, lz = anchor.tcp_local_offset_cm
                     anchor.pos_cm = (
-                        float(tcp_pos_cm[0]) + r_tcp[0][0] * lx + r_tcp[0][1] * ly + r_tcp[0][2] * lz,
-                        float(tcp_pos_cm[1]) + r_tcp[1][0] * lx + r_tcp[1][1] * ly + r_tcp[1][2] * lz,
-                        float(tcp_pos_cm[2]) + r_tcp[2][0] * lx + r_tcp[2][1] * ly + r_tcp[2][2] * lz,
+                        float(a_tcp_pos[0]) + r_tcp[0][0] * lx + r_tcp[0][1] * ly + r_tcp[0][2] * lz,
+                        float(a_tcp_pos[1]) + r_tcp[1][0] * lx + r_tcp[1][1] * ly + r_tcp[1][2] * lz,
+                        float(a_tcp_pos[2]) + r_tcp[2][0] * lx + r_tcp[2][1] * ly + r_tcp[2][2] * lz,
                     )
-                if hold_state == "SLIP_COMPENSATING" or contact_state in {"HARD_CONTACT", "COLLISION"}:
+                if a_hold_state == "SLIP_COMPENSATING" or a_contact_state in {"HARD_CONTACT", "COLLISION"}:
                     anchor.state = "DISTURBED"
                     anchor.uncertainty_cm = min(SPATIAL_MAX_UNCERTAINTY_CM, anchor.uncertainty_cm + 1.0)
                 else:

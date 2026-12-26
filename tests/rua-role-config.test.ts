@@ -60,6 +60,8 @@ test('YAML configs and prompts load cleanly from a different working directory a
     assert.ok(Object.isFrozen(brainPrompts))
     assert.ok(Object.isFrozen(cerebPrompts))
     assert.ok(Object.isFrozen(shared))
+    assert.ok(brainPrompts.dualArmSystemExtension.includes('"armId"'))
+    assert.ok(brainPrompts.dualArmTaskBanner.includes('DUAL-ARM MODE'))
 
     // Cached getters return identical frozen instances
     assert.equal(getBrainConfig(), getBrainConfig())
@@ -186,6 +188,8 @@ test('strict schema validation rejects unknown fields, invalid types, missing fr
           '  jsonRepair: "Error: {{errorMessage}} {{unknownToken}}"',
           '  exploreStepInstructions: "side {{regionMinSidePx}}..{{regionMaxSidePx}}"',
           '  exploreReviewInstruction: "review"',
+          '  dualArmSystemExtension: "dual arm ext"',
+          '  dualArmTaskBanner: "dual arm banner"',
         ].join('\n'),
         shared,
       ),
@@ -205,6 +209,8 @@ test('strict schema validation rejects unknown fields, invalid types, missing fr
           '  jsonRepair: "No error placeholder here"',
           '  exploreStepInstructions: "side {{regionMinSidePx}}..{{regionMaxSidePx}}"',
           '  exploreReviewInstruction: "review"',
+          '  dualArmSystemExtension: "dual arm ext"',
+          '  dualArmTaskBanner: "dual arm banner"',
         ].join('\n'),
         shared,
       ),

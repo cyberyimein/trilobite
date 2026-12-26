@@ -210,8 +210,8 @@ def build_telemetry_message(
     raw_dict = observation if isinstance(observation, dict) else {}
     hold_state = str(raw_dict.get("_snapshotHoldState", executor.reflex.hold_state.value))
     hold_profile = str(raw_dict.get("_snapshotHoldProfile", executor.reflex.hold_profile))
-    locked = bool(raw_dict.get("_snapshotLocked", executor.reflex.locked))
-    lock_id = raw_dict.get("_snapshotLockId", executor.reflex.lock_id)
+    locked = bool(raw_dict.get("_snapshotLocked", executor._is_world_locked()))
+    lock_id = raw_dict.get("_snapshotLockId", executor._world_lock_id())
     snap_epoch = raw_dict.get("_snapshotEpoch", executor.active_epoch)
     snap_goal_id = raw_dict.get("_snapshotGoalId", executor.active_goal_id or "")
     active_reflexes = sensor.get("activeReflexes")
@@ -255,6 +255,8 @@ def build_telemetry_message(
     obs_dict = observation if isinstance(observation, dict) else {}
     if mode == "vision":
         sensor.pop("graspDepth", None)
+        sensor.pop("arms", None)
+        sensor.pop("activeArmId", None)
         snap_contact_state = "unknown"
         snap_contact_force: Any = "unknown"
         snap_contact_dir = "unknown"
@@ -309,9 +311,17 @@ def build_telemetry_message(
         "objReliefCm": "unknown" if mode == "vision" else obj_relief,
         "signals": [] if mode == "vision" else signals,
     })
-    if getattr(executor.backend, "is_dual_arm", False) and mode != "vision":
-        sensor["activeArmId"] = raw_dict.get("_snapshotArmId", executor.active_arm_id)
-        sensor["arms"] = raw_dict.get("_snapshotArms", executor.backend.get_arms_summary())
+    dual_arm_frame_fields: dict[str, Any] = {}
+    if getattr(executor.backend, "is_dual_arm", False):
+        snap_arm_id = raw_dict["_snapshotArmId"] if "_snapshotArmId" in raw_dict else executor.active_arm_id
+        snap_world_rev = raw_dict["_snapshotWorldRevision"] if "_snapshotWorldRevision" in raw_dict else executor.world_revision
+        dual_arm_frame_fields["armId"] = snap_arm_id
+        dual_arm_frame_fields["worldRevision"] = snap_world_rev
+        if mode != "vision":
+            snap_arms = raw_dict["_snapshotArms"] if "_snapshotArms" in raw_dict else executor.get_arms_snapshot()
+            sensor["activeArmId"] = snap_arm_id
+            sensor["arms"] = snap_arms
+            dual_arm_frame_fields["arms"] = snap_arms
     frame: dict[str, Any] = {
         "type": message_type,
         "episodeId": wire.get("episodeId", executor.episode_id),
@@ -322,7 +332,7 @@ def build_telemetry_message(
         "physicsStep": wire.get("physicsStep", executor.backend.clock.physics_steps),
         "sensor": sensor,
         "reflexMetrics": executor.reflex.get_metrics(),
-        **({"armId": raw_dict.get("_snapshotArmId", executor.active_arm_id), "worldRevision": raw_dict.get("_snapshotWorldRevision", executor.world_revision), "arms": raw_dict.get("_snapshotArms", executor.backend.get_arms_summary())} if getattr(executor.backend, "is_dual_arm", False) else {}),
+        **dual_arm_frame_fields,
         "mosaicJpegB64": _mosaic_jpeg_b64(
             observation or wire,
             sensor=sensor,

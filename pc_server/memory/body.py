@@ -294,10 +294,11 @@ class BodyMemory:
         observation_id: int,
         world_memory: DynamicSpatialMemory,
         z_table_cm: float = 0.0,
+        arm_id: str | None = None,
     ) -> dict[str, Any]:
         """Bind grasped object into Body Memory (World Memory migration + auto RGB-D PCA fallback)."""
         r_tcp = rpy_to_matrix(tcp_rpy_deg)
-        migrated = world_memory.pop_nearest_for_grasp(tcp_pos_cm, max_dist_cm=BODY_GRASP_BIND_RADIUS_CM)
+        migrated = world_memory.pop_nearest_for_grasp(tcp_pos_cm, max_dist_cm=BODY_GRASP_BIND_RADIUS_CM, arm_id=arm_id)
         rgbd_est = _estimate_held_geometry_from_rgbd(list(self._pregrasp_obs), tcp_pos_cm, z_table_cm=z_table_cm)
 
         obj_id = migrated.id if migrated is not None else "held_object"

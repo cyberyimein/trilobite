@@ -174,6 +174,8 @@ export type SpatialMemoryEntry = {
   uncertaintyCm: number
   radiusCm?: number
   attached?: boolean
+  attachedArmId?: ArmId
+  holders?: ArmId[]
   axis3D?: Vec3
   normalBase?: Vec3
   endpointsCm?: [Vec3, Vec3]
@@ -388,6 +390,8 @@ export type SensorPacket = {
   motionState?: string | 'unknown'
   reflexLocked?: boolean | 'unknown'
   signals?: string[] | 'unknown'
+  activeArmId?: DualArmId
+  arms?: Partial<Record<DualArmId, ArmStateSnapshot>>
   [key: string]: unknown
 }
 
@@ -404,7 +408,7 @@ export type TelemetryFrame = {
   episodeId: string
   armId?: ArmId
   worldRevision?: number
-  arms?: Record<string, unknown>
+  arms?: Partial<Record<DualArmId, ArmStateSnapshot>>
   epoch: number
   goalId: string
   observationId: number
@@ -457,6 +461,7 @@ export type PreemptAck = PreemptRequest & { type?: 'preempt_ack'; cancelled: boo
 
 export type ReflexEvent = {
   episodeId: string
+  armId?: ArmId
   epoch: number
   goalId: string
   lockId?: string
@@ -548,20 +553,23 @@ export type ArmIntent = {
 export type ArmStateSnapshot = {
   armId: DualArmId
   agentUid: string
-  tcpWorldCm: [number, number, number]
-  tcpBaseCm: [number, number, number]
-  tcpRpyDeg: [number, number, number]
-  gripWidthCm: number
+  tcpWorldCm: [number, number, number] | null
+  tcpBaseCm?: [number, number, number] | null
+  tcpRpyDeg?: [number, number, number] | null
+  gripWidthCm: number | null
   grasped: boolean
-  contactForceN: number
+  holdState?: HoldState
+  holdProfile?: HoldProfile | 'unknown'
+  contactForceN?: number | null
   minJointMarginDeg?: number | null
   heldObjectId?: string | null
-  epoch: number
+  epoch?: number
   goalId?: string | null
-  locked: boolean
+  locked?: boolean
+  sensorValid?: boolean
   includeBaseDepth?: boolean
   mosaicJpegB64?: string
-  intent: ArmIntent
+  intent?: ArmIntent
 }
 
 export type SharedObjectSnapshot = {

@@ -103,14 +103,39 @@ class MockSimBackend:
         self._arm_states: dict[str, dict[str, Any]] = {}
         self.env_step_count = 0
 
+    _DUAL_ARM_HOME_STATES: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {
+        "left": ((-3.8, -12.3, 18.2), (180.0, 0.0, 90.0)),
+        "right": ((3.8, 12.3, 18.2), (180.0, 0.0, -90.0)),
+    }
+
+    @classmethod
+    def _default_arm_state(cls, arm_id: str) -> dict[str, Any]:
+        pos, rpy = cls._DUAL_ARM_HOME_STATES.get(arm_id, ((0.0, 0.0, 15.0), (180.0, 0.0, 0.0)))
+        return {
+            "ee_pos_cm": pos,
+            "ee_rpy_deg": rpy,
+            "ee_vel_cm_s": (0.0, 0.0, 0.0),
+            "grip_width_cm": 8.0,
+            "grasped": False,
+            "contact_force_n": 0.0,
+            "contact_force_vector_n": (0.0, 0.0, 0.0),
+            "grip_force_total_n": 0.0,
+            "left_finger_contact_force_n": 0.0,
+            "right_finger_contact_force_n": 0.0,
+            "commanded_squeeze_target_n": 0.0,
+            "hold_force_cap_n": 14.0,
+            "_active_hold_profile": "normal",
+            "_slip_mode": None,
+            "_slip_started_ms": None,
+            "_stable_grip_forces": (0.0, 0.0),
+            "min_joint_margin_deg": 30.0,
+        }
+
     def enable_dual_arm(self) -> None:
         self.is_dual_arm = True
         self.arm_ids = ("left", "right")
         self.active_arm_id = "left"
-        self._arm_states = {
-            "left": {"ee_pos_cm": (-3.8, -12.3, 18.2), "ee_rpy_deg": (180.0, 0.0, 90.0), "grip_width_cm": 8.0, "grasped": False},
-            "right": {"ee_pos_cm": (3.8, 12.3, 18.2), "ee_rpy_deg": (180.0, 0.0, -90.0), "grip_width_cm": 8.0, "grasped": False},
-        }
+        self._arm_states = {aid: self._default_arm_state(aid) for aid in self.arm_ids}
         self._load_arm_state("left")
 
     def _save_arm_state(self, arm_id: str) -> None:
@@ -118,8 +143,21 @@ class MockSimBackend:
             self._arm_states[arm_id] = {
                 "ee_pos_cm": self.ee_pos_cm,
                 "ee_rpy_deg": self.ee_rpy_deg,
+                "ee_vel_cm_s": self.ee_vel_cm_s,
                 "grip_width_cm": self.grip_width_cm,
                 "grasped": self.grasped,
+                "contact_force_n": self.contact_force_n,
+                "contact_force_vector_n": self.contact_force_vector_n,
+                "grip_force_total_n": self.grip_force_total_n,
+                "left_finger_contact_force_n": self.left_finger_contact_force_n,
+                "right_finger_contact_force_n": self.right_finger_contact_force_n,
+                "commanded_squeeze_target_n": self.commanded_squeeze_target_n,
+                "hold_force_cap_n": self.hold_force_cap_n,
+                "_active_hold_profile": self._active_hold_profile,
+                "_slip_mode": self._slip_mode,
+                "_slip_started_ms": self._slip_started_ms,
+                "_stable_grip_forces": self._stable_grip_forces,
+                "min_joint_margin_deg": self.min_joint_margin_deg,
             }
 
     def _load_arm_state(self, arm_id: str) -> None:
@@ -127,8 +165,21 @@ class MockSimBackend:
         if st:
             self.ee_pos_cm = st["ee_pos_cm"]
             self.ee_rpy_deg = st["ee_rpy_deg"]
+            self.ee_vel_cm_s = st["ee_vel_cm_s"]
             self.grip_width_cm = st["grip_width_cm"]
             self.grasped = st["grasped"]
+            self.contact_force_n = st["contact_force_n"]
+            self.contact_force_vector_n = st["contact_force_vector_n"]
+            self.grip_force_total_n = st["grip_force_total_n"]
+            self.left_finger_contact_force_n = st["left_finger_contact_force_n"]
+            self.right_finger_contact_force_n = st["right_finger_contact_force_n"]
+            self.commanded_squeeze_target_n = st["commanded_squeeze_target_n"]
+            self.hold_force_cap_n = st["hold_force_cap_n"]
+            self._active_hold_profile = st["_active_hold_profile"]
+            self._slip_mode = st["_slip_mode"]
+            self._slip_started_ms = st["_slip_started_ms"]
+            self._stable_grip_forces = st["_stable_grip_forces"]
+            self.min_joint_margin_deg = st["min_joint_margin_deg"]
 
     def select_active_arm(self, arm_id: str) -> None:
         if not self.is_dual_arm:
@@ -139,6 +190,65 @@ class MockSimBackend:
         self.active_arm_id = arm_id
         self._load_arm_state(arm_id)
 
+    def simulate_arm_drop(self, arm_id: str) -> None:
+        """Deterministic test helper: drop held object on the specified arm (active or inactive)."""
+        if self.is_dual_arm:
+            self._save_arm_state(self.active_arm_id)
+            if arm_id not in self._arm_states:
+                raise ValueError(f"unknown_arm_id:{arm_id}")
+            st = self._arm_states[arm_id]
+            st["grasped"] = False
+            st["grip_width_cm"] = 0.2
+            st["left_finger_contact_force_n"] = 0.0
+            st["right_finger_contact_force_n"] = 0.0
+            st["grip_force_total_n"] = 0.0
+            st["_slip_mode"] = None
+            st["_slip_started_ms"] = None
+            if arm_id == self.active_arm_id:
+                self._load_arm_state(arm_id)
+        else:
+            self.grasped = False
+            self.grip_width_cm = 0.2
+            self._set_finger_forces(0.0, 0.0)
+            self._slip_mode = None
+            self._slip_started_ms = None
+
+    def get_arm_live_state(self, arm_id: str) -> dict[str, Any]:
+        """Return live physical telemetry for a specific arm without mutating active_arm_id."""
+        if not self.is_dual_arm:
+            return {
+                "armId": self.active_arm_id,
+                "tcpWorldCm": tuple(float(v) for v in self.ee_pos_cm),
+                "tcpBaseCm": tuple(float(v) for v in self.ee_pos_cm),
+                "tcpRpyDeg": tuple(float(v) for v in self.ee_rpy_deg),
+                "gripWidthCm": float(self.grip_width_cm),
+                "grasped": bool(self.grasped),
+                "contactForceN": float(self.contact_force_n),
+                "contactForceVectorN": tuple(float(v) for v in self.contact_force_vector_n),
+                "leftFingerForceN": float(self.left_finger_contact_force_n),
+                "rightFingerForceN": float(self.right_finger_contact_force_n),
+                "minJointMarginDeg": float(self.min_joint_margin_deg),
+                "slipStartedMs": self._slip_started_ms,
+                "sensorValid": True,
+            }
+        self._save_arm_state(self.active_arm_id)
+        st = self._arm_states[arm_id]
+        return {
+            "armId": arm_id,
+            "tcpWorldCm": tuple(float(v) for v in st["ee_pos_cm"]),
+            "tcpBaseCm": tuple(float(v) for v in st["ee_pos_cm"]),
+            "tcpRpyDeg": tuple(float(v) for v in st["ee_rpy_deg"]),
+            "gripWidthCm": float(st["grip_width_cm"]),
+            "grasped": bool(st["grasped"]),
+            "contactForceN": float(st["contact_force_n"]),
+            "contactForceVectorN": tuple(float(v) for v in st["contact_force_vector_n"]),
+            "leftFingerForceN": float(st["left_finger_contact_force_n"]),
+            "rightFingerForceN": float(st["right_finger_contact_force_n"]),
+            "minJointMarginDeg": float(st["min_joint_margin_deg"]),
+            "slipStartedMs": st["_slip_started_ms"],
+            "sensorValid": True,
+        }
+
     def get_arms_summary(self) -> dict[str, dict[str, Any]]:
         if not self.is_dual_arm:
             return {}
@@ -148,8 +258,13 @@ class MockSimBackend:
                 "armId": aid,
                 "agentUid": f"mock-{aid}",
                 "tcpWorldCm": [round(float(v), 2) for v in st["ee_pos_cm"]],
+                "tcpBaseCm": [round(float(v), 2) for v in st["ee_pos_cm"]],
+                "tcpRpyDeg": [round(float(v), 2) for v in st["ee_rpy_deg"]],
                 "gripWidthCm": round(float(st["grip_width_cm"]), 2),
                 "grasped": bool(st["grasped"]),
+                "contactForceN": round(float(st["contact_force_n"]), 3),
+                "minJointMarginDeg": round(float(st["min_joint_margin_deg"]), 2),
+                "sensorValid": True,
             }
             for aid, st in self._arm_states.items()
         }
@@ -196,6 +311,10 @@ class MockSimBackend:
         if self.task == "StackCube-v1":
             self.cube_b_pose_cm = (8.0, 0.0, 2.0)
             self.cubeB_pose_cm = self.cube_b_pose_cm
+        if self.is_dual_arm:
+            self.active_arm_id = self.arm_ids[0]
+            self._arm_states = {aid: self._default_arm_state(aid) for aid in self.arm_ids}
+            self._load_arm_state(self.active_arm_id)
         observation = self.capture_observation()
         return {"episodeId": self.episode_id, "observation": observation, "clock": self.clock.snapshot()}
 
@@ -423,6 +542,7 @@ class MockSimBackend:
             "observationId": self._next_observation_id,
             "captureMonoMs": self.clock.capture_mono_ms(),
             "physicsStep": self.clock.physics_steps,
+            **({"armId": self.active_arm_id} if self.is_dual_arm else {}),
             "calibration": calibration,
             "calibrations": {"wrist": calibration, "base": base_calibration},
             "imageSize": int(image_size),

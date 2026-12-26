@@ -30,6 +30,7 @@ from .config.timing import (
     PAUSED_MIN_VALIDITY_MS,
     RECOVERY_OBS_MAX_AGE_MS,
 )
+from .arm_runtime import ArmRuntime
 from .backend.maniskill import MockSimBackend, SimBackend
 from .body.config import BodyConfig, get_body_config
 from .body.grasp_depth import grasp_depth, grasp_depth_center_only
@@ -61,14 +62,8 @@ class ActionExecutor:
             grasp_depth if self.body_config.advisory.finger_descent_clearance else grasp_depth_center_only
         )
         self._force_calibration_explicit = reflex is not None
-        self.reflex = reflex if reflex is not None else ReflexEngine(
-            force_calibration_verified=bool(getattr(self.backend, "force_calibration_verified", False))
-        )
-        self.reflex.set_clock(self.backend.clock.capture_mono_ms)
-        self.motion = motion or MotionController(
-            clock_ms=self.backend.clock.capture_mono_ms,
-            body_config=self.body_config,
-        )
+        self._injected_reflex = reflex
+        self._injected_motion = motion
         self._lock = threading.RLock()
         self._session_lock = threading.Lock()
         self._active_session_ids: set[str] = set()
@@ -79,7 +74,6 @@ class ActionExecutor:
         self.active_epoch = -1
         self.active_goal_seq = -1
         self.active_goal_id: str | None = None
-        self.active_constraints: dict[str, Any] = {}
         self.actions: dict[tuple[str, int], dict[str, Any]] = {}
         self._action_payloads: dict[tuple[str, int], str] = {}
         self._sync_requests: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -93,18 +87,272 @@ class ActionExecutor:
         self.max_physics_step_age = MAX_PHYSICS_STEP_AGE
         self.last_observation: dict[str, Any] | None = None
         self.idle_ready = False
-        self.last_touch_threshold_n: float | None = None
-        self.last_contact_stop_active = False
         self.spatial_memory = DynamicSpatialMemory()
-        self.body_memory = BodyMemory()
-        self._arm_body_memories: dict[str, BodyMemory] = {}
         self.active_arm_id: str = str(getattr(self.backend, "active_arm_id", "arm"))
+        self._world_lock_seq: int = 0
+        self._lock_registry: dict[str, dict[str, Any]] = {}
+        self._arms: dict[str, ArmRuntime] = {}
+        self._ensure_arms()
         self.world_revision: int = 0
         self.explore = ExploreSessionManager()
         self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
         self._last_client_heartbeat_ms: float | None = None
         self._heartbeat_after_lock_id: str | None = None
-        self.reflex.heartbeat(self._last_heartbeat_ms)
+        for arm in self._arms.values():
+            arm.reflex.heartbeat(self._last_heartbeat_ms)
+
+    def _allocate_world_lock_id(self, arm_id: str) -> str:
+        self._world_lock_seq += 1
+        lock_id = f"l{self._world_lock_seq}"
+        self._lock_registry[lock_id] = {
+            "episodeId": self._episode_id,
+            "armId": str(arm_id),
+            "seq": self._world_lock_seq,
+        }
+        return lock_id
+
+    def _event_metadata_for_arm(self, arm_id: str) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "episodeId": self._episode_id,
+            "epoch": self.active_epoch,
+            "goalId": self.active_goal_id,
+        }
+        if getattr(self.backend, "is_dual_arm", False):
+            meta["armId"] = str(arm_id)
+        return meta
+
+    def _backend_arm_ids(self) -> tuple[str, ...]:
+        if getattr(self.backend, "is_dual_arm", False) is True:
+            arm_ids = tuple(getattr(self.backend, "arm_ids", ("left", "right")))
+            if not arm_ids or len(set(arm_ids)) != len(arm_ids) or any(not str(a) for a in arm_ids):
+                raise ValueError(f"invalid_dual_arm_ids:{arm_ids}")
+            return arm_ids
+        active = getattr(self.backend, "active_arm_id", "arm")
+        return (active if isinstance(active, str) and active else "arm",)
+
+    def _create_arm_runtime(self, arm_id: str, *, use_injected: bool = False) -> ArmRuntime:
+        if use_injected and self._injected_reflex is not None:
+            reflex_engine = self._injected_reflex
+        elif self._injected_reflex is not None:
+            tpl = self._injected_reflex
+            reflex_engine = ReflexEngine(
+                max_step_cm=tpl.local_max_step_cm,
+                speed_scale=tpl.local_speed_scale,
+                force_stop_n=tpl.local_force_stop_n,
+                touch_stop_n=tpl.local_touch_stop_n,
+                workspace=tpl.workspace,
+                z_table_cm=tpl.z_table_cm,
+                force_calibration_verified=tpl.force_calibration_verified,
+                local_grip_force_cap_n=tpl.local_grip_force_cap_n,
+            )
+        else:
+            reflex_engine = ReflexEngine(
+                force_calibration_verified=bool(getattr(self.backend, "force_calibration_verified", False))
+            )
+        reflex_engine.set_clock(self.backend.clock.capture_mono_ms)
+        reflex_engine.set_lock_id_allocator(lambda aid=arm_id: self._allocate_world_lock_id(aid))
+        reflex_engine.set_event_metadata_provider(lambda aid=arm_id: self._event_metadata_for_arm(aid))
+        if use_injected and self._injected_motion is not None:
+            motion_ctrl = self._injected_motion
+        else:
+            motion_ctrl = MotionController(
+                clock_ms=self.backend.clock.capture_mono_ms,
+                body_config=self.body_config,
+            )
+        return ArmRuntime(arm_id=arm_id, reflex=reflex_engine, motion=motion_ctrl)
+
+    def _ensure_arms(self, *, prune_stale: bool = False) -> None:
+        arm_ids = self._backend_arm_ids()
+        if prune_stale:
+            valid = set(arm_ids)
+            for stale_aid in [aid for aid in self._arms if aid not in valid]:
+                self._arms.pop(stale_aid, None)
+        if self.active_arm_id not in arm_ids:
+            self.active_arm_id = arm_ids[0]
+        for idx, aid in enumerate(arm_ids):
+            if aid not in self._arms:
+                use_injected = (idx == 0 and not self._arms)
+                self._arms[aid] = self._create_arm_runtime(aid, use_injected=use_injected)
+
+    def get_arm(self, arm_id: str) -> ArmRuntime:
+        self._ensure_arms()
+        if arm_id not in self._arms:
+            raise ValueError(f"unknown_arm_id:{arm_id}")
+        return self._arms[arm_id]
+
+    @property
+    def active_arm(self) -> ArmRuntime:
+        self._ensure_arms()
+        return self._arms[self.active_arm_id]
+
+    @property
+    def reflex(self) -> ReflexEngine:
+        return self.active_arm.reflex
+
+    @reflex.setter
+    def reflex(self, value: ReflexEngine) -> None:
+        self.active_arm.reflex = value
+
+    @property
+    def motion(self) -> MotionController:
+        return self.active_arm.motion
+
+    @motion.setter
+    def motion(self, value: MotionController) -> None:
+        self.active_arm.motion = value
+
+    @property
+    def body_memory(self) -> BodyMemory:
+        return self.active_arm.body_memory
+
+    @body_memory.setter
+    def body_memory(self, value: BodyMemory) -> None:
+        self.active_arm.body_memory = value
+
+    @property
+    def active_constraints(self) -> dict[str, Any]:
+        return self.active_arm.active_constraints
+
+    @active_constraints.setter
+    def active_constraints(self, value: dict[str, Any]) -> None:
+        self.active_arm.active_constraints = value
+
+    @property
+    def last_touch_threshold_n(self) -> float | None:
+        return self.active_arm.last_touch_threshold_n
+
+    @last_touch_threshold_n.setter
+    def last_touch_threshold_n(self, value: float | None) -> None:
+        self.active_arm.last_touch_threshold_n = value
+
+    @property
+    def last_contact_stop_active(self) -> bool:
+        return self.active_arm.last_contact_stop_active
+
+    @last_contact_stop_active.setter
+    def last_contact_stop_active(self, value: bool) -> None:
+        self.active_arm.last_contact_stop_active = value
+
+    def _locked_arm(self, lock_id: str | None = None) -> ArmRuntime | None:
+        if lock_id is not None:
+            reg = self._lock_registry.get(str(lock_id))
+            if reg is not None and reg.get("episodeId") not in (None, self._episode_id):
+                return None
+            for arm in self._arms.values():
+                if arm.reflex.locked and arm.reflex.lock_id == lock_id:
+                    return arm
+            return None
+        if self.active_arm.reflex.locked:
+            return self.active_arm
+        for arm in self._arms.values():
+            if arm.reflex.locked:
+                return arm
+        return None
+
+    def _mid_step_world_guard(self) -> None:
+        """Per-step safety guard: detect inactive-arm drops/locks immediately during multi-step motion."""
+        self._sync_inactive_arms_hold_feedback()
+        if self._is_world_locked():
+            raise MotionError(self._world_lock_reason() or "reflex_locked")
+
+    def _is_world_locked(self) -> bool:
+        return self._locked_arm() is not None
+
+    def _world_lock_id(self) -> str | None:
+        arm = self._locked_arm()
+        return arm.reflex.lock_id if arm is not None else None
+
+    def _world_lock_reason(self) -> str | None:
+        arm = self._locked_arm()
+        return arm.reflex.lock_reason if arm is not None else None
+
+    def _sync_inactive_arms_hold_feedback(self) -> None:
+        """Refresh live hold/drop state for every inactive arm without switching active_arm_id."""
+        if not getattr(self.backend, "is_dual_arm", False):
+            return
+        live_getter = getattr(self.backend, "get_arm_live_state", None)
+        if not callable(live_getter):
+            return
+        sim_ms = float(self.backend.clock.simulation_time_ms)
+        for aid, arm in self._arms.items():
+            if aid == self.active_arm_id:
+                continue
+            if arm.reflex.hold_state not in {HoldState.HOLDING, HoldState.SLIP_COMPENSATING}:
+                continue
+            live = live_getter(aid)
+            if not isinstance(live, dict):
+                continue
+            width_val = live.get("gripWidthCm")
+            grip_w = float(width_val) if isinstance(width_val, (int, float)) and math.isfinite(float(width_val)) else 0.0
+            left_f = live.get("leftFingerForceN")
+            right_f = live.get("rightFingerForceN")
+            arm.reflex.update_hold_feedback(
+                bool(live.get("grasped", False)),
+                grip_w,
+                sim_ms,
+                left_force_n=None if left_f is None else float(left_f),
+                right_force_n=None if right_f is None else float(right_f),
+            )
+
+    def _collect_arm_spatial_states(self) -> dict[str, dict[str, Any]]:
+        """Collect per-arm live pose and hold state for shared spatial memory updates."""
+        if not getattr(self.backend, "is_dual_arm", False):
+            return {}
+        live_getter = getattr(self.backend, "get_arm_live_state", None)
+        states: dict[str, dict[str, Any]] = {}
+        for aid, arm in self._arms.items():
+            if aid == self.active_arm_id:
+                tcp_pos = tuple(float(v) for v in self.backend.ee_pos_cm)
+                tcp_rpy = tuple(float(v) for v in self.backend.ee_rpy_deg)
+                contact_state = "COLLISION" if arm.reflex.locked else "FREE"
+            elif callable(live_getter):
+                live = live_getter(aid)
+                tcp_pos = live.get("tcpWorldCm") if isinstance(live, dict) else None
+                tcp_rpy = live.get("tcpRpyDeg") if isinstance(live, dict) else None
+                contact_state = "COLLISION" if arm.reflex.locked else "FREE"
+            else:
+                tcp_pos = None
+                tcp_rpy = None
+                contact_state = "COLLISION" if arm.reflex.locked else "FREE"
+            hold_state = arm.reflex.hold_state.value
+            states[aid] = {
+                "tcp_pos_cm": tcp_pos,
+                "tcp_rpy_deg": tcp_rpy,
+                "holding": hold_state in {"HOLDING", "SLIP_COMPENSATING"},
+                "hold_state": hold_state,
+                "contact_state": contact_state,
+            }
+        return states
+
+    def get_arms_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Build read-only per-arm snapshot merging backend sensors with ArmRuntime state.
+
+        Strictly side-effect-free: never triggers reflex feedback updates or state mutations.
+        """
+        if not getattr(self.backend, "is_dual_arm", False):
+            return {}
+        self._ensure_arms()
+        raw_summary = self.backend.get_arms_summary() if callable(getattr(self.backend, "get_arms_summary", None)) else {}
+        snapshot: dict[str, dict[str, Any]] = {}
+        for aid, arm in self._arms.items():
+            entry = dict(raw_summary.get(aid, {"armId": aid, "agentUid": aid}))
+            is_active = (aid == self.active_arm_id)
+            entry["armId"] = aid
+            entry["holdState"] = arm.reflex.hold_state.value
+            entry["holdProfile"] = arm.reflex.hold_profile
+            entry["locked"] = bool(arm.reflex.locked)
+            entry["epoch"] = self.active_epoch if is_active else -1
+            entry["goalId"] = self.active_goal_id if is_active else None
+            entry["includeBaseDepth"] = bool(arm.active_constraints.get("includeBaseDepth", False))
+            if is_active and self._active_action_context is not None:
+                intent_state = "executing"
+            elif arm.reflex.hold_state in {HoldState.HOLDING, HoldState.SLIP_COMPENSATING}:
+                intent_state = "holding_position"
+            else:
+                intent_state = "idle"
+            entry["intent"] = {"state": intent_state}
+            snapshot[aid] = entry
+        return snapshot
 
     @property
     def episode_id(self) -> str | None:
@@ -159,7 +407,6 @@ class ActionExecutor:
             self.active_epoch = -1
             self.active_goal_seq = -1
             self.active_goal_id = None
-            self.active_constraints = {}
             self.actions.clear()
             self._action_payloads.clear()
             self._sync_requests.clear()
@@ -170,40 +417,48 @@ class ActionExecutor:
             self._post_lock_id = None
             self._post_lock_observation_id = None
             self.idle_ready = False
-            self.last_touch_threshold_n = None
-            self.last_contact_stop_active = False
             self.spatial_memory.reset()
-            self.body_memory.reset()
-            self._arm_body_memories.clear()
             self.active_arm_id = str(getattr(self.backend, "active_arm_id", "arm"))
+            self._ensure_arms(prune_stale=True)
             self.world_revision = 0
             self.explore.reset()
-            self._published_event_cursor = 0
-            self.reflex.reset_episode()
             calibration_verified = getattr(self.backend, "force_calibration_verified", None)
-            if calibration_verified is not None and not self._force_calibration_explicit:
-                self.reflex.set_force_calibration_verified(bool(calibration_verified))
-            self.reflex.heartbeat(self.backend.clock.capture_mono_ms())
-            self.motion.max_step_cm = self.reflex.max_step_cm
-            self.last_observation = result.get("observation")
-            # Reset precedes goal synchronization. Leave its epoch and reflex metadata live.
-            if self.last_observation and getattr(self.backend, "observation_mode", None) != "vision":
-                self.last_observation["sensor"]["graspDepth"] = self._grasp_depth_fn(self.last_observation)
-                self.body_memory.record_pregrasp_observation(self.last_observation, holding=False)
-                init_body = self.body_memory.build_snapshot(
-                    tcp_pos_cm=tuple(float(v) for v in self.backend.ee_pos_cm),
-                    tcp_rpy_deg=tuple(float(v) for v in self.backend.ee_rpy_deg),
-                    grip_width_cm=float(getattr(self.backend, "grip_width_cm", 0.0)),
-                    holding=False,
-                    hold_state=self.reflex.hold_state.value,
-                    contact_state="FREE",
-                    joint_margins_deg=getattr(self.backend, "joint_margins_deg", None),
-                    observation_id=int(self.last_observation.get("observationId", 0) or 0),
-                    world_memory=self.spatial_memory,
+            now_ms = self.backend.clock.capture_mono_ms()
+            for arm in self._arms.values():
+                arm.reset_episode(
+                    force_calibration_verified=calibration_verified,
+                    force_calibration_explicit=self._force_calibration_explicit,
+                    now_ms=now_ms,
                 )
-                self.last_observation["_snapshotBodyMemory"] = init_body
-                self.last_observation["sensor"]["bodyMemory"] = init_body
-            self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
+            self.last_observation = result.get("observation")
+            # Reset precedes goal synchronization. Leave its epoch and reflex metadata live,
+            # while tagging arm identity and worldRevision so cross-arm reuse is impossible.
+            if isinstance(self.last_observation, dict):
+                if getattr(self.backend, "is_dual_arm", False):
+                    self.last_observation["_snapshotArmId"] = self.active_arm_id
+                    self.last_observation["_snapshotWorldRevision"] = self.world_revision
+                if getattr(self.backend, "observation_mode", None) != "vision":
+                    self.last_observation["sensor"]["graspDepth"] = self._grasp_depth_fn(self.last_observation)
+                    self.body_memory.record_pregrasp_observation(self.last_observation, holding=False)
+                    init_body = self.body_memory.build_snapshot(
+                        tcp_pos_cm=tuple(float(v) for v in self.backend.ee_pos_cm),
+                        tcp_rpy_deg=tuple(float(v) for v in self.backend.ee_rpy_deg),
+                        grip_width_cm=float(getattr(self.backend, "grip_width_cm", 0.0)),
+                        holding=False,
+                        hold_state=self.reflex.hold_state.value,
+                        contact_state="FREE",
+                        joint_margins_deg=getattr(self.backend, "joint_margins_deg", None),
+                        observation_id=int(self.last_observation.get("observationId", 0) or 0),
+                        world_memory=self.spatial_memory,
+                    )
+                    self.last_observation["_snapshotBodyMemory"] = init_body
+                    self.last_observation["sensor"]["bodyMemory"] = init_body
+                    if getattr(self.backend, "is_dual_arm", False):
+                        arms_snap = self.get_arms_snapshot()
+                        self.last_observation["_snapshotArms"] = arms_snap
+                        self.last_observation["sensor"]["activeArmId"] = self.active_arm_id
+                        self.last_observation["sensor"]["arms"] = arms_snap
+            self._last_heartbeat_ms = now_ms
             self._last_client_heartbeat_ms = None
             self._heartbeat_after_lock_id = None
             return {
@@ -231,12 +486,12 @@ class ActionExecutor:
         return isinstance(value, int) and not isinstance(value, bool)
 
     def _select_arm(self, target_arm: str) -> None:
+        self._ensure_arms()
+        if target_arm not in self._arms:
+            raise ValueError(f"unknown_arm_id:{target_arm}")
         if target_arm != self.active_arm_id:
-            self._arm_body_memories[self.active_arm_id] = self.body_memory
             self.active_arm_id = target_arm
             self.backend.select_active_arm(target_arm)  # type: ignore[attr-defined]
-            self.body_memory = self._arm_body_memories.setdefault(target_arm, BodyMemory())
-            self.reflex.hold_state = HoldState.HOLDING if bool(getattr(self.backend, "grasped", False)) else HoldState.OPEN
 
     def sync_goal(
         self,
@@ -311,23 +566,25 @@ class ActionExecutor:
             dual_arm = getattr(self.backend, "is_dual_arm", False)
             if dual_arm and arm_id not in self.backend.arm_ids:
                 return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "missing_or_invalid_arm_id"}
+            target_arm_id = str(arm_id) if (dual_arm and arm_id is not None) else self.active_arm_id
+            target_arm = self.get_arm(target_arm_id)
             try:
-                applied = self.reflex.apply_goal_constraints(constraints or {})
+                applied = target_arm.reflex.apply_goal_constraints(constraints or {})
             except (TypeError, ValueError) as error:
                 return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": str(error)}
             if dual_arm and arm_id is not None:
-                self._select_arm(arm_id)
+                self._select_arm(target_arm_id)
             self._cancel_queued_for_replaced_goal(parsed_epoch, str(goal_id))
             self.active_epoch = parsed_epoch
             self.active_goal_seq = parsed_goal_seq
             self.active_goal_id = str(goal_id)
-            self.active_constraints = dict(constraints or {})
-            self.motion.max_step_cm = float(applied["maxStepCm"])
-            if self.reflex.keep_level:
-                self.reflex.set_level_reference(tuple(float(value) for value in self.backend.ee_rpy_deg))
+            target_arm.active_constraints = dict(constraints or {})
+            target_arm.motion.max_step_cm = float(applied["maxStepCm"])
+            if target_arm.reflex.keep_level:
+                target_arm.reflex.set_level_reference(tuple(float(value) for value in self.backend.ee_rpy_deg))
             self.idle_ready = False
-            self.last_touch_threshold_n = None
-            self.last_contact_stop_active = False
+            target_arm.last_touch_threshold_n = None
+            target_arm.last_contact_stop_active = False
             ack = {
                 "type": "goal_ack",
                 "requestId": request_id,
@@ -337,11 +594,11 @@ class ActionExecutor:
                 "goalId": self.active_goal_id,
                 "constraints": applied,
                 "workspace": {
-                    "xCm": list(self.reflex.workspace[0]),
-                    "yCm": list(self.reflex.workspace[1]),
-                    "zCm": [max(self.reflex.workspace[2][0], self.reflex.z_table_cm + TABLE_CLEARANCE_FLOOR_CM), self.reflex.workspace[2][1]],
+                    "xCm": list(target_arm.reflex.workspace[0]),
+                    "yCm": list(target_arm.reflex.workspace[1]),
+                    "zCm": [max(target_arm.reflex.workspace[2][0], target_arm.reflex.z_table_cm + TABLE_CLEARANCE_FLOOR_CM), target_arm.reflex.workspace[2][1]],
                 },
-                "locked": self.reflex.locked,
+                "locked": self._is_world_locked(),
                 **({"armId": self.active_arm_id} if getattr(self.backend, "is_dual_arm", False) else {}),
             }
             self._sync_requests[request_id] = (signature, ack)
@@ -370,7 +627,8 @@ class ActionExecutor:
         backend_setter = getattr(self.backend, "set_force_calibration_verified", None)
         if callable(backend_setter):
             backend_setter(bool(verified))
-        self.reflex.set_force_calibration_verified(bool(verified))
+        for arm in self._arms.values():
+            arm.reflex.set_force_calibration_verified(bool(verified))
 
     def _max_validity_for_op(self, op: str) -> float:
         base = self.max_valid_for_ms_by_op.get(str(op), 2000.0)
@@ -391,6 +649,7 @@ class ActionExecutor:
             "epoch": command.get("epoch"),
             "goalId": command.get("goalId"),
             **({"armId": command["armId"]} if command.get("armId") in ("left", "right") else {}),
+            **({"worldRevision": self.world_revision} if getattr(self.backend, "is_dual_arm", False) else {}),
             "id": command.get("id"),
             "status": status,
             "actionObservationId": command.get("observationId"),
@@ -416,6 +675,11 @@ class ActionExecutor:
         observation = self.backend.get_observation(observation_id)
         if observation is None or observation.get("episodeId") != self._episode_id:
             return False, "observation_unknown", None
+        if getattr(self.backend, "is_dual_arm", False):
+            obs_arm = observation.get("_snapshotArmId") or observation.get("armId")
+            cmd_arm = command.get("armId")
+            if not obs_arm or str(obs_arm) != str(cmd_arm) or str(obs_arm) != self.active_arm_id:
+                return False, "observation_arm_mismatch", observation
         start_mono_ms = self.backend.clock.capture_mono_ms()
         age_ms = start_mono_ms - float(observation["captureMonoMs"])
         physics_step_diff = self.backend.clock.physics_steps - int(observation["physicsStep"])
@@ -503,8 +767,8 @@ class ActionExecutor:
             if self.explore.active:
                 return self._store_receipt(key, signature, command, "FAILED", "explore_session_active")
 
-            if self.reflex.locked:
-                return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self.reflex.lock_id)
+            if self._is_world_locked():
+                return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self._world_lock_id())
 
             required_hold = (command.get("requires") or {}).get("holdState")
             if required_hold is not None and required_hold not in {"HOLDING", "OPEN"}:
@@ -519,11 +783,14 @@ class ActionExecutor:
             )
             started_mono_ms = self.backend.clock.capture_mono_ms()
             prev_tcp_cm = tuple(float(v) for v in self.backend.ee_pos_cm)
+            prev_physics_steps = int(self.backend.clock.physics_steps)
             self.motion.last_feedback = {}
             self.motion.last_path_check = None
             try:
                 result = self._execute(command, observation, cancel_event)
-                self.world_revision += 1
+                if int(self.backend.clock.physics_steps) != prev_physics_steps:
+                    self.world_revision += 1
+                self._sync_inactive_arms_hold_feedback()
                 if command.get("op") in MOTION_OPERATIONS and self.motion.last_feedback and getattr(self.backend, "observation_mode", None) != "vision":
                     result["motionFeedback"] = self.motion.last_feedback
                 if "regionMeasurement" in result:
@@ -533,6 +800,9 @@ class ActionExecutor:
             except (MotionError, ValueError, RuntimeError, TypeError) as error:
                 reason = error.reason if isinstance(error, MotionError) else str(error)
                 status = "CANCELLED" if reason == "preempted" else "FAILED"
+                if int(self.backend.clock.physics_steps) != prev_physics_steps:
+                    self.world_revision += 1
+                self._sync_inactive_arms_hold_feedback()
                 cur_tcp_cm = tuple(float(v) for v in self.backend.ee_pos_cm)
                 self.spatial_memory.observe_motion_segment(
                     prev_tcp_cm,
@@ -542,7 +812,7 @@ class ActionExecutor:
                 if str(command.get("op", "")) in MOTION_OPERATIONS:
                     self.last_touch_threshold_n = None
                     self.last_contact_stop_active = False
-                if self.reflex.locked:
+                if self._is_world_locked():
                     self._record_post_lock_observation()
                 else:
                     self.last_observation = self._freeze_observation(self.backend.capture_observation())
@@ -558,7 +828,7 @@ class ActionExecutor:
                     completedMonoMs=self.backend.clock.capture_mono_ms(),
                     validForMs=min(valid_for_ms, self._max_validity_for_op(str(command.get("op", "")))),
                     completionObservationId=(self.last_observation or {}).get("observationId"),
-                    **({"lockId": self.reflex.lock_id} if self.reflex.locked else {}),
+                    **({"lockId": self._world_lock_id()} if self._is_world_locked() else {}),
                 )
                 self._cancel_queued_dependents(action_id)
                 return receipt
@@ -576,17 +846,17 @@ class ActionExecutor:
                     receipt = self._store_receipt(key, signature, command, "FAILED", "episode_sealed")
                     self._cancel_queued_dependents(action_id)
                     return receipt
-            if self.reflex.locked:
+            if self._is_world_locked():
                 self._record_post_lock_observation()
                 receipt = self._store_receipt(
-                    key, signature, command, "FAILED", self.reflex.lock_reason or "reflex_locked",
+                    key, signature, command, "FAILED", self._world_lock_reason() or "reflex_locked",
                     actionObservationId=command["observationId"],
                     actionCaptureMonoMs=float(observation["captureMonoMs"]),
                     startedMonoMs=started_mono_ms,
                     completedMonoMs=self.backend.clock.capture_mono_ms(),
                     validForMs=min(valid_for_ms, self._max_validity_for_op(str(command.get("op", "")))),
                     completionObservationId=(self.last_observation or {}).get("observationId"),
-                    lockId=self.reflex.lock_id,
+                    lockId=self._world_lock_id(),
                 )
                 self._cancel_queued_dependents(action_id)
                 return receipt
@@ -653,8 +923,9 @@ class ActionExecutor:
         with self._lock:
             observation = self._freeze_observation(self.backend.capture_observation())
             self.last_observation = observation
-            if self.reflex.locked and self.reflex.lock_id is not None:
-                self._post_lock_id = self.reflex.lock_id
+            lock_id = self._world_lock_id()
+            if lock_id is not None:
+                self._post_lock_id = lock_id
                 self._post_lock_observation_id = observation["observationId"]
             return observation
 
@@ -698,10 +969,17 @@ class ActionExecutor:
                 return self._receipt(command, "QUEUED")
             if epoch != self.active_epoch or str(command.get("goalId")) != self.active_goal_id:
                 return self._store_receipt(key, signature, command, "STALE", "goal_version_mismatch")
+            if getattr(self.backend, "is_dual_arm", False):
+                cmd_arm = command.get("armId")
+                valid_arms = tuple(getattr(self.backend, "arm_ids", ("left", "right")))
+                if not cmd_arm or str(cmd_arm) not in valid_arms:
+                    return self._store_receipt(key, signature, command, "FAILED", "missing_or_invalid_arm_id")
+                if str(cmd_arm) != self.active_arm_id:
+                    return self._store_receipt(key, signature, command, "STALE", "arm_mismatch")
             if self.explore.active:
                 return self._store_receipt(key, signature, command, "FAILED", "explore_session_active")
-            if self.reflex.locked:
-                return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self.reflex.lock_id)
+            if self._is_world_locked():
+                return self._store_receipt(key, signature, command, "FAILED", "reflex_locked", lockId=self._world_lock_id())
             fresh, reason, _observation = self._validate_freshness(command)
             if not fresh:
                 return self._store_receipt(key, signature, command, "STALE", reason or "observation_stale")
@@ -850,6 +1128,7 @@ class ActionExecutor:
                         observation_id=int((observation or {}).get("observationId", 0) or 0),
                         world_memory=self.spatial_memory,
                         z_table_cm=float(self.reflex.z_table_cm),
+                        arm_id=self.active_arm_id if getattr(self.backend, "is_dual_arm", False) else None,
                     )
                 return {"note": state.value}
             if verb == "release":
@@ -866,7 +1145,15 @@ class ActionExecutor:
                 self.backend.set_gripper(float(args[1]))  # type: ignore[attr-defined]
                 return {"note": "COMPLETED"}
             raise MotionError("invalid_arguments")
-        return self.motion.execute(operation, args, self.backend, self.reflex, observation, cancel_event)  # type: ignore[arg-type]
+        return self.motion.execute(
+            operation,
+            args,
+            self.backend,
+            self.reflex,
+            observation,
+            cancel_event,
+            step_guard=self._mid_step_world_guard,
+        )  # type: ignore[arg-type]
 
     def update_hold_feedback(self) -> HoldState:
         return self.reflex.update_from_backend(self.backend)
@@ -951,33 +1238,51 @@ class ActionExecutor:
                 old_signature, ack = self._recovery_requests[request_id]
                 if old_signature == signature:
                     return dict(ack)
-                return {"type": "recovery_ack", "requestId": request_id, "lockId": lock_id, "approved": False, "locked": self.reflex.locked, "reason": "request_conflict"}
+                return {"type": "recovery_ack", "requestId": request_id, "lockId": lock_id, "approved": False, "locked": self._is_world_locked(), "reason": "request_conflict"}
+            locked_arm = self._locked_arm(lock_id)
+            is_dual = bool(getattr(self.backend, "is_dual_arm", False))
             if str(episode_id) != self._episode_id:
-                result = {"approved": False, "locked": self.reflex.locked, "reason": "episode_mismatch"}
+                result = {"approved": False, "locked": self._is_world_locked(), "reason": "episode_mismatch"}
+            elif locked_arm is None:
+                result = {"approved": False, "locked": self._is_world_locked(), "reason": "stale_lock_id"}
             else:
+                target_reflex = locked_arm.reflex
+                locked_arm_id = locked_arm.arm_id
                 now_ms = self.backend.clock.capture_mono_ms()
+
+                def _obs_matches_arm(obs: dict[str, Any] | None) -> bool:
+                    if not isinstance(obs, dict):
+                        return False
+                    if not is_dual:
+                        return True
+                    obs_arm = obs.get("_snapshotArmId") or obs.get("armId")
+                    return obs_arm is not None and str(obs_arm) == locked_arm_id
+
                 observation = None
                 if self._post_lock_id == lock_id and self._post_lock_observation_id is not None:
-                    observation = self.backend.get_observation(self._post_lock_observation_id)
+                    cand = self.backend.get_observation(self._post_lock_observation_id)
+                    if _obs_matches_arm(cand):
+                        observation = cand
                 if (
                     self.last_observation is not None
-                    and self.reflex.lock_mono_ms is not None
+                    and target_reflex.lock_mono_ms is not None
                     and self.last_observation.get("episodeId") == self._episode_id
+                    and _obs_matches_arm(self.last_observation)
                 ):
                     try:
                         last_cap = float(self.last_observation["captureMonoMs"])
-                        if last_cap >= self.reflex.lock_mono_ms and 0.0 <= now_ms - last_cap <= RECOVERY_OBS_MAX_AGE_MS:
+                        if last_cap >= target_reflex.lock_mono_ms and 0.0 <= now_ms - last_cap <= RECOVERY_OBS_MAX_AGE_MS:
                             observation = self.last_observation
                     except (KeyError, TypeError, ValueError, OverflowError):
                         pass
                 fresh_obs_ok = False
-                if observation is not None and self.reflex.lock_mono_ms is not None:
+                if observation is not None and target_reflex.lock_mono_ms is not None and _obs_matches_arm(observation):
                     try:
                         capture_mono_ms = float(observation["captureMonoMs"])
                         physics_step_diff = self.backend.clock.physics_steps - int(observation["physicsStep"])
                         fresh_obs_ok = bool(
                             observation.get("episodeId") == self._episode_id
-                            and capture_mono_ms >= self.reflex.lock_mono_ms
+                            and capture_mono_ms >= target_reflex.lock_mono_ms
                             and 0.0 <= now_ms - capture_mono_ms <= RECOVERY_OBS_MAX_AGE_MS
                             and 0 <= physics_step_diff <= self.max_physics_step_age
                         )
@@ -989,9 +1294,9 @@ class ActionExecutor:
                     else now_ms - self._last_client_heartbeat_ms
                 )
                 comms_ok = bool(
-                    0.0 <= heartbeat_age_ms <= self.reflex.watchdog_timeout_ms
+                    0.0 <= heartbeat_age_ms <= target_reflex.watchdog_timeout_ms
                     and (
-                        self.reflex.lock_reason != "WATCHDOG_STOP"
+                        target_reflex.lock_reason != "WATCHDOG_STOP"
                         or self._heartbeat_after_lock_id == lock_id
                     )
                 )
@@ -1004,23 +1309,42 @@ class ActionExecutor:
                     or self._pending_motion_count > 0
                     or (self._active_action_context is not None and str(self._active_action_context[0]) == self._episode_id)
                 )
-                contact_force = getattr(self.backend, "contact_force_n", None)
+
+                # Read contact force & vector strictly from the locked arm (never the peer arm).
+                live_getter = getattr(self.backend, "get_arm_live_state", None)
+                if is_dual and callable(live_getter):
+                    live_locked = live_getter(locked_arm_id)
+                    if not isinstance(live_locked, dict) or live_locked.get("sensorValid") is False:
+                        fresh_obs_ok = False
+                        contact_force = None
+                        force_vec = None
+                    else:
+                        contact_force = live_locked.get("contactForceN")
+                        force_vec = live_locked.get("contactForceVectorN")
+                        if "COLLISION_ESTOP" in target_reflex.active_lock_causes and (
+                            contact_force is None or not math.isfinite(float(contact_force))
+                        ):
+                            fresh_obs_ok = False
+                else:
+                    contact_force = getattr(self.backend, "contact_force_n", None)
+                    force_vec = getattr(self.backend, "contact_force_vector_n", None)
+
                 # When the Brain explicitly requests recovery from a static COLLISION_ESTOP
                 # press/pin and all safety preconditions are met, attempt a short L0 compliant
-                # backoff along the contact reaction normal so static contact force can drop
-                # below the release hysteresis; persistent external hazards still fail the check.
+                # backoff along the contact reaction normal strictly on the locked arm so
+                # static contact force can drop below the release hysteresis; persistent
+                # external hazards still fail the check.
                 if (
-                    self.reflex.locked
-                    and lock_id == self.reflex.lock_id
+                    target_reflex.locked
+                    and lock_id == target_reflex.lock_id
                     and fresh_obs_ok
                     and comms_ok
                     and not pending_motion
                     and not self.backend.clock.sealed
-                    and "COLLISION_ESTOP" in self.reflex.active_lock_causes
+                    and "COLLISION_ESTOP" in target_reflex.active_lock_causes
                     and contact_force is not None
-                    and float(contact_force) >= self.reflex.force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO
+                    and float(contact_force) >= target_reflex.force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO
                 ):
-                    force_vec = getattr(self.backend, "contact_force_vector_n", None)
                     backoff_dir: tuple[float, float, float] | None = None
                     if isinstance(force_vec, (tuple, list)) and len(force_vec) >= 3:
                         fx, fy, fz = float(force_vec[0]), float(force_vec[1]), float(force_vec[2])
@@ -1028,71 +1352,85 @@ class ActionExecutor:
                         if mag > 1e-6:
                             backoff_dir = (fx / mag, fy / mag, fz / mag)
                     if backoff_dir is None:
-                        residual = getattr(self.reflex, "residual_displacement_cm", (0.0, 0.0, 0.0))
+                        residual = getattr(target_reflex, "residual_displacement_cm", (0.0, 0.0, 0.0))
                         if isinstance(residual, (tuple, list)) and len(residual) >= 3:
                             rx, ry, rz = -float(residual[0]), -float(residual[1]), -float(residual[2])
                             rmag = math.sqrt(rx * rx + ry * ry + rz * rz)
                             if rmag > 1e-6:
                                 backoff_dir = (rx / rmag, ry / rmag, rz / rmag)
                     if backoff_dir is not None:
-                        # When pinned low near the table or while holding an object, ensure
-                        # compliant backoff includes an upward (+Z) lift component so the held
-                        # object clears the table instead of scraping laterally under SOFT_TOUCH.
-                        cur_z = float(self.backend.ee_pos_cm[2])
-                        holding_now = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
-                        if (cur_z < BACKOFF_LOW_Z_CM or holding_now) and backoff_dir[2] < BACKOFF_MIN_UPWARD_Z_COMPONENT:
-                            bx, by, bz = backoff_dir[0], backoff_dir[1], BACKOFF_MIN_UPWARD_Z_COMPONENT
-                            bnorm = math.sqrt(bx * bx + by * by + bz * bz)
-                            if bnorm > 1e-6:
-                                backoff_dir = (bx / bnorm, by / bnorm, bz / bnorm)
-                        for _ in range(BACKOFF_MAX_STEPS):
-                            if self.backend.clock.sealed:
-                                break
-                            cur_pos = tuple(float(value) for value in self.backend.ee_pos_cm)
-                            raw_target = tuple(cur_pos[axis] + backoff_dir[axis] * BACKOFF_STEP_CM for axis in range(3))
-                            low_z = max(self.reflex.workspace[2][0], self.reflex.z_table_cm + TABLE_CLEARANCE_FLOOR_CM)
-                            limits = (self.reflex.workspace[0], self.reflex.workspace[1], (low_z, self.reflex.workspace[2][1]))
-                            safe_target = tuple(
-                                min(max(raw_target[axis], limits[axis][0]), limits[axis][1])
-                                for axis in range(3)
-                            )
-                            backoff_control = {
-                                "targetCm": list(safe_target),
-                                "gripper": "hold" if holding_now else "open",
-                                "backoff": True,
-                                "writer": "reflex_engine",
-                            }
-                            try:
-                                if not guarded_move(self.backend, safe_target, backoff_control):
+                        orig_arm_id = self.active_arm_id
+                        switched_for_backoff = is_dual and orig_arm_id != locked_arm_id
+                        if switched_for_backoff:
+                            self._select_arm(locked_arm_id)
+                        try:
+                            # When pinned low near the table or while holding an object, ensure
+                            # compliant backoff includes an upward (+Z) lift component so the held
+                            # object clears the table instead of scraping laterally under SOFT_TOUCH.
+                            cur_z = float(self.backend.ee_pos_cm[2])
+                            holding_now = target_reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+                            if (cur_z < BACKOFF_LOW_Z_CM or holding_now) and backoff_dir[2] < BACKOFF_MIN_UPWARD_Z_COMPONENT:
+                                bx, by, bz = backoff_dir[0], backoff_dir[1], BACKOFF_MIN_UPWARD_Z_COMPONENT
+                                bnorm = math.sqrt(bx * bx + by * by + bz * bz)
+                                if bnorm > 1e-6:
+                                    backoff_dir = (bx / bnorm, by / bnorm, bz / bnorm)
+                            prev_backoff_steps = int(self.backend.clock.physics_steps)
+                            for _ in range(BACKOFF_MAX_STEPS):
+                                if self.backend.clock.sealed:
                                     break
-                            except ValueError as error:
-                                self.reflex.report_motion_refusal(str(error), None)
-                                fresh_obs_ok = False
-                                break
+                                cur_pos = tuple(float(value) for value in self.backend.ee_pos_cm)
+                                raw_target = tuple(cur_pos[axis] + backoff_dir[axis] * BACKOFF_STEP_CM for axis in range(3))
+                                low_z = max(target_reflex.workspace[2][0], target_reflex.z_table_cm + TABLE_CLEARANCE_FLOOR_CM)
+                                limits = (target_reflex.workspace[0], target_reflex.workspace[1], (low_z, target_reflex.workspace[2][1]))
+                                safe_target = tuple(
+                                    min(max(raw_target[axis], limits[axis][0]), limits[axis][1])
+                                    for axis in range(3)
+                                )
+                                backoff_control = {
+                                    "targetCm": list(safe_target),
+                                    "gripper": "hold" if holding_now else "open",
+                                    "backoff": True,
+                                    "writer": "reflex_engine",
+                                }
+                                try:
+                                    if not guarded_move(self.backend, safe_target, backoff_control):
+                                        break
+                                except ValueError as error:
+                                    target_reflex.report_motion_refusal(str(error), None)
+                                    fresh_obs_ok = False
+                                    break
+                                contact_force = getattr(self.backend, "contact_force_n", None)
+                                recovery_limit = max(
+                                    target_reflex.force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO,
+                                    min(target_reflex.local_force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO, RECOVERY_FORCE_FLOOR_N),
+                                )
+                                if contact_force is None or float(contact_force) < recovery_limit:
+                                    break
+                            if int(self.backend.clock.physics_steps) != prev_backoff_steps:
+                                self.world_revision += 1
+                            self.last_observation = self._freeze_observation(self.backend.capture_observation())
                             contact_force = getattr(self.backend, "contact_force_n", None)
-                            recovery_limit = max(
-                                self.reflex.force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO,
-                                min(self.reflex.local_force_stop_n * RECOVERY_FORCE_HYSTERESIS_RATIO, RECOVERY_FORCE_FLOOR_N),
-                            )
-                            if contact_force is None or float(contact_force) < recovery_limit:
-                                break
-                        self.last_observation = self._freeze_observation(self.backend.capture_observation())
-                        contact_force = getattr(self.backend, "contact_force_n", None)
+                        finally:
+                            if switched_for_backoff:
+                                self._select_arm(orig_arm_id)
                 if self.backend.clock.sealed:
-                    result = {"approved": False, "locked": self.reflex.locked, "reason": "episode_sealed"}
+                    result = {"approved": False, "locked": self._is_world_locked(), "reason": "episode_sealed"}
                 else:
-                    result = self.reflex.evaluate_recovery(
+                    result = target_reflex.evaluate_recovery(
                         lock_id,
                         fresh_obs_ok,
                         comms_ok,
                         pending_motion,
                         contact_force_n=contact_force,
                     )
+                    result["locked"] = self._is_world_locked()
             ack = {"type": "recovery_ack", "episodeId": str(episode_id), "requestId": str(request_id), "lockId": str(lock_id), **result}
             if result["approved"]:
                 self.active_goal_id = None
                 self.idle_ready = True
-                self.reflex.heartbeat(self.backend.clock.capture_mono_ms())
+                now_ms = self.backend.clock.capture_mono_ms()
+                for arm in self._arms.values():
+                    arm.reflex.heartbeat(now_ms)
                 self._post_lock_id = None
                 self._post_lock_observation_id = None
                 self.explore.clear_recovery()
@@ -1103,28 +1441,31 @@ class ActionExecutor:
     def heartbeat(self) -> dict[str, Any]:
         self._last_heartbeat_ms = self.backend.clock.capture_mono_ms()
         self._last_client_heartbeat_ms = self._last_heartbeat_ms
-        if self.reflex.locked:
-            self._heartbeat_after_lock_id = self.reflex.lock_id
-        self.reflex.heartbeat(self._last_heartbeat_ms)
+        lock_id = self._world_lock_id()
+        if lock_id is not None:
+            self._heartbeat_after_lock_id = lock_id
+        for arm in self._arms.values():
+            arm.reflex.heartbeat(self._last_heartbeat_ms)
         return {"type": "heartbeat_ack", "captureMonoMs": self._last_heartbeat_ms}
 
     def drain_reflex_events(self) -> list[dict[str, Any]]:
         with self._lock:
-            cursor = getattr(self, "_published_event_cursor", 0)
-            total = len(self.reflex.events)
-            if cursor > total:
-                cursor = total
-            pending = self.reflex.events[cursor:total]
-            self._published_event_cursor = total
-            return [
-                {
-                    **event,
-                    "episodeId": self._episode_id,
-                    "epoch": self.active_epoch,
-                    "goalId": self.active_goal_id,
-                }
-                for event in pending
-            ]
+            is_dual = bool(getattr(self.backend, "is_dual_arm", False))
+            drained: list[dict[str, Any]] = []
+            for arm in self._arms.values():
+                total = len(arm.reflex.events)
+                cursor = min(arm.published_event_cursor, total)
+                pending = arm.reflex.events[cursor:total]
+                arm.published_event_cursor = total
+                for event in pending:
+                    drained.append({
+                        "episodeId": self._episode_id,
+                        "epoch": self.active_epoch,
+                        "goalId": self.active_goal_id,
+                        **({"armId": arm.arm_id} if is_dual else {}),
+                        **event,
+                    })
+            return drained
 
     def check_watchdog(self, session_active: bool | None = None) -> dict[str, Any] | None:
         with self._lock:
@@ -1167,13 +1508,18 @@ class ActionExecutor:
             tcp_pos = tuple(float(v) for v in self.backend.ee_pos_cm)
             tcp_rpy = tuple(float(v) for v in self.backend.ee_rpy_deg)
             holding = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+            is_dual = bool(getattr(self.backend, "is_dual_arm", False))
+            before_snapshot = self.spatial_memory.snapshot()
             snapshot = self.spatial_memory.apply_patch(
                 patch or {},
                 observation_id=obs_id,
                 tcp_pos_cm=tcp_pos,
                 tcp_rpy_deg=tcp_rpy,
                 holding=holding,
+                arm_id=self.active_arm_id if is_dual else None,
             )
+            if snapshot != before_snapshot:
+                self.world_revision += 1
             self.body_memory.enrich_held_from_patch(
                 patch or {},
                 tcp_pos_cm=tcp_pos,
@@ -1199,16 +1545,22 @@ class ActionExecutor:
         """Freeze epoch, reflex, and contact estimation onto an observation snapshot immutably."""
         if not isinstance(observation, dict):
             return observation
+        self._sync_inactive_arms_hold_feedback()
+        is_dual = bool(getattr(self.backend, "is_dual_arm", False))
+        obs_mode = getattr(self.backend, "observation_mode", "sensors")
         observation["_snapshotEpoch"] = self.active_epoch
         observation["_snapshotGoalId"] = self.active_goal_id or ""
-        if getattr(self.backend, "is_dual_arm", False):
+        if is_dual:
             observation["_snapshotArmId"] = self.active_arm_id
             observation["_snapshotWorldRevision"] = self.world_revision
-            observation["_snapshotArms"] = self.backend.get_arms_summary()  # type: ignore[attr-defined]
+            if obs_mode != "vision":
+                observation["_snapshotArms"] = self.get_arms_snapshot()
+        world_locked = self._is_world_locked()
+        world_lock_id = self._world_lock_id()
         observation["_snapshotHoldState"] = self.reflex.hold_state.value
         observation["_snapshotHoldProfile"] = self.reflex.hold_profile
-        observation["_snapshotLocked"] = bool(self.reflex.locked)
-        observation["_snapshotLockId"] = self.reflex.lock_id
+        observation["_snapshotLocked"] = bool(world_locked)
+        observation["_snapshotLockId"] = world_lock_id
         observation["_snapshotContactStopActive"] = bool(self.last_contact_stop_active)
         eff_touch = self.effective_touch_stop_n()
         eff_force = float(self.reflex.force_stop_n)
@@ -1230,11 +1582,11 @@ class ActionExecutor:
         observation["_snapshotContactForceN"] = contact["contactForceN"]
         observation["_snapshotContactDir"] = contact["contactDir"]
         observation["_snapshotContactSurface"] = contact["contactSurface"]
-        if getattr(self.backend, "observation_mode", "sensors") != "vision":
+        if obs_mode != "vision":
             tcp_pos = tuple(float(v) for v in self.backend.ee_pos_cm)
             tcp_rpy = tuple(float(v) for v in self.backend.ee_rpy_deg)
             holding = self.reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
-            eff_contact_state = "COLLISION" if self.reflex.locked else contact["contactState"]
+            eff_contact_state = "COLLISION" if world_locked else contact["contactState"]
             self.body_memory.record_pregrasp_observation(observation, holding=holding)
             body_snapshot = self.body_memory.build_snapshot(
                 tcp_pos_cm=tcp_pos,
@@ -1255,6 +1607,8 @@ class ActionExecutor:
                 holding=holding,
                 hold_state=self.reflex.hold_state.value,
                 contact_state=eff_contact_state,
+                arm_id=self.active_arm_id if is_dual else None,
+                arm_states=self._collect_arm_spatial_states() if is_dual else None,
             )
             observation["_snapshotSpatialMemory"] = spatial_snapshot
             if holding or self.reflex.hold_state == HoldState.OPEN:
@@ -1271,23 +1625,32 @@ class ActionExecutor:
                 observation["sensor"]["bodyMemory"] = observation["_snapshotBodyMemory"]
             if observation["_snapshotSpatialMemory"] is not None:
                 observation["sensor"]["spatialMemory"] = observation["_snapshotSpatialMemory"]
+            if is_dual and obs_mode != "vision" and "_snapshotArms" in observation:
+                observation["sensor"]["activeArmId"] = self.active_arm_id
+                observation["sensor"]["arms"] = observation["_snapshotArms"]
         return observation
 
     def _record_post_lock_observation(self) -> None:
         observation = self._freeze_observation(self.backend.capture_observation())
         self.last_observation = observation
-        self._post_lock_id = self.reflex.lock_id
+        self._post_lock_id = self._world_lock_id()
         self._post_lock_observation_id = observation["observationId"]
 
     def advance_idle_wall_time(self, elapsed_ms: float, update_wall: bool = False) -> int:
         with self._lock:
+            prev_physics_steps = int(self.backend.clock.physics_steps)
+
             def step_reflex() -> bool:
                 if self.reflex.hold_state in {HoldState.HOLDING, HoldState.SLIP_COMPENSATING}:
                     self.update_hold_feedback()
+                self._sync_inactive_arms_hold_feedback()
                 control = self.reflex.compose_control(None)
                 return bool(self.backend.idle_control_step(control))  # type: ignore[attr-defined]
 
-            return self.backend.clock.advance_wall_time(elapsed_ms, on_control_step=step_reflex, update_wall=update_wall)
+            steps = self.backend.clock.advance_wall_time(elapsed_ms, on_control_step=step_reflex, update_wall=update_wall)
+            if int(self.backend.clock.physics_steps) != prev_physics_steps:
+                self.world_revision += 1
+            return steps
 
     def _capture_with_size(self, image_size: int) -> dict[str, Any]:
         try:
@@ -1365,6 +1728,16 @@ class ActionExecutor:
                         "state": self.explore.state,
                         "reason": "goal_version_mismatch",
                     }
+            if self._is_world_locked():
+                return {
+                    "type": "explore_start_ack",
+                    "requestId": str(request_id),
+                    "episodeId": str(episode_id),
+                    "ok": False,
+                    "state": self.explore.state,
+                    "reason": "reflex_locked",
+                    "lockId": self._world_lock_id(),
+                }
             return self.explore.start_session(
                 request_id=request_id,
                 episode_id=episode_id,
@@ -1478,6 +1851,10 @@ class ActionExecutor:
                 obs = self.last_observation
             if obs is None:
                 return _stale_with_fresh_hd("observation_unknown")
+            if getattr(self.backend, "is_dual_arm", False):
+                obs_arm = obs.get("_snapshotArmId") or obs.get("armId")
+                if not obs_arm or str(obs_arm) != self.active_arm_id:
+                    return _stale_with_fresh_hd("observation_arm_mismatch")
             # Verify physical state has not changed since this HD observation was captured
             if int(obs.get("physicsStep", -1)) != int(self.backend.clock.physics_steps):
                 return _stale_with_fresh_hd("physics_step_advanced")
@@ -1488,6 +1865,19 @@ class ActionExecutor:
             exec_obs["captureMonoMs"] = self.backend.clock.capture_mono_ms()
 
             is_motion = op_name in EXPLORE_MOTION_OPS
+            if is_motion and self._is_world_locked():
+                return {
+                    "type": "explore_action_ack",
+                    "sessionId": str(session_id),
+                    "episodeId": session.episode_id,
+                    "epoch": session.epoch,
+                    "actionId": int(action_id),
+                    "op": op_name,
+                    "status": "FAILED",
+                    "note": "reflex_locked",
+                    "lockId": self._world_lock_id(),
+                    "state": self.explore.state,
+                }
             if is_motion:
                 est_steps = self.explore.estimate_forward_steps(
                     op_name,
@@ -1509,6 +1899,7 @@ class ActionExecutor:
 
             prev_pos = tuple(float(v) for v in self.backend.ee_pos_cm[:3])
             prev_yaw = float(self.backend.ee_rpy_deg[2])
+            prev_explore_steps = int(self.backend.clock.physics_steps)
             orig_env_step = getattr(self.backend, "_env_step_action", None)
             orig_move_tcp = getattr(self.backend, "move_tcp", None)
             orig_rot_tcp = getattr(self.backend, "rotate_tcp", None)
@@ -1569,15 +1960,22 @@ class ActionExecutor:
                     status = "COMPLETED"
                     note = "PREVIEWED"
                 else:
-                    result = self.motion.execute(op_name, list(args), self.backend, self.reflex, exec_obs)
+                    result = self.motion.execute(
+                        op_name,
+                        list(args),
+                        self.backend,
+                        self.reflex,
+                        exec_obs,
+                        step_guard=self._mid_step_world_guard if is_motion else None,
+                    )
                     status = "COMPLETED"
                     note = str(result.get("note", "COMPLETED"))
             except (MotionError, ValueError, RuntimeError, TypeError) as error:
                 result = {}
                 status = "FAILED"
                 note = error.reason if isinstance(error, MotionError) else str(error)
-                if self.reflex.locked:
-                    self.explore.mark_recovery_required(self.reflex.lock_reason or note)
+                if self._is_world_locked():
+                    self.explore.mark_recovery_required(self._world_lock_reason() or note)
             finally:
                 if used_env_step_hook:
                     self.backend._env_step_action = orig_env_step  # type: ignore[method-assign]
@@ -1588,6 +1986,10 @@ class ActionExecutor:
                         self.backend.rotate_tcp = orig_rot_tcp  # type: ignore[method-assign]
                     if callable(orig_ori_tcp):
                         self.backend.orient_tcp = orig_ori_tcp  # type: ignore[method-assign]
+
+            if int(self.backend.clock.physics_steps) != prev_explore_steps:
+                self.world_revision += 1
+            self._sync_inactive_arms_hold_feedback()
 
             cur_pos = tuple(float(v) for v in self.backend.ee_pos_cm[:3])
             cur_yaw = float(self.backend.ee_rpy_deg[2])
@@ -1679,7 +2081,20 @@ class ActionExecutor:
         reason: str = "evidence_collected",
     ) -> dict[str, Any]:
         with self._lock:
-            return self.explore.end_and_return(
+            if self._is_world_locked():
+                return {
+                    "type": "explore_result",
+                    "requestId": str(request_id),
+                    "sessionId": str(session_id),
+                    "episodeId": self._episode_id,
+                    "ok": False,
+                    "state": self.explore.state,
+                    "returnResult": "BLOCKED",
+                    "reason": "reflex_locked",
+                    "lockId": self._world_lock_id(),
+                }
+            prev_steps = int(self.backend.clock.physics_steps)
+            result = self.explore.end_and_return(
                 session_id=session_id,
                 request_id=request_id,
                 reason=reason,
@@ -1687,6 +2102,9 @@ class ActionExecutor:
                 reflex=self.reflex,
                 capture_normal_obs=lambda: self._capture_with_size(NORMAL_IMAGE_SIZE),
             )
+            if int(self.backend.clock.physics_steps) != prev_steps:
+                self.world_revision += 1
+            return result
 
     def explore_summary(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -1744,8 +2162,8 @@ class ActionExecutor:
             "episodeId": self._episode_id,
             "epoch": self.active_epoch,
             "goalId": self.active_goal_id,
-            "locked": self.reflex.locked,
-            "lockId": self.reflex.lock_id,
+            "locked": self._is_world_locked(),
+            "lockId": self._world_lock_id(),
             "holdState": self.reflex.hold_state.value,
             "exploreState": self.explore.state,
             "exploreSessionId": self.explore.session_id,

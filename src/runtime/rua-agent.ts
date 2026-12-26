@@ -180,10 +180,7 @@ export class RuaAgent {
       } else {
         this.cerebellumByArm = undefined
       }
-      const effectiveTask = this.isDualArm
-        ? `${task}\n[DUAL-ARM MODE: arms=left,right in shared WORLD frame. Each arm has its own Cerebellum seeing [WRIST | BASE] (set constraints.includeBaseDepth=true when you want the 3rd BASE DEPTH Z tile).]`
-        : task
-      this.brain.reset(effectiveTask, {
+      this.brain.reset(task, {
         episodeId: reset.episodeId,
         task: reset.task,
         ...(this.isDualArm ? { arms: resetArms } : {}),
@@ -354,10 +351,13 @@ export class RuaAgent {
       onActionCompleted: (action, receipt, before, after, meta) => {
         const capturedAt = receipt.actionCaptureMonoMs ?? before.captureMonoMs
         const startedAt = receipt.startedMonoMs
+        const actionArmId = receipt.armId ?? action.armId ?? after.armId
         this.options.trace?.robotAction({
           id: action.id,
           op: action.op,
           status: receipt.status,
+          ...(actionArmId && { armId: actionArmId }),
+          ...(typeof receipt.worldRevision === 'number' && { worldRevision: receipt.worldRevision }),
           ...(typeof capturedAt === 'number' && typeof startedAt === 'number' && {
             obsAgeMs: Math.max(0, startedAt - capturedAt),
           }),
@@ -390,6 +390,7 @@ export class RuaAgent {
           if (receipt.regionMeasurement || (fingerEnabled && receipt.pathCheck)) {
             this.traceEvent('depth_feedback', {
               actionId: action.id,
+              ...(actionArmId && { armId: actionArmId }),
               region: receipt.regionMeasurement,
               ...(fingerEnabled && { pathCheck: receipt.pathCheck }),
             })
@@ -397,7 +398,13 @@ export class RuaAgent {
         }
         if (this.perception.mode !== 'vision' && receipt.motionFeedback) {
           this.lastMotion = { op: action.op, args: action.args, status: receipt.status, note: receipt.note, motionFeedback: receipt.motionFeedback }
-          this.traceEvent('motion_feedback', { actionId: action.id, op: action.op, note: receipt.note, ...receipt.motionFeedback })
+          this.traceEvent('motion_feedback', {
+            actionId: action.id,
+            ...(actionArmId && { armId: actionArmId }),
+            op: action.op,
+            note: receipt.note,
+            ...receipt.motionFeedback,
+          })
         }
         this.detector?.recordMotionResult(action.op, receipt.status, receipt.note)
         if (!translationOps.has(action.op)) return
@@ -410,11 +417,21 @@ export class RuaAgent {
         this.options.trace?.robotActionSubmitError({
           id: action.id,
           op: action.op,
+          ...(action.armId && { armId: action.armId }),
           error: String(error),
         })
-        this.traceEvent('robot_action_error', { id: action.id, op: action.op, error: String(error) })
+        this.traceEvent('robot_action_error', {
+          id: action.id,
+          op: action.op,
+          ...(action.armId && { armId: action.armId }),
+          error: String(error),
+        })
       },
-      onVisualVerify: (goal, frame) => this.traceEvent('goal_verified', { goalId: goal.goalId, observationId: frame.observationId }),
+      onVisualVerify: (goal, frame) => this.traceEvent('goal_verified', {
+        goalId: goal.goalId,
+        ...(goal.armId && { armId: goal.armId }),
+        observationId: frame.observationId,
+      }),
     })
     this.unsubscribeTraceTelemetry = this.options.env.subscribeTelemetry?.((frame) => this.recordSensor(frame))
     const latest = this.options.env.latestTelemetry
@@ -1176,6 +1193,8 @@ export class RuaAgent {
     const position = frame.sensor.eePosCm
     this.options.trace?.robotSensor({
       observationId: frame.observationId,
+      ...(frame.armId && { armId: frame.armId }),
+      ...(typeof frame.worldRevision === 'number' && { worldRevision: frame.worldRevision }),
       captureMonoMs: frame.captureMonoMs,
       physicsStep: frame.physicsStep,
       holdState: frame.sensor.holdState,
