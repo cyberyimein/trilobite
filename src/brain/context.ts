@@ -43,6 +43,7 @@ export type BrainPrompts = Readonly<{
 }>
 
 export type BrainEnvironment = {
+  arms?: readonly ('left' | 'right')[]
   episodeId?: string
   task?: string
   clock?: Record<string, unknown>
@@ -362,8 +363,12 @@ export class BrainContext {
     this.factsLedger = []
     this.committedGoalIds.clear()
     this.pendingTurns.clear()
+    const dualArm = environment.arms?.includes('left') && environment.arms.includes('right')
+    const systemPrompt = dualArm
+      ? this.prompts.systemPrompt + '\nDual-arm Goal schema extension: every object in "goals" must also include "armId": "left" or "right". This applies to all goal kinds, including inspection and recovery.'
+      : this.prompts.systemPrompt
     this.messages = [
-      { role: 'system', content: this.prompts.systemPrompt },
+      { role: 'system', content: systemPrompt },
       {
         role: 'user',
         content:
@@ -373,6 +378,7 @@ export class BrainContext {
           JSON.stringify({
             episodeId: environment.episodeId,
             task: environment.task,
+            arms: environment.arms,
             clock: environment.clock ?? {},
             observationMode: environment.observationMode ?? 'sensors',
             physicsHz: environment.physicsHz,

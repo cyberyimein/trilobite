@@ -468,6 +468,9 @@ export type ReflexEvent = {
 }
 
 export type GoalAck = {
+  armId?: ArmId
+  status?: 'FAILED' | 'STALE'
+  note?: string
   episodeId: string
   requestId?: string
   epoch: number
@@ -486,6 +489,8 @@ export type RecoveryAck = {
 }
 
 export type ResetResponse = {
+  arms?: DualArmId[]
+  armDescriptors?: Partial<Record<DualArmId, string>>
   episodeId: string
   task?: string
   clock?: Record<string, unknown>

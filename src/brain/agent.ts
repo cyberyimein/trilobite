@@ -488,8 +488,7 @@ export class Brain {
   private requireArmId = false
 
   reset(task: string, environment: BrainEnvironment = {}) {
-    const envArms = (environment as Record<string, unknown>).arms
-    this.requireArmId = Array.isArray(envArms) && envArms.length >= 2
+    this.requireArmId = environment.arms?.includes('left') === true && environment.arms.includes('right')
     this.context.reset(task, environment)
   }
 

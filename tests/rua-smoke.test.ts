@@ -1106,7 +1106,10 @@ test('D2 backbone: RuaAgent routes dual-arm goals to isolated left/right Cerebel
 
   const agent = new RuaAgent({
     env,
-    brainModel: scriptedBrain(brainReplies),
+    brainModel: scriptedBrain([
+      response('REPLACE_ALL', [makeGoal('G_MISSING_ARM', 'ALIGN')]),
+      ...brainReplies,
+    ]),
     cerebellumModel,
     trace,
     timeoutMs: 5000,

@@ -29,7 +29,7 @@ import type {
 export type SubmitResult = { receipt: ActionReceipt; telemetry: TelemetryFrame }
 export interface RobotEnv {
   readonly latestTelemetry?: TelemetryFrame
-  reset(task?: string, signal?: AbortSignal): Promise<ResetResponse>
+  reset(task?: string, signal?: AbortSignal, seed?: number): Promise<ResetResponse>
   syncGoal(goal: Goal, goalSeq: number): Promise<GoalAck>
   syncSpatialMemory?(episodeId: string, patch: SpatialMemoryPatch): Promise<SpatialMemoryAck>
   exploreStart?(req: {
@@ -154,6 +154,7 @@ export function normalizeHighResSnapshot(value: unknown): HighResSnapshot {
 export function matchesTerminalReceipt(action: RobotAction, message: WireMessage) {
   return message.type === 'receipt' && terminalReceiptStatuses.has(String(message.status)) &&
     message.episodeId === action.episodeId && message.epoch === action.epoch &&
+    (action.armId === undefined || message.armId === action.armId) &&
     message.goalId === action.goalId && message.id === action.id
 }
 
@@ -377,11 +378,11 @@ export class ManiSkillRobotEnv implements RobotEnv {
     }
   }
 
-  async reset(task = config.maniskillTask, signal?: AbortSignal) {
+  async reset(task = config.maniskillTask, signal?: AbortSignal, seed?: number) {
     if (this.closed) throw new Error('ManiSkill environment is closed.')
     const result = (await this.http('/reset', {
       method: 'POST',
-      body: JSON.stringify({ task, observationMode: config.observationMode }),
+      body: JSON.stringify({ task, observationMode: config.observationMode, seed }),
       ...(signal && { signal }),
     }))
     const normalized = normalizeResetResponse(result)
@@ -678,6 +679,7 @@ export class MockRobotEnv implements RobotEnv {
   private epoch = 0
   private goalSeq = 0
   private goalId = ''
+  private activeArmId?: Goal['armId']
   private observationId = 0
   private captureMonoMs = 0
   private locked = false
@@ -705,6 +707,7 @@ export class MockRobotEnv implements RobotEnv {
     this.epoch = 0
     this.goalSeq = 0
     this.goalId = ''
+    this.activeArmId = undefined
     this.observationId = 0
     this.captureMonoMs = 0
     this.locked = false
@@ -756,18 +759,21 @@ export class MockRobotEnv implements RobotEnv {
         epoch: this.epoch,
         goalSeq,
         goalId: goal.goalId,
+        ...(this.activeArmId && { armId: this.activeArmId }),
         locked: this.locked,
       }
     }
     this.epoch = goal.epoch
     this.goalSeq = goalSeq
     this.goalId = goal.goalId
+    this.activeArmId = goal.armId
     this.currentFrame = this.makeTelemetry()
     return {
       episodeId: this.episodeId,
       epoch: this.epoch,
       goalSeq,
       goalId: goal.goalId,
+      ...(this.activeArmId && { armId: this.activeArmId }),
       locked: this.locked,
     }
   }
@@ -1097,6 +1103,7 @@ export class MockRobotEnv implements RobotEnv {
       episodeId: this.episodeId,
       epoch: action.epoch,
       goalId: action.goalId,
+      ...(action.armId && { armId: action.armId }),
       id: action.id,
       status: 'COMPLETED',
       note: this.sensor.holdState === 'CLOSING' ? 'CLOSING' : String(this.sensor.holdState ?? 'completed'),
@@ -1124,6 +1131,7 @@ export class MockRobotEnv implements RobotEnv {
       episodeId: action.episodeId,
       epoch: action.epoch,
       goalId: action.goalId,
+      ...(action.armId && { armId: action.armId }),
       id: action.id,
       status,
       note,
@@ -1152,6 +1160,7 @@ export class MockRobotEnv implements RobotEnv {
       episodeId: this.episodeId,
       epoch: this.epoch,
       goalId: this.goalId,
+      ...(this.activeArmId && { armId: this.activeArmId }),
       observationId: this.observationId,
       captureMonoMs: this.captureMonoMs,
       physicsStep: this.observationId * 10,

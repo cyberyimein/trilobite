@@ -249,10 +249,7 @@ export class DecisionScheduler {
       if (!isCurrent()) return false
       const accepted = this.options.goals.markGoalAck(ack)
       if (!accepted) {
-        const rawAck = ack as unknown as Record<string, unknown>
-        if (rawAck.status === 'FAILED') {
-          this.escalate('goal_sync_failed', String(rawAck.note ?? 'goal_sync_rejected'))
-        }
+        this.escalate('goal_sync_failed', ack.note ?? 'goal_ack_mismatch')
       }
       if (accepted) {
         this.reflexFrozen = ack.locked
@@ -330,7 +327,7 @@ export class DecisionScheduler {
     let goal = queue.activeGoal
     if (!goal || frame.episodeId !== queue.episodeId || frame.epoch !== queue.epoch) return
     if (frame.goalId && frame.goalId !== goal.goalId) return
-    if (goal.armId && frame.armId && frame.armId !== goal.armId) return
+    if (goal.armId && frame.armId !== goal.armId) return
     if (!queue.goalAcked || queue.locked || this.reflexFrozen || this.exploreFrozen) return
     if (frame.sensor.reflexLocked === true) {
       this.reflexFrozen = true
@@ -347,7 +344,10 @@ export class DecisionScheduler {
       goal = next
       try {
         const ack = await this.options.env.syncGoal(next, queue.goalSeq)
-        queue.markGoalAck(ack)
+        if (!queue.markGoalAck(ack)) {
+          this.escalate('goal_sync_failed', ack.note ?? 'goal_ack_mismatch')
+          return
+        }
         if (queue.goalAcked && !queue.locked) this.options.onGoalActivated?.(next, { advanced: true })
         const latest = this.options.env.latestTelemetry
         if (latest) {
@@ -365,7 +365,7 @@ export class DecisionScheduler {
     }
 
     if (frame.epoch !== goal.epoch || (frame.goalId && frame.goalId !== goal.goalId)) return
-    if (goal.armId && frame.armId && frame.armId !== goal.armId) return
+    if (goal.armId && frame.armId !== goal.armId) return
     if (this.lastVisualVerificationObservationId === frame.observationId) return
     if (frame.sensor.holdState === 'CLOSING' || frame.sensor.holdState === 'SLIP_COMPENSATING') return
     if (
@@ -689,6 +689,7 @@ export class DecisionScheduler {
 
   private visualReceiptFrameMatches(receipt: ActionReceipt, frame: TelemetryFrame) {
     return receipt.status === 'COMPLETED' && receipt.episodeId === frame.episodeId && receipt.epoch === frame.epoch &&
+      (receipt.armId === undefined || receipt.armId === frame.armId) &&
       receipt.goalId === frame.goalId && typeof receipt.completionObservationId === 'number' &&
       frame.observationId >= receipt.completionObservationId &&
       (receipt.completedMonoMs === undefined || frame.captureMonoMs >= receipt.completedMonoMs)
@@ -696,6 +697,7 @@ export class DecisionScheduler {
 
   private completeVisualVerification(goal: Goal, frame: TelemetryFrame, receipt?: ActionReceipt) {
     if (!this.pendingVisualDone || this.pendingVisualGoalId !== goal.goalId) return
+    if (goal.armId && frame.armId !== goal.armId) return
     if (this.reflexFrozen || this.options.goals.locked || frame.sensor.reflexLocked === true) return
     if (receipt && !this.visualReceiptFrameMatches(receipt, frame)) return
     this.pendingVisualDone = false

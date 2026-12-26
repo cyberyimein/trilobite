@@ -217,6 +217,8 @@ class ActionExecutor:
                 "reflexState": self.reflex.get_state(),
                 "reflexMetrics": self.reflex.get_metrics(),
                 **({"taskGoalCm": result["taskGoalCm"]} if "taskGoalCm" in result else {}),
+                **({"arms": list(self.backend.arm_ids)} if getattr(self.backend, "is_dual_arm", False) else {}),
+                **({"armDescriptors": result["armDescriptors"]} if "armDescriptors" in result else {}),
                 **{key: value for key, value in options.items() if key in {"mode", "scale"}},
             }
 
@@ -228,20 +230,13 @@ class ActionExecutor:
     def _is_strict_integer(value: Any) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
 
-    def _select_arm(self, arm_id: str | None) -> tuple[bool, str | None]:
-        if not getattr(self.backend, "is_dual_arm", False):
-            return True, None
-        valid_arms = tuple(getattr(self.backend, "arm_ids", ("left", "right")))
-        if not arm_id or str(arm_id) not in valid_arms:
-            return False, "missing_or_invalid_arm_id"
-        target_arm = str(arm_id)
+    def _select_arm(self, target_arm: str) -> None:
         if target_arm != self.active_arm_id:
             self._arm_body_memories[self.active_arm_id] = self.body_memory
             self.active_arm_id = target_arm
             self.backend.select_active_arm(target_arm)  # type: ignore[attr-defined]
             self.body_memory = self._arm_body_memories.setdefault(target_arm, BodyMemory())
             self.reflex.hold_state = HoldState.HOLDING if bool(getattr(self.backend, "grasped", False)) else HoldState.OPEN
-        return True, None
 
     def sync_goal(
         self,
@@ -313,13 +308,15 @@ class ActionExecutor:
                 return {"type": "goal_ack", "requestId": request_id, "status": "STALE", "note": "stale_goal_version"}
             if parsed_epoch == self.active_epoch and parsed_goal_seq == self.active_goal_seq and str(goal_id) != self.active_goal_id:
                 return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "goal_version_conflict"}
+            dual_arm = getattr(self.backend, "is_dual_arm", False)
+            if dual_arm and arm_id not in self.backend.arm_ids:
+                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": "missing_or_invalid_arm_id"}
             try:
                 applied = self.reflex.apply_goal_constraints(constraints or {})
             except (TypeError, ValueError) as error:
                 return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": str(error)}
-            arm_ok, arm_err = self._select_arm(arm_id)
-            if not arm_ok:
-                return {"type": "goal_ack", "requestId": request_id, "status": "FAILED", "note": arm_err or "missing_or_invalid_arm_id"}
+            if dual_arm and arm_id is not None:
+                self._select_arm(arm_id)
             self._cancel_queued_for_replaced_goal(parsed_epoch, str(goal_id))
             self.active_epoch = parsed_epoch
             self.active_goal_seq = parsed_goal_seq
@@ -393,6 +390,7 @@ class ActionExecutor:
             "episodeId": command.get("episodeId"),
             "epoch": command.get("epoch"),
             "goalId": command.get("goalId"),
+            **({"armId": command["armId"]} if command.get("armId") in ("left", "right") else {}),
             "id": command.get("id"),
             "status": status,
             "actionObservationId": command.get("observationId"),

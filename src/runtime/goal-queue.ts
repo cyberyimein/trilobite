@@ -178,6 +178,9 @@ export class GoalQueue {
   markGoalAck(ack: GoalAck) {
     if (
       !this.current ||
+      ack.status === 'FAILED' ||
+      ack.status === 'STALE' ||
+      (this.current.armId !== undefined && ack.armId !== this.current.armId) ||
       ack.episodeId !== this.episodeId ||
       ack.epoch !== this.epoch ||
       ack.goalSeq !== this.goalSeq ||

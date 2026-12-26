@@ -32,7 +32,9 @@ class DualArmBackboneTests(unittest.TestCase):
         backend = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
         backend.enable_dual_arm()
         ex = ActionExecutor(backend)
-        ep = ex.reset("dual-backbone")["episodeId"]
+        reset = ex.reset("dual-backbone")
+        self.assertEqual(reset.get("arms"), ["left", "right"])
+        ep = reset["episodeId"]
         ex.heartbeat()
 
         # Missing armId on dual-arm sync_goal must be rejected
@@ -43,6 +45,11 @@ class DualArmBackboneTests(unittest.TestCase):
         # Sync right arm goal -> moves right arm while left stays steady
         ok_r = ex.sync_goal("req-r1", ep, 1, 1, "G_R1", {"maxStepCm": 8.0}, arm_id="right")
         self.assertEqual(ok_r.get("armId"), "right")
+        old_speed = ex.reflex.speed_scale
+        rejected = ex.sync_goal("req-bad-replace", ep, 2, 2, "G_BAD", {"speedScale": 0.2})
+        self.assertEqual(rejected.get("note"), "missing_or_invalid_arm_id")
+        self.assertEqual(ex.reflex.speed_scale, old_speed)
+        self.assertEqual(ex.active_goal_id, "G_R1")
         obs_r = ex.capture_observation()
         self.assertEqual(obs_r.get("_snapshotArmId"), "right")
         left_before = obs_r["_snapshotArms"]["left"]["tcpWorldCm"]
@@ -72,6 +79,7 @@ class DualArmBackboneTests(unittest.TestCase):
             "op": "move_delta", "args": [2.0, 0.0, 0.0],
         })
         self.assertEqual(good_r["status"], "COMPLETED")
+        self.assertEqual(good_r.get("armId"), "right")
         arms_after_r = backend.get_arms_summary()
         self.assertEqual(arms_after_r["left"]["tcpWorldCm"], left_before)
         self.assertAlmostEqual(arms_after_r["right"]["tcpWorldCm"][0] - right_before[0], 2.0, places=2)

@@ -31,6 +31,7 @@ export type RuaAgentOptions = {
   brainModel: BrainModel
   cerebellumModel: Pick<Model, 'chatStream'>
   trace?: Trace
+  seed?: number
   observationMode?: 'vision' | 'sensors' | 'oracle'
   opcodeOnly?: boolean
   bodyConfig?: BodyConfig
@@ -155,7 +156,7 @@ export class RuaAgent {
         return result
       }
       const reset = await Promise.race([
-        this.options.env.reset(environmentTask, this.runAbortController.signal),
+        this.options.env.reset(environmentTask, this.runAbortController.signal, this.options.seed),
         terminal.then(() => undefined),
       ])
       if (!reset || this.terminalStarted) {
@@ -169,10 +170,8 @@ export class RuaAgent {
       this.goals.reset(reset.episodeId)
       this.perception.route(reset.observation ?? this.options.env.latestTelemetry ?? this.emptyFrame(reset.episodeId))
       this.cerebellum.reset()
-      const resetArms = Array.isArray((reset as Record<string, unknown>).arms)
-        ? ((reset as Record<string, unknown>).arms as unknown[]).filter((a): a is string => a === 'left' || a === 'right')
-        : []
-      this.isDualArm = resetArms.length >= 2
+      const resetArms = Array.isArray(reset.arms) ? reset.arms : []
+      this.isDualArm = resetArms.includes('left') && resetArms.includes('right')
       if (this.isDualArm) {
         this.cerebellumByArm = {
           left: new Cerebellum(this.options.cerebellumModel, { opcodeOnly: this.options.opcodeOnly, bodyConfig: this.bodyConfig }),
@@ -182,7 +181,7 @@ export class RuaAgent {
         this.cerebellumByArm = undefined
       }
       const effectiveTask = this.isDualArm
-        ? `${task}\n[DUAL-ARM MODE: arms=left,right in shared WORLD frame. Every goal MUST include "armId": "left" or "right". Each arm has its own Cerebellum seeing [WRIST | BASE] (set constraints.includeBaseDepth=true when you want the 3rd BASE DEPTH Z tile).]`
+        ? `${task}\n[DUAL-ARM MODE: arms=left,right in shared WORLD frame. Each arm has its own Cerebellum seeing [WRIST | BASE] (set constraints.includeBaseDepth=true when you want the 3rd BASE DEPTH Z tile).]`
         : task
       this.brain.reset(effectiveTask, {
         episodeId: reset.episodeId,
@@ -204,7 +203,7 @@ export class RuaAgent {
       this.installWakeManager()
       this.installScheduler()
       this.detector = new DeterministicDetector((event) => this.requestWake(event))
-      this.traceEvent('episode_reset', { episodeId: this.episodeId, task: reset.task })
+      this.traceEvent('episode_reset', { episodeId: this.episodeId, task: reset.task, seed: this.options.seed })
       void this.emitWake({ code: 'TASK_START', priority: 'P2', detail: 'The task episode has started.' }).catch((error) => {
         void this.fail('brain_wake_failed: ' + String(error))
       })
