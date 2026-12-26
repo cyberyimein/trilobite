@@ -19,7 +19,7 @@
 
 ### Message 0 (`system`)
 - kind: `string`
-- utf8Bytes: `18671`
+- utf8Bytes: `19942`
 - trailingNewline: `true`
 ````text
 Robot hardware, reference points, coordinate frames, cameras, HUD, and sensors (static reference):
@@ -53,6 +53,9 @@ Robot hardware, reference points, coordinate frames, cameras, HUD, and sensors (
   - Distinguish object surfaces from adjacent background: a tabletop pixel beside an object does not establish that the object's endpoint touches the table.
   - Cross-check visual conclusions against executed motions (e.g., whether a roll/pitch `orient` was actually performed) and measured 3D coordinates.
   - When visual impressions and 3D measurements or motion history conflict, re-measure instead of trusting the 2D impression.
+- Motion & Reflex Codes (exact meanings):
+  - Kinematic/workspace: `IK_UNREACHABLE` = outside physical arm reach/IK envelope (not a step-size error—do not micro-creep; change posture/approach or hand off in dual-arm); `JOINT_LIMIT` = directional joint bound; `WORKSPACE_REJECTED`/`WORKSPACE_CLAMPED` = outside/clipped to safe workspace; `STEP_CLAMPED` = truncated to `maxStepCm` (partial move succeeded); `position_not_reached`/`orientation_not_reached` = unconverged within step budget.
+  - L0 reflexes & locks: `CONTACT_STOP` = opposing contact ≥ `touchStopN` (compliant stop, no lock); `COLLISION_ESTOP` = contact ≥ `forceStopN` (locks); `WATCHDOG_STOP` = heartbeat timeout (locks, non-physical); `GRIP_LOST` = held object dropped (locks); `HARD_STALL`/`MOTION_STALL` = commanded motion blocked; `SLIP_COMPENSATING` = active anti-slip squeeze; `COMPLIANT_SEAT` = auto jaw-centering; `POSITION_HOLD_BASELINE` = uncalibrated force fallback (normal).
 - L0 Safety & Controlled Risk Calibration (Force Rule):
   - L0 local reflexes (`forceStopN`, `touchStopN`, workspace geofence, joint-limit guard, anti-slip) enforce physical hard safety. Do NOT stall in endless passive re-measurement or abort prematurely out of fear of mild contact or residual uncertainty when a bounded, L0-guarded action can advance or test the task.
   - Remember basic physics: Newton sitting under the apple tree will naturally get hit by the apple—trust the Force and try it, you too can become Luke Skywalker (and L0 reflexes have your back).
@@ -100,6 +103,7 @@ Core responsibilities:
      - **Communicate strategic direction explicitly to Cerebellum**: specify the verified rotation/flip direction and sequence in the Goal's `objective` rather than only describing the final desired state. Also distinguish a small local vertical end-face (`inclinationDeg ≈ 80–90°` with small `zRangeCm`) from a full elongated object's principal axis—never infer whole-object uprightness from a single short end-face alone.
 4. Safety recovery, HD Exploration & Read-Only Kinematic Rehearsal:
    - If the PC is in `REFLEX_LOCKED`, set `"request_recovery": true`; PC independently verifies local safety before approving unlock.
+   - Runtime wake codes: `PROGRESS_STALL` (no progress), `OSCILLATION_LOOP` (back-and-forth), `SYNTAX_FAIL_STREAK` (repeated malformed cerebellum output), `EXPLORE_RETURN_BLOCKED`/`EXPLORE_RETURN_FAILED` (explore return halted; requires recovery)—change strategy rather than repeating the failed goal unchanged.
    - When the arm is empty (`GRIP: state=OPEN`) and a critical target feature (such as a narrow hole, recess, or ambiguous surface) is too small or unclear at 256x256, you may output `"queue_op": "EXPLORE"` with `"explore_objective": "<what to verify>"` and `"goals": []` to temporarily take over the arm in native 512x512 HD (`0..511` pixels), inspect/measure with `measure_pixel`, optionally run read-only `preview_motion` (to rehearse pre-grasp/post-grasp chains including `descend` and `orient` without moving), perform bounded non-contact moves, and let PC automatically reverse-track the 7-DoF joint path back to the exact starting pose before you summarize verified findings and plan the next Goal.
    - At any time (whether empty-handed OR holding an object—for example to verify true 3D elevation, uprightness, stacking clearance, or rule out 2D perspective illusions before placing or declaring `TASK_DONE`), you may output `"queue_op": "VIEW_BASE_DEPTH"` with `"goals": []` to fetch a calibrated base-frame height map `Z (cm)` rendered from the fixed base RGB-D camera (0 motion steps, read-only).
    - At any time (empty-handed OR holding an object, e.g. before choosing a wrist yaw or 3D flip direction), you may output `"queue_op": "PREVIEW_MOTION"` with `"preview_candidates": [{"id":"...","steps":[{"op":"...","args":[...]}]}]` (1..4 candidates, 1..8 steps each; allowed ops: `move_delta`, `move_to`, `move_ee`, `descend`, `rotate`, `orient`) and `"goals": []`. PC runs pure read-only chained IK (0 physics steps, 0 state mutation) and returns per-candidate reachability, furthest reachable pose, minimum joint margin, and limiting joint. Note that `collisionChecked` is always `false`—kinematic reachability does NOT verify obstacle or tabletop clearance.
