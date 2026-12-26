@@ -41,8 +41,10 @@ export function formatSensorPacket(frame: TelemetryFrame, bodyConfig: BodyConfig
   const margin = value(sensor.minJointMargin)
   const warning = value(sensor.wsWarn)
   const signals = Array.isArray(sensor.signals) ? sensor.signals.join(', ') || 'none' : UNKNOWN
+  const armTag = frame.armId ? ` arm=${frame.armId}` : ''
+  const revTag = typeof frame.worldRevision === 'number' ? ` rev=${frame.worldRevision}` : ''
   const lines = [
-    `[SENSOR_PACKET #${frame.observationId} t=${time} epoch=${frame.epoch} goal=${frame.goalId} state=${value(sensor.motionState)}]`,
+    `[SENSOR_PACKET #${frame.observationId} t=${time} epoch=${frame.epoch}${armTag}${revTag} goal=${frame.goalId} state=${value(sensor.motionState)}]`,
     `POSE: pos=(${position})cm rpy=(${rpy})deg vel=(${velocity})cm/s`,
     `DEPTH_3x3(cm): ${depth} (center=${value(sensor.centerDepthCm, 'cm')}, relief=${value(sensor.objReliefCm, 'cm')}, tcp_surface_z=${value(sensor.tcpSurfaceZCm, 'cm')}, tcp_clearance=${value(sensor.tcpClearanceCm, 'cm')})`,
     `GRIP: state=${gripState} profile=${gripProfile} width=${width}`,
@@ -120,10 +122,25 @@ export function formatSensorPacket(frame: TelemetryFrame, bodyConfig: BodyConfig
       const ends = Array.isArray(e.endpointsCm) && e.endpointsCm.length === 2
         ? ` ends=[(${vector(e.endpointsCm[0])}),(${vector(e.endpointsCm[1])})]cm`
         : ''
+      const holder = e.attachedArmId ? ` holder=${e.attachedArmId}` : ''
       const note = e.notes ? ` note="${e.notes}"` : ''
-      return `${e.id}: pos=(${pos})cm state=${value(e.state)} src=${value(e.source)} seen=#${value(e.lastSeenObsId)} unc=±${unc}${axis}${norm}${ends}${note}`
+      return `${e.id}: pos=(${pos})cm state=${value(e.state)}${holder} src=${value(e.source)} seen=#${value(e.lastSeenObsId)} unc=±${unc}${axis}${norm}${ends}${note}`
     })
     lines.push(`SPATIAL_MEMORY: ${entries.join(' ; ')}`)
+  }
+  const arms = sensor.arms
+  if (arms && typeof arms === 'object' && !Array.isArray(arms)) {
+    const activeArm = typeof sensor.activeArmId === 'string' ? sensor.activeArmId : ''
+    const armParts = Object.entries(arms).map(([aid, st]) => {
+      if (!st) return ''
+      const pos = Array.isArray(st.tcpWorldCm) ? vector(st.tcpWorldCm) : UNKNOWN
+      const grip = typeof st.holdState === 'string' ? st.holdState : (st.grasped ? 'HOLDING' : 'OPEN')
+      const lockSuffix = st.locked === true ? ' LOCKED' : ''
+      const invalidSuffix = st.sensorValid === false ? ' SENSOR_INVALID' : ''
+      const tag = aid === activeArm ? `${aid}(SELF)` : `${aid}(PEER)`
+      return `${tag}: tcp=(${pos})cm grip=${grip}${lockSuffix}${invalidSuffix}`
+    }).filter(Boolean)
+    if (armParts.length) lines.push(`DUAL_ARMS: ${armParts.join(' | ')}`)
   }
   const hm = sensor.localHeightmap
   if (hm && typeof hm === 'object' && Array.isArray(hm.gridCm)) {

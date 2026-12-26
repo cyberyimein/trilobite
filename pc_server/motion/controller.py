@@ -38,6 +38,11 @@ from ..config.perception import (
     DEPTH_MED_MIN_NEIGHBORS,
     SELF_OCCLUSION_MARGIN_CM,
 )
+from ..config.safety import (
+    INTER_ARM_HELD_OBJECT_EXTRA_CM,
+    INTER_ARM_MIN_TCP_CLEARANCE_CM,
+    INTER_ARM_ROTATION_CLEARANCE_CM,
+)
 from ..config.timing import DEFAULT_OBSERVATION_AGE_MS, PAUSED_MIN_VALIDITY_MS
 from ..backend.maniskill import CameraCalibration
 from ..reflex.engine import ReflexEngine
@@ -48,6 +53,81 @@ class MotionError(ValueError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+def _point_to_segment_distance_cm(
+    point: tuple[float, float, float],
+    seg_a: tuple[float, float, float],
+    seg_b: tuple[float, float, float],
+) -> float:
+    ab = (seg_b[0] - seg_a[0], seg_b[1] - seg_a[1], seg_b[2] - seg_a[2])
+    ap = (point[0] - seg_a[0], point[1] - seg_a[1], point[2] - seg_a[2])
+    ab_len_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]
+    if ab_len_sq <= 1e-12:
+        return math.dist(point, seg_a)
+    t = max(0.0, min(1.0, (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab_len_sq))
+    closest = (seg_a[0] + ab[0] * t, seg_a[1] + ab[1] * t, seg_a[2] + ab[2] * t)
+    return math.dist(point, closest)
+
+
+def _check_peer_arm_proximity(
+    backend: Any,
+    start_cm: tuple[float, float, float],
+    end_cm: tuple[float, float, float],
+    *,
+    min_clearance_cm: float = INTER_ARM_MIN_TCP_CLEARANCE_CM,
+    active_holding: bool = False,
+    active_held_extra_cm: float = 0.0,
+    rotation_only: bool = False,
+) -> tuple[str, str, float | None] | None:
+    """Fail-closed dual-arm proximity check.
+
+    Returns (reason, peer_arm_id, min_dist_cm) when peer state is missing/invalid
+    (PEER_ARM_STATE_UNKNOWN) or when the motion violates TCP/held-object clearance
+    (PEER_ARM_PROXIMITY). Allows provably safe retreat when peer state is valid.
+    """
+    if not getattr(backend, "is_dual_arm", False):
+        return None
+    active_arm = getattr(backend, "active_arm_id", None)
+    arm_ids = tuple(getattr(backend, "arm_ids", ()))
+    live_getter = getattr(backend, "get_arm_live_state", None)
+    summary = None if callable(live_getter) else (
+        backend.get_arms_summary() if callable(getattr(backend, "get_arms_summary", None)) else None
+    )
+    for aid in arm_ids:
+        if aid == active_arm:
+            continue
+        live: Any = None
+        if callable(live_getter):
+            live = live_getter(aid)
+        elif isinstance(summary, dict):
+            live = summary.get(aid)
+        if not isinstance(live, dict) or live.get("sensorValid") is False or live.get("stale") is True:
+            return ("PEER_ARM_STATE_UNKNOWN", str(aid), None)
+        raw_tcp = live.get("tcpWorldCm")
+        if not isinstance(raw_tcp, (list, tuple)) or len(raw_tcp) < 3:
+            return ("PEER_ARM_STATE_UNKNOWN", str(aid), None)
+        try:
+            peer_tcp = (float(raw_tcp[0]), float(raw_tcp[1]), float(raw_tcp[2]))
+        except (TypeError, ValueError):
+            return ("PEER_ARM_STATE_UNKNOWN", str(aid), None)
+        if not all(math.isfinite(v) for v in peer_tcp):
+            return ("PEER_ARM_STATE_UNKNOWN", str(aid), None)
+
+        effective_clearance = INTER_ARM_ROTATION_CLEARANCE_CM if rotation_only else float(min_clearance_cm)
+        if active_holding:
+            effective_clearance += max(INTER_ARM_HELD_OBJECT_EXTRA_CM, float(active_held_extra_cm))
+        if bool(live.get("grasped", False)):
+            effective_clearance += INTER_ARM_HELD_OBJECT_EXTRA_CM
+
+        start_dist = math.dist(start_cm, peer_tcp)
+        end_dist = math.dist(end_cm, peer_tcp)
+        seg_dist = _point_to_segment_distance_cm(peer_tcp, start_cm, end_cm)
+        if seg_dist < effective_clearance:
+            if not rotation_only and start_dist < effective_clearance and end_dist > start_dist + 1e-6 and seg_dist >= start_dist - 1e-6:
+                continue
+            return ("PEER_ARM_PROXIMITY", str(aid), seg_dist)
+    return None
 
 
 class MotionController:
@@ -235,6 +315,7 @@ class MotionController:
         observation: dict[str, Any] | None = None,
         cancel_event: Any = None,
         control_metadata: dict[str, Any] | None = None,
+        step_guard: Any = None,
     ) -> dict[str, Any]:
         self.last_path_check = None
         self.last_feedback = {}
@@ -297,6 +378,38 @@ class MotionController:
             if backend.clock.sealed:
                 raise MotionError("episode_sealed")
             previous_position = tuple(float(value) for value in backend.ee_pos_cm)
+            active_holding = reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"}
+            if waypoint is not None:
+                proximity = _check_peer_arm_proximity(
+                    backend,
+                    previous_position,
+                    waypoint,
+                    active_holding=active_holding,
+                )
+                if proximity is not None:
+                    prox_reason, peer_id, peer_dist = proximity
+                    feedback["peerArmId"] = peer_id
+                    if peer_dist is not None:
+                        feedback["peerClearanceCm"] = round(peer_dist, 2)
+                    else:
+                        feedback["peerStateMissing"] = True
+                    raise MotionError(prox_reason)
+            elif orientation is not None:
+                proximity = _check_peer_arm_proximity(
+                    backend,
+                    previous_position,
+                    previous_position,
+                    active_holding=active_holding,
+                    rotation_only=True,
+                )
+                if proximity is not None:
+                    prox_reason, peer_id, peer_dist = proximity
+                    feedback["peerArmId"] = peer_id
+                    if peer_dist is not None:
+                        feedback["peerClearanceCm"] = round(peer_dist, 2)
+                    else:
+                        feedback["peerStateMissing"] = True
+                    raise MotionError(prox_reason)
             prior = None
             if waypoint is not None or orientation is not None:
                 try:
@@ -314,6 +427,8 @@ class MotionController:
             if not apply_step():
                 raise MotionError("budget_exhausted")
             check_feedback()
+            if callable(step_guard):
+                step_guard()
             actual_position = tuple(float(value) for value in backend.ee_pos_cm)
             feedback["executed"] = True
             feedback["actualDeltaCm"] = measured_delta()
@@ -565,6 +680,20 @@ class MotionController:
             raise MotionError(str(error)) from error
 
         feedback.update(executed=False, requestedDeltaCm=list(delta), boundedDeltaCm=list(bounded_delta))
+        proximity = _check_peer_arm_proximity(
+            backend,
+            current,
+            target,
+            active_holding=reflex.hold_state.value in {"HOLDING", "SLIP_COMPENSATING"},
+        )
+        if proximity is not None:
+            prox_reason, peer_id, peer_dist = proximity
+            feedback["peerArmId"] = peer_id
+            if peer_dist is not None:
+                feedback["peerClearanceCm"] = round(peer_dist, 2)
+            else:
+                feedback["peerStateMissing"] = True
+            raise MotionError(prox_reason)
         distance = math.hypot(*bounded_delta)
         reached_tol = tolerance(distance, POSITION_REACHED_TOL_CM) if distance else POSITION_REACHED_TOL_CM
         settle_tol = min(reached_tol, POSITION_SETTLE_TOL_CM)

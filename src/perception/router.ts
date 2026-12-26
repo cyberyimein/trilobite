@@ -35,6 +35,7 @@ export function filterTelemetryByMode(frame: TelemetryFrame, mode: ObservationMo
     }
   }
   if (mode === 'vision') {
+    delete clone.arms
     clone.sensor = {
       eePosCm: UNKNOWN,
       eeRpyDeg: UNKNOWN,

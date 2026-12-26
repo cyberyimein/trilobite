@@ -83,6 +83,8 @@ class ReflexEngine:
         self.lock_mono_ms: float | None = None
         self.residual_displacement_cm = (0.0, 0.0, 0.0)
         self._lock_sequence = 0
+        self._lock_id_allocator: Callable[[], str] | None = None
+        self._event_metadata_provider: Callable[[], dict[str, Any]] | None = None
         self._event_sink = event_sink
         self._clock_ms = clock_ms or (lambda: time.monotonic() * 1000.0)
         self.events: list[dict[str, Any]] = []
@@ -227,8 +229,19 @@ class ReflexEngine:
     def set_clock(self, clock_ms: Callable[[], float]) -> None:
         self._clock_ms = clock_ms
 
+    def set_lock_id_allocator(self, allocator: Callable[[], str] | None) -> None:
+        self._lock_id_allocator = allocator
+
+    def set_event_metadata_provider(self, provider: Callable[[], dict[str, Any]] | None) -> None:
+        self._event_metadata_provider = provider
+
     def _emit(self, code: str, severity: str = "MINOR", **details: Any) -> dict[str, Any]:
-        event = {"type": "reflex_event", "code": code, "severity": severity, **details}
+        meta: dict[str, Any] = {}
+        if self._event_metadata_provider is not None:
+            provided = self._event_metadata_provider()
+            if isinstance(provided, dict):
+                meta.update(provided)
+        event = {**meta, "type": "reflex_event", "code": code, "severity": severity, **details}
         self.events.append(event)
         if self._event_sink is not None:
             self._event_sink(event)
@@ -621,6 +634,8 @@ class ReflexEngine:
         return False
 
     def _new_lock_id(self) -> str:
+        if self._lock_id_allocator is not None:
+            return str(self._lock_id_allocator())
         self._lock_sequence += 1
         return f"l{self._lock_sequence}"
 

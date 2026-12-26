@@ -203,13 +203,22 @@ function validateSuccessChecks(value: unknown, goalId: string) {
   return value as Goal['successChecks']
 }
 
-function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal {
+function validateGoal(value: unknown, epoch: number, usedIds: Set<string>, requireArmId = false): Goal {
   if (!isRecord(value)) throw new Error('Invalid Brain response: every goal must be an object.')
   assertAllowedKeys(value, [
-    'goalId', 'kind', 'objective', 'visualAnchor', 'relevantFacts', 'approxTargetCm', 'approachHint',
+    'goalId', 'armId', 'kind', 'objective', 'visualAnchor', 'relevantFacts', 'approxTargetCm', 'approachHint',
     'constraints', 'successCriteria', 'successChecks', 'abortConditions', 'timeoutMs',
   ], 'goal')
   const goalId = nonEmptyString(value.goalId, 'goalId', 100)
+  let armId: Goal['armId']
+  if (value.armId !== undefined) {
+    if (value.armId !== 'left' && value.armId !== 'right') {
+      throw new Error('Invalid Brain response: armId must be "left" or "right".')
+    }
+    armId = value.armId
+  } else if (requireArmId) {
+    throw new Error(`Invalid Brain response: dual-arm mode requires goal ${goalId} to specify "armId": "left" or "right".`)
+  }
   if (usedIds.has(goalId)) throw new Error('Invalid Brain response: duplicate goalId ' + goalId + '.')
   usedIds.add(goalId)
   if (typeof value.kind !== 'string' || !goalKinds.has(value.kind as GoalKind)) {
@@ -252,6 +261,7 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>): Goal
   }
   return {
     goalId,
+    ...(armId && { armId }),
     epoch,
     kind: value.kind as GoalKind,
     objective,
@@ -395,7 +405,7 @@ function validatePreviewCandidates(value: unknown): MotionPreviewCandidate[] | u
   })
 }
 
-function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): GoalPlan {
+function validatePlan(value: unknown, epoch: number, usedIds: Set<string>, requireArmId = false): GoalPlan {
   if (!isRecord(value)) throw new Error('Invalid Brain response: expected a JSON object.')
   assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'spatial_memory_patch', 'queue_op', 'explore_objective', 'preview_candidates', 'preview_keep_level', 'request_recovery', 'fail_reason', 'goals'], 'plan')
   const diagnosis = nonEmptyString(value.diagnosis, 'diagnosis')
@@ -425,7 +435,7 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>): Goal
   if (!Array.isArray(value.goals) || value.goals.length > 40) {
     throw new Error('Invalid Brain response: goals must be an array with at most forty entries.')
   }
-  const goals = value.goals.map((goal) => validateGoal(goal, epoch, usedIds))
+  const goals = value.goals.map((goal) => validateGoal(goal, epoch, usedIds, requireArmId))
   if (queueOp === 'TASK_DONE' || queueOp === 'TASK_FAIL' || queueOp === 'EXPLORE' || queueOp === 'VIEW_BASE_DEPTH' || queueOp === 'PREVIEW_MOTION') {
     if (goals.length) throw new Error('Invalid Brain response: terminal/explore/depth-view/preview queue operations cannot include goals.')
   } else if (!goals.length) {
@@ -475,7 +485,10 @@ export class Brain {
     return this.context.epoch
   }
 
+  private requireArmId = false
+
   reset(task: string, environment: BrainEnvironment = {}) {
+    this.requireArmId = environment.arms?.includes('left') === true && environment.arms.includes('right')
     this.context.reset(task, environment)
   }
 
@@ -495,7 +508,7 @@ export class Brain {
     let repairMessages: Message[] = [...prepared.callMessages]
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        parsed = validatePlan(parseJson(response.content), wakeContext.epoch, this.context.committedIds)
+        parsed = validatePlan(parseJson(response.content), wakeContext.epoch, this.context.committedIds, this.requireArmId)
         break
       } catch (validationError) {
         if (attempt >= 2) throw validationError

@@ -92,3 +92,9 @@ templates:
 
   exploreReviewInstruction: |-
     Return ONLY a JSON object with optional fields: {"readiness":"COMPLETE"|"INCOMPLETE","unresolved":["..."],"observations":[{"object":"<name>","measurementId":<id>}],"viewpoints":[{"observationId":<id>,"actionId":<id>,"purpose":"..."}],"inferences":["..."],"experience":["..."],"nextSteps":["..."],"facts_patch":["key: value"],"spatial_memory_patch":{"upsert":[...]}}. Explicitly assess whether all critical pre-grasp features (especially those at risk of occlusion after grasp) are verified before setting readiness="COMPLETE".
+
+  dualArmSystemExtension: |-
+    Dual-arm Goal schema extension: every object in "goals" must also include "armId": "left" or "right". This applies to all goal kinds, including inspection and recovery.
+
+  dualArmTaskBanner: |-
+    [DUAL-ARM MODE: arms=left,right in shared WORLD frame. Each arm has its own Cerebellum seeing [WRIST | BASE] (set constraints.includeBaseDepth=true when you want the 3rd BASE DEPTH Z tile).]

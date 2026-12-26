@@ -140,6 +140,11 @@ export function renderRuaTimeline(detail, frameIdx, onSelectFrame) {
   const totalDur = (spans) => spans.reduce((sum, s) => sum + Math.max(0, s.endMs - s.startMs), 0)
   const brainDur = totalDur(tracks.brain)
   const cerebDur = totalDur(tracks.cerebellum)
+  const isDualArm = tracks.cerebellum.some((s) => s.armId === 'left' || s.armId === 'right')
+  const leftCereb = isDualArm ? tracks.cerebellum.filter((s) => s.armId === 'left') : []
+  const rightCereb = isDualArm ? tracks.cerebellum.filter((s) => s.armId === 'right') : []
+  const leftDur = totalDur(leftCereb)
+  const rightDur = totalDur(rightCereb)
   const activeFrame = detail.frames.length
     ? detail.frames[Math.max(0, Math.min(frameIdx, detail.frames.length - 1))]
     : null
@@ -148,7 +153,10 @@ export function renderRuaTimeline(detail, frameIdx, onSelectFrame) {
 
   document.getElementById('rua-track-summary').innerHTML = `
     <span class="rua-meta-item"><span class="rua-swatch" style="background:var(--infer)"></span>Brain <strong>${tracks.brain.length}</strong> · ${esc(fmtMs(brainDur))}</span>
-    <span class="rua-meta-item"><span class="rua-swatch" style="background:var(--exec)"></span>Cerebellum <strong>${tracks.cerebellum.length}</strong> · ${esc(fmtMs(cerebDur))}</span>
+    ${isDualArm
+      ? `<span class="rua-meta-item"><span class="rua-swatch" style="background:var(--exec)"></span>Cerebellum L <strong>${leftCereb.length}</strong> · ${esc(fmtMs(leftDur))}</span>
+         <span class="rua-meta-item"><span class="rua-swatch" style="background:#38bdf8"></span>Cerebellum R <strong>${rightCereb.length}</strong> · ${esc(fmtMs(rightDur))}</span>`
+      : `<span class="rua-meta-item"><span class="rua-swatch" style="background:var(--exec)"></span>Cerebellum <strong>${tracks.cerebellum.length}</strong> · ${esc(fmtMs(cerebDur))}</span>`}
     <span class="rua-meta-item"><span class="rua-swatch-diamond" style="background:${hasCritical ? 'var(--danger)' : 'var(--warning)'}"></span>Reflex <strong>${tracks.reflex.length}</strong></span>
     ${activeFrame ? `<span class="rua-meta-item">Playhead <strong>#${activeFrame.id} · ${esc(fmtMs(activeFrame.t))}</strong></span>` : ''}
   `
@@ -184,13 +192,24 @@ export function renderRuaTimeline(detail, frameIdx, onSelectFrame) {
     return `<span class="rua-axis-tick ${cls}" style="left:${p}%">${esc(fmtMs((maxMs * p) / 100))}</span>`
   }).join('')
 
+  const cerebellumLanesHtml = isDualArm
+    ? `
+      <div class="rua-lane-label" style="color:var(--exec)">Cereb · L</div>
+      <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(leftCereb, 'rua-span-cerebellum', 'Cerebellum (Left)')}${playheadHtml}</div>
+      <div class="rua-lane-label" style="color:#38bdf8">Cereb · R</div>
+      <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(rightCereb, 'rua-span-cerebellum', 'Cerebellum (Right)').replaceAll('class="rua-span rua-span-cerebellum"', 'class="rua-span rua-span-cerebellum" style="background:#38bdf8"').replaceAll('style="background:#38bdf8" style="', 'style="background:#38bdf8;')}${playheadHtml}</div>
+    `
+    : `
+      <div class="rua-lane-label" style="color:var(--exec)">Cerebellum</div>
+      <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(tracks.cerebellum, 'rua-span-cerebellum', 'Cerebellum')}${playheadHtml}</div>
+    `
+
   const container = document.getElementById('rua-track')
   container.innerHTML = `
     <div class="rua-track-grid">
       <div class="rua-lane-label" style="color:var(--infer)">Brain</div>
       <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(tracks.brain, 'rua-span-brain', 'Brain')}${playheadHtml}</div>
-      <div class="rua-lane-label" style="color:var(--exec)">Cerebellum</div>
-      <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(tracks.cerebellum, 'rua-span-cerebellum', 'Cerebellum')}${playheadHtml}</div>
+      ${cerebellumLanesHtml}
       <div class="rua-lane-label">Reflex</div>
       <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${reflexHtml}${playheadHtml}</div>
       <div class="rua-axis-row">${axisHtml}</div>

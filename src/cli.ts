@@ -60,7 +60,7 @@ function parsePort(raw?: string): number | undefined {
 function printUsage() {
   console.error(
     'Usage:\n' +
-      '  npm start -- rua [--mock] [--ui] [--port 3456] [--task PickCube-v1] [--opcode-only] [prompt]\n' +
+      '  npm start -- rua [--mock] [--ui] [--port 3456] [--task PickCube-v1] [--seed 42] [--opcode-only] [prompt]\n' +
       '  npm start -- rua-bench --mock [--tasks PickCube-v1,StackCube-v1] [--seeds 1,2,3]\n' +
       '  npm start -- dashboard [--port 3456]',
   )
@@ -74,6 +74,7 @@ const { values, positionals } = parseArgs({
     port: { type: 'string' },
     task: { type: 'string', multiple: true },
     tasks: { type: 'string' },
+    seed: { type: 'string' },
     seeds: { type: 'string' },
     'opcode-only': { type: 'boolean' },
   },
@@ -128,6 +129,10 @@ if (command === 'dashboard') {
 
 if (command === 'rua') {
   const environmentTask = values.task?.[0] ?? config.maniskillTask
+  const seed = values.seed === undefined ? undefined : Number(values.seed)
+  if (values.seed !== undefined && (!/^\d+$/.test(values.seed) || seed! > 0xffffffff)) {
+    throw Error('Use a seed from 0 to 4294967295 with --seed.')
+  }
   const prompt = words.join(' ') || 'Pick up the object and place it in the target area.'
   if (!values.mock && !config.key) throw Error('Set LLM_API_KEY or use --mock')
   let dashboard: DashboardChildHandle | undefined
@@ -142,6 +147,7 @@ if (command === 'rua') {
     brainModel: values.mock ? mockRuaBrainModel() : new OpenRouter(config.brain),
     cerebellumModel: values.mock ? mockRuaBrainModel() : new OpenRouter(config.cerebellum),
     trace,
+    seed,
     opcodeOnly: values['opcode-only'],
   })
   try {

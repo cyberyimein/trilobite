@@ -4,7 +4,7 @@
 
 **研究问题**　同一个大脑能否把任务分给两个使用相同模型的小脑，让它们借助共享记忆完成交替操作、互相观察和物体交接？先证明两只手能可靠地轮流工作，再验证同时运动是否值得。
 
-本方案处理同一物理世界内的多个执行端。跨仿真器的观测与动作映射见 [具身适配设计](RUA_EMBODIMENT_ADAPTATION.md)。两项研究可以从单臂基线分别开展，无需互相等待。
+本方案处理同一物理世界内的两只机械臂。当前仅验收轮流执行和单臂兼容，开发顺序与合并门槛见 [单双臂稳定性整改方案](RUA_UNIFIED_RUNTIME_REMEDIATION.md)。
 
 ## 1. 首个实验与通过标准
 
@@ -16,6 +16,10 @@
 | 2 | [`TwoRobotPickCube-v1`](https://maniskill.readthedocs.io/en/latest/tasks/table_top_gripper/index.html#tworobotpickcube-v1) | 方块和目标分属两臂的可达区。检验跨臂转移，允许模型自行选择桌面中转或直接交接 | 到达目标不证明发生过空中交接，交接方式须另行记录 |
 
 首个交付只做轮流堆叠。两臂均有独立控制状态；一臂运动时，另一臂仍要稳住姿态、维持夹持、报告接触。先用固定指令检查执行链，再用模型做开放实验。固定脚本只在测试使用，不写入策略提示词。
+
+`TwoRobotStackCube-v1` 实验可用以下用户指令：
+
+> Use the right arm to pick up the green cube and place it at a reachable point inside the circular target region, with the cube's center inside the circle. Any such point is valid, including a point near the edge closest to the right arm. Release the green cube, then use the left arm to stack the blue cube on it and release it.
 
 ## 2. 一个大脑、两个小脑、一份共享记忆
 

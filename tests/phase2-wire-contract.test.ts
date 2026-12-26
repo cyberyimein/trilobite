@@ -18,6 +18,20 @@ import {
 import type { Goal, GoalAck, TelemetryFrame } from '../src/contracts/robot-types.ts'
 import type { Model } from '../src/models/llm.ts'
 
+test('ManiSkill reset forwards a fixed seed and omits it for unseeded runs', async (t) => {
+  const requests: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json({ episodeId: 'episode-seed-test' })
+  })
+  const env = new ManiSkillRobotEnv()
+  await env.reset('TwoRobotStackCube-v1', undefined, 0)
+  await env.reset('TwoRobotStackCube-v1')
+  assert.equal(requests[0]?.seed, 0)
+  assert.equal(Object.hasOwn(requests[1]!, 'seed'), false)
+  await env.close()
+})
+
 function pythonWireEnvelopes() {
   const output = execFileSync('python3', ['-c', "import runpy; runpy.run_path('pc_server/tests/wire_contract_cli.py')"], { encoding: 'utf8' })
   return JSON.parse(output) as {
@@ -32,6 +46,14 @@ function pythonWireEnvelopes() {
     evaluate: Record<string, unknown>
   }
 }
+
+test('dual-arm action receipts match only the requested arm', () => {
+  const action = { episodeId: 'E1', epoch: 1, goalId: 'G1', id: 1, armId: 'right' } as Parameters<typeof matchesTerminalReceipt>[0]
+  const receipt = { type: 'receipt', status: 'COMPLETED', episodeId: 'E1', epoch: 1, goalId: 'G1', id: 1 }
+  assert.equal(matchesTerminalReceipt(action, receipt), false)
+  assert.equal(matchesTerminalReceipt(action, { ...receipt, armId: 'left' }), false)
+  assert.equal(matchesTerminalReceipt(action, { ...receipt, armId: 'right' }), true)
+})
 
 test('PC ActionExecutor envelopes cross the Mac telemetry, receipt, scheduler, ping and auth handlers', async () => {
   const wire = pythonWireEnvelopes()

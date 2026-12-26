@@ -22,5 +22,11 @@ MIN_JOINT_MARGIN_DEG: float = 3.0
 WORKSPACE_CLAMP_TOLERANCE_CM: float = 3.0
 TABLE_CLEARANCE_FLOOR_CM: float = 0.5
 
+# Dual-arm safety guardrails: minimum TCP-to-TCP clearance (cm) when approaching a peer arm,
+# additional held-object buffer when either arm holds an object, and in-place rotation clearance.
+INTER_ARM_MIN_TCP_CLEARANCE_CM: float = 6.0
+INTER_ARM_HELD_OBJECT_EXTRA_CM: float = 3.0
+INTER_ARM_ROTATION_CLEARANCE_CM: float = 8.0
+
 # Holding force tare upper bound (Newtons) for gripper assembly (fingers + palm)
 HOLD_ASSEMBLY_TARE_MAX_N: float = 35.0

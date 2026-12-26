@@ -46,6 +46,17 @@ test('rejects stale or mismatched goal acknowledgements', () => {
   assert.equal(queue.goalAcked, false)
 })
 
+test('requires a successful acknowledgement from the requested arm', () => {
+  const queue = new GoalQueue('E1')
+  queue.replaceAll([{ ...goal('G1'), armId: 'right' }], 1)
+  const ack = { episodeId: 'E1', epoch: 1, goalSeq: 1, goalId: 'G1', locked: false }
+  assert.equal(queue.markGoalAck(ack), false)
+  assert.equal(queue.markGoalAck({ ...ack, armId: 'left' }), false)
+  assert.equal(queue.markGoalAck({ ...ack, armId: 'right', status: 'FAILED' }), false)
+  assert.equal(queue.goalAcked, false)
+  assert.equal(queue.markGoalAck({ ...ack, armId: 'right' }), true)
+})
+
 test('evaluates only the whitelisted success checks', () => {
   const sensor: SensorPacket = { holdState: 'HOLDING', eePosCm: [0, 0, 8] }
   assert.deepEqual(evaluateSuccessChecks([{ field: 'holdState', op: 'eq', value: 'HOLDING' }], sensor), {

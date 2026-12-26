@@ -9,6 +9,7 @@ type SchedulerOptions = {
   goals: GoalQueue
   perception: PerceptionRouter
   cerebellum: Cerebellum
+  cerebellumByArm?: Record<string, Cerebellum>
   env: RobotEnv
   bodyConfig?: BodyConfig
   actionValidForMs?: number
@@ -20,7 +21,7 @@ type SchedulerOptions = {
   onAlert?: (reason: string, detail?: string) => void
   onReflexObserved?: (event: ReflexEvent) => void
   onCriticalReflex?: (event: ReflexEvent) => void
-  inferCerebellum?: (request: () => Promise<CerebellumTurn>, frame: TelemetryFrame) => Promise<CerebellumTurn>
+  inferCerebellum?: (request: () => Promise<CerebellumTurn>, frame: TelemetryFrame, armId?: string) => Promise<CerebellumTurn>
   onVisualVerify?: (goal: Goal, frame: TelemetryFrame, receipt?: ActionReceipt) => void
   onPlanCompleted?: (frame: TelemetryFrame) => void
   onActionSubmitFailed?: (action: RobotAction, before: TelemetryFrame, error: unknown) => void
@@ -247,6 +248,9 @@ export class DecisionScheduler {
       const ack = await this.options.env.syncGoal(goal, this.options.goals.goalSeq)
       if (!isCurrent()) return false
       const accepted = this.options.goals.markGoalAck(ack)
+      if (!accepted) {
+        this.escalate('goal_sync_failed', ack.note ?? 'goal_ack_mismatch')
+      }
       if (accepted) {
         this.reflexFrozen = ack.locked
         if (!ack.locked) this.exploreFrozen = false
@@ -323,6 +327,7 @@ export class DecisionScheduler {
     let goal = queue.activeGoal
     if (!goal || frame.episodeId !== queue.episodeId || frame.epoch !== queue.epoch) return
     if (frame.goalId && frame.goalId !== goal.goalId) return
+    if (goal.armId && frame.armId !== goal.armId) return
     if (!queue.goalAcked || queue.locked || this.reflexFrozen || this.exploreFrozen) return
     if (frame.sensor.reflexLocked === true) {
       this.reflexFrozen = true
@@ -339,7 +344,10 @@ export class DecisionScheduler {
       goal = next
       try {
         const ack = await this.options.env.syncGoal(next, queue.goalSeq)
-        queue.markGoalAck(ack)
+        if (!queue.markGoalAck(ack)) {
+          this.escalate('goal_sync_failed', ack.note ?? 'goal_ack_mismatch')
+          return
+        }
         if (queue.goalAcked && !queue.locked) this.options.onGoalActivated?.(next, { advanced: true })
         const latest = this.options.env.latestTelemetry
         if (latest) {
@@ -357,6 +365,7 @@ export class DecisionScheduler {
     }
 
     if (frame.epoch !== goal.epoch || (frame.goalId && frame.goalId !== goal.goalId)) return
+    if (goal.armId && frame.armId !== goal.armId) return
     if (this.lastVisualVerificationObservationId === frame.observationId) return
     if (frame.sensor.holdState === 'CLOSING' || frame.sensor.holdState === 'SLIP_COMPENSATING') return
     if (
@@ -410,6 +419,7 @@ export class DecisionScheduler {
       const action: RobotAction = {
         type: 'opcode',
         episodeId: queue.episodeId,
+        ...(goal.armId ? { armId: goal.armId } : {}),
         epoch: goal.epoch,
         goalId: goal.goalId,
         batchId,
@@ -526,15 +536,16 @@ export class DecisionScheduler {
               },
             }
           : frame
+      const activeCerebellum = (goal.armId && this.options.cerebellumByArm?.[goal.armId]) || this.options.cerebellum
       const request = () =>
-        this.options.cerebellum.run(goal, cerebellumFrame, abortController.signal, {
+        activeCerebellum.run(goal, cerebellumFrame, abortController.signal, {
           onAction: (parsed) => {
             streamedCount++
             streamChain = streamChain.then(() => executeOne(parsed))
           },
         })
       turn = this.options.inferCerebellum
-        ? await this.options.inferCerebellum(request, cerebellumFrame)
+        ? await this.options.inferCerebellum(request, cerebellumFrame, goal.armId)
         : await request()
     } catch (error) {
       await streamChain
@@ -678,6 +689,7 @@ export class DecisionScheduler {
 
   private visualReceiptFrameMatches(receipt: ActionReceipt, frame: TelemetryFrame) {
     return receipt.status === 'COMPLETED' && receipt.episodeId === frame.episodeId && receipt.epoch === frame.epoch &&
+      (receipt.armId === undefined || receipt.armId === frame.armId) &&
       receipt.goalId === frame.goalId && typeof receipt.completionObservationId === 'number' &&
       frame.observationId >= receipt.completionObservationId &&
       (receipt.completedMonoMs === undefined || frame.captureMonoMs >= receipt.completedMonoMs)
@@ -685,6 +697,7 @@ export class DecisionScheduler {
 
   private completeVisualVerification(goal: Goal, frame: TelemetryFrame, receipt?: ActionReceipt) {
     if (!this.pendingVisualDone || this.pendingVisualGoalId !== goal.goalId) return
+    if (goal.armId && frame.armId !== goal.armId) return
     if (this.reflexFrozen || this.options.goals.locked || frame.sensor.reflexLocked === true) return
     if (receipt && !this.visualReceiptFrameMatches(receipt, frame)) return
     this.pendingVisualDone = false

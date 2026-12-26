@@ -31,6 +31,7 @@ export type RuaAgentOptions = {
   brainModel: BrainModel
   cerebellumModel: Pick<Model, 'chatStream'>
   trace?: Trace
+  seed?: number
   observationMode?: 'vision' | 'sensors' | 'oracle'
   opcodeOnly?: boolean
   bodyConfig?: BodyConfig
@@ -90,6 +91,8 @@ export class RuaAgent {
   private lastSavedFrameImage?: Buffer
   private unsubscribeTraceTelemetry?: () => void
   private finalTraceRecorded = false
+  private cerebellumByArm?: Record<string, Cerebellum>
+  private isDualArm = false
 
   private readonly bodyConfig: BodyConfig
 
@@ -153,7 +156,7 @@ export class RuaAgent {
         return result
       }
       const reset = await Promise.race([
-        this.options.env.reset(environmentTask, this.runAbortController.signal),
+        this.options.env.reset(environmentTask, this.runAbortController.signal, this.options.seed),
         terminal.then(() => undefined),
       ])
       if (!reset || this.terminalStarted) {
@@ -167,9 +170,20 @@ export class RuaAgent {
       this.goals.reset(reset.episodeId)
       this.perception.route(reset.observation ?? this.options.env.latestTelemetry ?? this.emptyFrame(reset.episodeId))
       this.cerebellum.reset()
+      const resetArms = Array.isArray(reset.arms) ? reset.arms : []
+      this.isDualArm = resetArms.includes('left') && resetArms.includes('right')
+      if (this.isDualArm) {
+        this.cerebellumByArm = {
+          left: new Cerebellum(this.options.cerebellumModel, { opcodeOnly: this.options.opcodeOnly, bodyConfig: this.bodyConfig }),
+          right: new Cerebellum(this.options.cerebellumModel, { opcodeOnly: this.options.opcodeOnly, bodyConfig: this.bodyConfig }),
+        }
+      } else {
+        this.cerebellumByArm = undefined
+      }
       this.brain.reset(task, {
         episodeId: reset.episodeId,
         task: reset.task,
+        ...(this.isDualArm ? { arms: resetArms } : {}),
         clock: reset.clock,
         observationMode: this.options.observationMode ?? config.observationMode,
         workspace: reset.workspace,
@@ -186,7 +200,7 @@ export class RuaAgent {
       this.installWakeManager()
       this.installScheduler()
       this.detector = new DeterministicDetector((event) => this.requestWake(event))
-      this.traceEvent('episode_reset', { episodeId: this.episodeId, task: reset.task })
+      this.traceEvent('episode_reset', { episodeId: this.episodeId, task: reset.task, seed: this.options.seed })
       void this.emitWake({ code: 'TASK_START', priority: 'P2', detail: 'The task episode has started.' }).catch((error) => {
         void this.fail('brain_wake_failed: ' + String(error))
       })
@@ -257,6 +271,7 @@ export class RuaAgent {
       goals: this.goals,
       perception: this.perception,
       cerebellum: this.cerebellum,
+      ...(this.cerebellumByArm ? { cerebellumByArm: this.cerebellumByArm } : {}),
       env: this.options.env,
       bodyConfig: this.bodyConfig,
       ...(actionValidForMs !== undefined && { actionValidForMs }),
@@ -279,12 +294,16 @@ export class RuaAgent {
           latencyMs: extended.latencyMs,
         })
       },
-      inferCerebellum: async (request, frame) => {
+      inferCerebellum: async (request, frame, armId) => {
         const trace = this.options.trace
         if (!trace) return request()
         const hasImage = !!frame.mosaicJpegB64 || !!frame.mosaicJpeg
-        const turn = await trace.inferLayer('cerebellum', request, { images: hasImage ? 1 : 0 })
+        const turn = await trace.inferLayer('cerebellum', request, {
+          images: hasImage ? 1 : 0,
+          ...(armId ? { armId } : {}),
+        })
         trace.event('cerebellum_output', {
+          ...(armId ? { armId } : {}),
           goalId: frame.goalId,
           observationId: frame.observationId,
           output: turn.rawText,
@@ -332,10 +351,13 @@ export class RuaAgent {
       onActionCompleted: (action, receipt, before, after, meta) => {
         const capturedAt = receipt.actionCaptureMonoMs ?? before.captureMonoMs
         const startedAt = receipt.startedMonoMs
+        const actionArmId = receipt.armId ?? action.armId ?? after.armId
         this.options.trace?.robotAction({
           id: action.id,
           op: action.op,
           status: receipt.status,
+          ...(actionArmId && { armId: actionArmId }),
+          ...(typeof receipt.worldRevision === 'number' && { worldRevision: receipt.worldRevision }),
           ...(typeof capturedAt === 'number' && typeof startedAt === 'number' && {
             obsAgeMs: Math.max(0, startedAt - capturedAt),
           }),
@@ -368,6 +390,7 @@ export class RuaAgent {
           if (receipt.regionMeasurement || (fingerEnabled && receipt.pathCheck)) {
             this.traceEvent('depth_feedback', {
               actionId: action.id,
+              ...(actionArmId && { armId: actionArmId }),
               region: receipt.regionMeasurement,
               ...(fingerEnabled && { pathCheck: receipt.pathCheck }),
             })
@@ -375,7 +398,13 @@ export class RuaAgent {
         }
         if (this.perception.mode !== 'vision' && receipt.motionFeedback) {
           this.lastMotion = { op: action.op, args: action.args, status: receipt.status, note: receipt.note, motionFeedback: receipt.motionFeedback }
-          this.traceEvent('motion_feedback', { actionId: action.id, op: action.op, note: receipt.note, ...receipt.motionFeedback })
+          this.traceEvent('motion_feedback', {
+            actionId: action.id,
+            ...(actionArmId && { armId: actionArmId }),
+            op: action.op,
+            note: receipt.note,
+            ...receipt.motionFeedback,
+          })
         }
         this.detector?.recordMotionResult(action.op, receipt.status, receipt.note)
         if (!translationOps.has(action.op)) return
@@ -388,11 +417,21 @@ export class RuaAgent {
         this.options.trace?.robotActionSubmitError({
           id: action.id,
           op: action.op,
+          ...(action.armId && { armId: action.armId }),
           error: String(error),
         })
-        this.traceEvent('robot_action_error', { id: action.id, op: action.op, error: String(error) })
+        this.traceEvent('robot_action_error', {
+          id: action.id,
+          op: action.op,
+          ...(action.armId && { armId: action.armId }),
+          error: String(error),
+        })
       },
-      onVisualVerify: (goal, frame) => this.traceEvent('goal_verified', { goalId: goal.goalId, observationId: frame.observationId }),
+      onVisualVerify: (goal, frame) => this.traceEvent('goal_verified', {
+        goalId: goal.goalId,
+        ...(goal.armId && { armId: goal.armId }),
+        observationId: frame.observationId,
+      }),
     })
     this.unsubscribeTraceTelemetry = this.options.env.subscribeTelemetry?.((frame) => this.recordSensor(frame))
     const latest = this.options.env.latestTelemetry
@@ -1154,6 +1193,8 @@ export class RuaAgent {
     const position = frame.sensor.eePosCm
     this.options.trace?.robotSensor({
       observationId: frame.observationId,
+      ...(frame.armId && { armId: frame.armId }),
+      ...(typeof frame.worldRevision === 'number' && { worldRevision: frame.worldRevision }),
       captureMonoMs: frame.captureMonoMs,
       physicsStep: frame.physicsStep,
       holdState: frame.sensor.holdState,

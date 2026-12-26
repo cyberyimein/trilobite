@@ -5,10 +5,10 @@ import { Cerebellum } from '../src/cerebellum/agent.ts'
 import { DecisionScheduler } from '../src/runtime/decision-scheduler.ts'
 import { GoalQueue } from '../src/runtime/goal-queue.ts'
 import { PerceptionRouter } from '../src/perception/index.ts'
-import { ManiSkillRobotEnv, MockRobotEnv } from '../src/transport/robot-env.ts'
+import { ManiSkillRobotEnv, MockRobotEnv, type RobotEnv } from '../src/transport/robot-env.ts'
 import { RuaAgent } from '../src/runtime/rua-agent.ts'
 import { Trace } from '../src/observability/trace.ts'
-import type { Goal, GoalKind, ReflexEvent } from '../src/contracts/robot-types.ts'
+import type { Goal, GoalKind, ReflexEvent, TelemetryFrame } from '../src/contracts/robot-types.ts'
 import type { Model } from '../src/models/llm.ts'
 import { WakeManager, type WakeBundle, type WakeEvent } from '../src/runtime/wake-manager.ts'
 
@@ -1036,4 +1036,346 @@ test('RUA-02: exploreAction transport error reconciles PC explore state before r
     DecisionScheduler.prototype.resumeFromExplore = origResume
   }
   assert.equal(resumeCalls, 0, 'Mac must NOT resumeFromExplore when PC explore release cannot be confirmed')
+})
+
+test('D2 backbone: RuaAgent routes dual-arm goals to isolated left/right Cerebellums and tags trace spans with armId', async () => {
+  const env = new MockRobotEnv()
+  const origReset = env.reset.bind(env)
+  const origSync = env.syncGoal.bind(env)
+  const origSubmit = env.submitOpcode.bind(env)
+  const syncedArms: Array<string | undefined> = []
+  const submittedArms: Array<string | undefined> = []
+
+  env.reset = async (task?: string) => {
+    const res = await origReset(task)
+    return { ...res, arms: ['left', 'right'] }
+  }
+  env.syncGoal = async (goal, seq) => {
+    syncedArms.push(goal.armId)
+    return origSync(goal, seq)
+  }
+  env.submitOpcode = async (action) => {
+    submittedArms.push(action.armId)
+    return origSubmit(action)
+  }
+
+  const tracedEvents: Array<Record<string, unknown>> = []
+  const { Trace } = await import('../src/observability/trace.ts')
+  const trace = new Trace(undefined, 'dual-arm-smoke', (ev) => tracedEvents.push(ev))
+
+  const brainReplies = [
+    JSON.stringify({
+      diagnosis: 'Assign right arm then left arm in turn-taking order.',
+      queue_op: 'REPLACE_ALL',
+      request_recovery: false,
+      goals: [
+        {
+          goalId: 'G_RIGHT',
+          armId: 'right',
+          kind: 'ALIGN',
+          objective: 'Move right arm over green cube.',
+          visualAnchor: 'green cube',
+          constraints: { maxStepCm: 6, speedScale: 0.5, includeBaseDepth: false },
+          successCriteria: 'Aligned.',
+          abortConditions: [],
+          timeoutMs: 10_000,
+        },
+        {
+          goalId: 'G_LEFT',
+          armId: 'left',
+          kind: 'ALIGN',
+          objective: 'Move left arm over blue cube.',
+          visualAnchor: 'blue cube',
+          constraints: { maxStepCm: 6, speedScale: 0.5, includeBaseDepth: true },
+          successCriteria: 'Aligned.',
+          abortConditions: [],
+          timeoutMs: 10_000,
+        },
+      ],
+    }),
+    response('TASK_DONE'),
+  ]
+
+  const cerebellumModel: Model = {
+    async chat() { return { content: 'done\n' } },
+    async chatStream(_messages, { onDelta }) {
+      onDelta('Moving arm slightly.\nmove_delta 1 0 0\ndone\n')
+      return {}
+    },
+  }
+
+  const agent = new RuaAgent({
+    env,
+    brainModel: scriptedBrain([
+      response('REPLACE_ALL', [makeGoal('G_MISSING_ARM', 'ALIGN')]),
+      ...brainReplies,
+    ]),
+    cerebellumModel,
+    trace,
+    timeoutMs: 5000,
+    coalesceMs: { P0: 0, P1: 10, P2: 10 },
+  })
+  const result = await agent.run('Stack cubes with two arms.', 'TwoRobotStackCube-v1')
+  assert.equal(result.status, 'done')
+  assert.deepEqual(syncedArms, ['right', 'left'])
+  assert.deepEqual(submittedArms, ['right', 'left'])
+  const cerebStarts = tracedEvents.filter((e) => e.event === 'inference_start' && e.layer === 'cerebellum')
+  assert.deepEqual(cerebStarts.map((e) => e.armId), ['right', 'left'])
+})
+
+test('D1.5 stateful dual-arm isolation: independent arm poses, hold states, worldRevision receipts, and armId trace logs', async () => {
+  type ArmSt = {
+    pos: [number, number, number]
+    holdState: 'OPEN' | 'HOLDING'
+    holdProfile: 'off' | 'firm'
+  }
+  const armStates: Record<'left' | 'right', ArmSt> = {
+    left: { pos: [-4, -12, 18], holdState: 'OPEN', holdProfile: 'off' },
+    right: { pos: [4, 12, 18], holdState: 'OPEN', holdProfile: 'off' },
+  }
+  let activeArm: 'left' | 'right' = 'left'
+  let episodeId = 'dual-stateful-ep1'
+  let obsId = 0
+  let epoch = 0
+  let goalId = ''
+  let worldRevision = 0
+  const obsArmById = new Map<number, 'left' | 'right'>()
+  const listeners = new Set<(frame: TelemetryFrame) => void>()
+  let latest: TelemetryFrame | undefined
+
+  const makeFrame = (): TelemetryFrame => {
+    obsId++
+    obsArmById.set(obsId, activeArm)
+    const cur = armStates[activeArm]
+    const armsSnapshot = {
+      left: {
+        armId: 'left' as const,
+        agentUid: 'mock-left',
+        tcpWorldCm: [...armStates.left.pos] as [number, number, number],
+        gripWidthCm: armStates.left.holdState === 'HOLDING' ? 4.0 : 8.0,
+        grasped: armStates.left.holdState === 'HOLDING',
+        holdState: armStates.left.holdState,
+        holdProfile: armStates.left.holdProfile,
+        locked: false,
+        sensorValid: true,
+      },
+      right: {
+        armId: 'right' as const,
+        agentUid: 'mock-right',
+        tcpWorldCm: [...armStates.right.pos] as [number, number, number],
+        gripWidthCm: armStates.right.holdState === 'HOLDING' ? 4.0 : 8.0,
+        grasped: armStates.right.holdState === 'HOLDING',
+        holdState: armStates.right.holdState,
+        holdProfile: armStates.right.holdProfile,
+        locked: false,
+        sensorValid: true,
+      },
+    }
+    latest = {
+      episodeId,
+      armId: activeArm,
+      worldRevision,
+      arms: armsSnapshot,
+      epoch,
+      goalId,
+      observationId: obsId,
+      captureMonoMs: obsId * 100,
+      physicsStep: obsId * 5,
+      sensor: {
+        eePosCm: [...cur.pos],
+        eeRpyDeg: [180, 0, activeArm === 'left' ? 90 : -90],
+        eeVelCmS: [0, 0, 0],
+        holdState: cur.holdState,
+        holdProfile: cur.holdProfile,
+        gripWidthCm: cur.holdState === 'HOLDING' ? 4.0 : 8.0,
+        contactState: 'FREE',
+        contactForceN: 0,
+        contactDir: 'none',
+        contactSurface: 'none',
+        activeReflexes: [],
+        wsWarn: 'none',
+        minJointMargin: 30,
+        motionState: 'IDLE',
+        reflexLocked: false,
+        signals: [],
+        activeArmId: activeArm,
+        arms: armsSnapshot,
+      },
+    }
+    return latest
+  }
+
+  const dualEnv: RobotEnv = {
+    get latestTelemetry() { return latest },
+    async reset(task?: string) {
+      armStates.left = { pos: [-4, -12, 18], holdState: 'OPEN', holdProfile: 'off' }
+      armStates.right = { pos: [4, 12, 18], holdState: 'OPEN', holdProfile: 'off' }
+      activeArm = 'left'
+      worldRevision = 0
+      const observation = makeFrame()
+      return { episodeId, task: task ?? 'TwoRobotStackCube-v1', arms: ['left', 'right'], observation }
+    },
+    async syncGoal(goal, goalSeq) {
+      if (goal.armId !== 'left' && goal.armId !== 'right') {
+        return { episodeId, epoch: goal.epoch, goalSeq, goalId: goal.goalId, locked: false, status: 'FAILED', note: 'missing_or_invalid_arm_id' }
+      }
+      activeArm = goal.armId
+      epoch = goal.epoch
+      goalId = goal.goalId
+      makeFrame()
+      return { episodeId, armId: activeArm, epoch, goalSeq, goalId, locked: false }
+    },
+    async submitOpcode(action) {
+      const obsArm = obsArmById.get(action.observationId)
+      if (action.armId !== activeArm || obsArm !== activeArm) {
+        const telemetry = makeFrame()
+        return {
+          receipt: {
+            episodeId, armId: action.armId, worldRevision, epoch: action.epoch, goalId: action.goalId,
+            id: action.id, status: 'STALE', note: 'observation_arm_mismatch',
+          },
+          telemetry,
+        }
+      }
+      const st = armStates[activeArm]
+      if (action.op === 'move_delta') {
+        const [dx, dy, dz] = action.args as number[]
+        st.pos = [st.pos[0] + dx, st.pos[1] + dy, st.pos[2] + dz]
+        worldRevision++
+      } else if (action.op === 'grip' && action.args[0] === 'hold') {
+        st.holdState = 'HOLDING'
+        st.holdProfile = 'firm'
+        worldRevision++
+      }
+      const telemetry = makeFrame()
+      return {
+        receipt: {
+          episodeId,
+          armId: activeArm,
+          worldRevision,
+          epoch: action.epoch,
+          goalId: action.goalId,
+          id: action.id,
+          status: 'COMPLETED',
+          note: st.holdState === 'HOLDING' && action.op === 'grip' ? 'HOLDING' : 'COMPLETED',
+          completionObservationId: telemetry.observationId,
+          completedMonoMs: telemetry.captureMonoMs,
+        },
+        telemetry,
+      }
+    },
+    subscribeTelemetry(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    async requestRecovery(_ep, requestId, lockId) {
+      return { episodeId, requestId, lockId, approved: true, locked: false }
+    },
+    async preempt(req) {
+      return { ...req, cancelled: true }
+    },
+    async highResSnapshot() {
+      return { type: 'snapshot', observation: latest }
+    },
+    async evaluate() {
+      return { success: true, score: 1 }
+    },
+    async health() {
+      return { healthy: true, episodeId, activeArmId: activeArm, worldRevision }
+    },
+    close() {},
+  }
+
+  const tracedEvents: Array<Record<string, unknown>> = []
+  const { Trace } = await import('../src/observability/trace.ts')
+  const trace = new Trace(undefined, 'dual-arm-d15', (ev) => tracedEvents.push(ev))
+
+  const cerebellumModel: Model = {
+    async chat() { return { content: 'done\n' } },
+    async chatStream(messages, { onDelta }) {
+      const userMsgs = messages
+        .filter((m) => m.role === 'user')
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      const goalBrief = userMsgs[0] ?? ''
+      const latestSensor = userMsgs.at(-1) ?? ''
+      if (goalBrief.includes('G_L_HOLD')) {
+        if (latestSensor.includes('GRIP: state=HOLDING')) {
+          onDelta('Left arm holding verified.\ndone\n')
+        } else {
+          onDelta('Grasping with left arm.\ngrip hold firm\ndone\n')
+        }
+      } else if (goalBrief.includes('G_R_SHIFT')) {
+        if (latestSensor.includes('pos=(6, 12, 18)cm')) {
+          onDelta('Right arm shifted.\ndone\n')
+        } else {
+          onDelta('Moving right arm.\nmove_delta 2 0 0\ndone\n')
+        }
+      } else {
+        onDelta('Verified.\ndone\n')
+      }
+      return {}
+    },
+  }
+
+  const brainReplies = [
+    JSON.stringify({
+      diagnosis: 'Left arm grasps first, then right arm shifts independently.',
+      queue_op: 'REPLACE_ALL',
+      request_recovery: false,
+      goals: [
+        {
+          goalId: 'G_L_HOLD',
+          armId: 'left',
+          kind: 'GRASP',
+          objective: 'Grasp object with left arm.',
+          visualAnchor: 'blue cube',
+          constraints: { maxStepCm: 6, speedScale: 0.5, holdProfile: 'firm' },
+          successCriteria: 'Left arm holding.',
+          successChecks: [{ field: 'holdState', op: 'eq', value: 'HOLDING' }],
+          abortConditions: [],
+          timeoutMs: 10_000,
+        },
+        {
+          goalId: 'G_R_SHIFT',
+          armId: 'right',
+          kind: 'ALIGN',
+          objective: 'Shift right arm by +2 cm in X.',
+          visualAnchor: 'green cube',
+          constraints: { maxStepCm: 6, speedScale: 0.5 },
+          successCriteria: 'Right arm moved.',
+          abortConditions: [],
+          timeoutMs: 10_000,
+        },
+      ],
+    }),
+    response('TASK_DONE'),
+  ]
+
+  const agent = new RuaAgent({
+    env: dualEnv,
+    brainModel: scriptedBrain(brainReplies),
+    cerebellumModel,
+    trace,
+    timeoutMs: 5000,
+    coalesceMs: { P0: 0, P1: 10, P2: 10 },
+  })
+  const result = await agent.run('Coordinate both arms.', 'TwoRobotStackCube-v1')
+  assert.equal(
+    result.status,
+    'done',
+    `Unexpected result=${JSON.stringify(result)} events=${JSON.stringify(tracedEvents.map((e) => ({ ev: e.event, armId: e.armId, op: e.op, status: e.status, note: e.note, reason: e.reason, goalId: e.goalId })))}`,
+  )
+  // Left arm stayed HOLDING at its original pose while right arm moved +2 cm in X
+  assert.equal(armStates.left.holdState, 'HOLDING')
+  assert.equal(armStates.left.holdProfile, 'firm')
+  assert.deepEqual(armStates.left.pos, [-4, -12, 18])
+  assert.equal(armStates.right.holdState, 'OPEN')
+  assert.deepEqual(armStates.right.pos, [6, 12, 18])
+  // Observability: robot_sensor and robot_action events carry armId and worldRevision
+  const actionLogs = tracedEvents.filter((e) => e.event === 'robot_action')
+  assert.deepEqual(actionLogs.map((e) => e.armId), ['left', 'right'])
+  assert.deepEqual(actionLogs.map((e) => e.worldRevision), [1, 2])
+  const sensorLogs = tracedEvents.filter((e) => e.event === 'robot_sensor')
+  assert.ok(sensorLogs.some((e) => e.armId === 'left'))
+  assert.ok(sensorLogs.some((e) => e.armId === 'right'))
 })

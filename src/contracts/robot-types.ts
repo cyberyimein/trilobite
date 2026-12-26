@@ -26,6 +26,7 @@ export type SuccessCheck =
 
 export type Goal = {
   goalId: string
+  armId?: ArmId
   epoch: number
   kind: GoalKind
   objective: string
@@ -51,6 +52,7 @@ export type Goal = {
 export type RobotAction = {
   type: 'opcode'
   episodeId: string
+  armId?: ArmId
   epoch: number
   goalId: string
   batchId: string
@@ -172,6 +174,8 @@ export type SpatialMemoryEntry = {
   uncertaintyCm: number
   radiusCm?: number
   attached?: boolean
+  attachedArmId?: ArmId
+  holders?: ArmId[]
   axis3D?: Vec3
   normalBase?: Vec3
   endpointsCm?: [Vec3, Vec3]
@@ -386,6 +390,8 @@ export type SensorPacket = {
   motionState?: string | 'unknown'
   reflexLocked?: boolean | 'unknown'
   signals?: string[] | 'unknown'
+  activeArmId?: DualArmId
+  arms?: Partial<Record<DualArmId, ArmStateSnapshot>>
   [key: string]: unknown
 }
 
@@ -400,6 +406,9 @@ export type RawSummary = {
 
 export type TelemetryFrame = {
   episodeId: string
+  armId?: ArmId
+  worldRevision?: number
+  arms?: Partial<Record<DualArmId, ArmStateSnapshot>>
   epoch: number
   goalId: string
   observationId: number
@@ -417,6 +426,8 @@ export type TelemetryFrame = {
 
 export type ActionReceipt = {
   episodeId: string
+  armId?: ArmId
+  worldRevision?: number
   epoch: number
   goalId: string
   id: number
@@ -450,6 +461,7 @@ export type PreemptAck = PreemptRequest & { type?: 'preempt_ack'; cancelled: boo
 
 export type ReflexEvent = {
   episodeId: string
+  armId?: ArmId
   epoch: number
   goalId: string
   lockId?: string
@@ -461,6 +473,9 @@ export type ReflexEvent = {
 }
 
 export type GoalAck = {
+  armId?: ArmId
+  status?: 'FAILED' | 'STALE'
+  note?: string
   episodeId: string
   requestId?: string
   epoch: number
@@ -479,6 +494,8 @@ export type RecoveryAck = {
 }
 
 export type ResetResponse = {
+  arms?: DualArmId[]
+  armDescriptors?: Partial<Record<DualArmId, string>>
   episodeId: string
   task?: string
   clock?: Record<string, unknown>
@@ -522,4 +539,73 @@ export type EvaluateResult = {
   terminationReason?: string | null
   raw?: unknown
   [key: string]: unknown
+}
+
+export type ArmId = 'left' | 'right' | 'arm'
+
+export type DualArmId = 'left' | 'right'
+
+export type ArmIntent = {
+  state: string
+  actionId?: number | null
+}
+
+export type ArmStateSnapshot = {
+  armId: DualArmId
+  agentUid: string
+  tcpWorldCm: [number, number, number] | null
+  tcpBaseCm?: [number, number, number] | null
+  tcpRpyDeg?: [number, number, number] | null
+  gripWidthCm: number | null
+  grasped: boolean
+  holdState?: HoldState
+  holdProfile?: HoldProfile | 'unknown'
+  contactForceN?: number | null
+  minJointMarginDeg?: number | null
+  heldObjectId?: string | null
+  epoch?: number
+  goalId?: string | null
+  locked?: boolean
+  sensorValid?: boolean
+  includeBaseDepth?: boolean
+  mosaicJpegB64?: string
+  intent?: ArmIntent
+}
+
+export type SharedObjectSnapshot = {
+  posWorldCm: [number, number, number]
+  sizeCm?: number
+  holders: DualArmId[]
+  source?: string
+  observedAtStep?: number
+}
+
+export type WorldSnapshot = {
+  episodeId: string
+  worldRevision: number
+  physicsStep: number
+  controlStep: number
+  frame: 'WORLD'
+  worldLocked: boolean
+  worldLockReason?: string | null
+  brainTriViewJpegB64?: string
+  arms: Record<DualArmId, ArmStateSnapshot>
+  objects: Record<string, SharedObjectSnapshot>
+}
+
+export type DualArmGoal = Goal & {
+  episodeId?: string
+  armId: DualArmId
+  dependsOnGoalIds?: string[]
+}
+
+export type DualArmAction = RobotAction & {
+  armId: DualArmId
+}
+
+export type DualArmReceipt = ActionReceipt & {
+  armId: DualArmId
+  worldRevision: number
+  physicsStep: number
+  snapshot?: WorldSnapshot
 }

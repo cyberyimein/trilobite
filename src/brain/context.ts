@@ -40,9 +40,12 @@ export type BrainPrompts = Readonly<{
   jsonRepairTemplate: string
   exploreStepInstructions: string
   exploreReviewInstruction: string
+  dualArmSystemExtension: string
+  dualArmTaskBanner: string
 }>
 
 export type BrainEnvironment = {
+  arms?: readonly ('left' | 'right')[]
   episodeId?: string
   task?: string
   clock?: Record<string, unknown>
@@ -84,7 +87,13 @@ export function parseBrainPrompts(
   const templates = assertRecord(root.templates, `${filename}.templates`)
   assertExactKeys(
     templates,
-    ['jsonRepair', 'exploreStepInstructions', 'exploreReviewInstruction'],
+    [
+      'jsonRepair',
+      'exploreStepInstructions',
+      'exploreReviewInstruction',
+      'dualArmSystemExtension',
+      'dualArmTaskBanner',
+    ],
     `${filename}.templates`,
   )
   const jsonRepairTemplate = assertNonEmptyString(templates.jsonRepair, `${filename}.templates.jsonRepair`)
@@ -105,12 +114,22 @@ export function parseBrainPrompts(
     templates.exploreReviewInstruction,
     `${filename}.templates.exploreReviewInstruction`,
   )
+  const dualArmSystemExtension = assertNonEmptyString(
+    templates.dualArmSystemExtension,
+    `${filename}.templates.dualArmSystemExtension`,
+  )
+  const dualArmTaskBanner = assertNonEmptyString(
+    templates.dualArmTaskBanner,
+    `${filename}.templates.dualArmTaskBanner`,
+  )
 
   return deepFreeze({
     systemPrompt,
     jsonRepairTemplate,
     exploreStepInstructions,
     exploreReviewInstruction,
+    dualArmSystemExtension,
+    dualArmTaskBanner,
   })
 }
 
@@ -362,17 +381,25 @@ export class BrainContext {
     this.factsLedger = []
     this.committedGoalIds.clear()
     this.pendingTurns.clear()
+    const dualArm = environment.arms?.includes('left') && environment.arms.includes('right')
+    const systemPrompt = dualArm
+      ? this.prompts.systemPrompt + '\n' + this.prompts.dualArmSystemExtension
+      : this.prompts.systemPrompt
+    const effectiveTask = dualArm
+      ? `${task}\n${this.prompts.dualArmTaskBanner}`
+      : task
     this.messages = [
-      { role: 'system', content: this.prompts.systemPrompt },
+      { role: 'system', content: systemPrompt },
       {
         role: 'user',
         content:
           'Task: ' +
-          task +
+          effectiveTask +
           '\nFixed environment metadata: ' +
           JSON.stringify({
             episodeId: environment.episodeId,
             task: environment.task,
+            arms: environment.arms,
             clock: environment.clock ?? {},
             observationMode: environment.observationMode ?? 'sensors',
             physicsHz: environment.physicsHz,
