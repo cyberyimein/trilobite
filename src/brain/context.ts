@@ -302,9 +302,14 @@ async function imageUrl(value: unknown, fallbackWidth: number, fallbackHeight: n
 
 async function addSnapshotImages(parts: Array<TextPart | ImagePart>, snapshot: HighResSnapshot | undefined) {
   if (!snapshot) return
+  const snapArm =
+    snapshot.observation?.armId === 'left' || snapshot.observation?.armId === 'right'
+      ? snapshot.observation.armId
+      : undefined
+  const wristLabel = snapArm ? `${snapArm} wrist camera (active arm: ${snapArm})` : 'wrist camera'
   const views: Array<[string, unknown, number, number]> = [
     ['base camera', snapshot.baseRgb, 640, 480],
-    ['wrist camera', snapshot.wristRgb, 512, 512],
+    [wristLabel, snapshot.wristRgb, 512, 512],
     ['side camera', snapshot.sideRgb, 640, 480],
   ]
   if (!views.some(([, image]) => image !== undefined) && snapshot.mosaicJpegB64) {
@@ -432,6 +437,7 @@ export class BrainContext {
           frame.observationId +
           ': ' +
           JSON.stringify({
+            ...(frame.armId ? { armId: frame.armId } : {}),
             captureMonoMs: frame.captureMonoMs,
             sensor: compactKeyframeSensor(frame.sensor),
             rawSummary: frame.rawSummary,

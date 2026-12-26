@@ -325,6 +325,39 @@ def mosaic_jpeg_b64(
                 draw.line((cx + 16, cy - 6, cx + 16, cy + 6), fill=(0, 220, 120), width=1)
                 draw.line((cx + 16, cy - 6, cx + 13, cy - 6), fill=(0, 220, 120), width=1)
                 draw.line((cx + 16, cy + 6, cx + 13, cy + 6), fill=(0, 220, 120), width=1)
+            elif show_hud and isinstance(sensor, dict) and sensor.get("activeArmId") in ("left", "right"):
+                # Dual-arm BASE view: project compact L/R markers at each arm's live TCP
+                arms_map = sensor.get("arms")
+                calibrations = raw_observation.get("calibrations") if isinstance(raw_observation, dict) else None
+                base_cal = calibrations.get("base") if isinstance(calibrations, dict) else None
+                proj_fn = getattr(base_cal, "project_base_point", None)
+                if isinstance(arms_map, dict) and callable(proj_fn):
+                    draw = ImageDraw.Draw(image)
+                    cal_w = float(getattr(base_cal, "width", tile_w) or tile_w)
+                    cal_h = float(getattr(base_cal, "height", tile_h) or tile_h)
+                    sx = tile_w / max(1.0, cal_w)
+                    sy = tile_h / max(1.0, cal_h)
+                    active_arm = str(sensor.get("activeArmId"))
+                    arm_colors = {"left": (80, 220, 255), "right": (255, 190, 70)}
+                    for aid, tag in (("left", "L"), ("right", "R")):
+                        st = arms_map.get(aid)
+                        tcp = st.get("tcpWorldCm") if isinstance(st, dict) else None
+                        if not isinstance(tcp, (list, tuple)) or len(tcp) < 3:
+                            continue
+                        try:
+                            pu, pv = proj_fn((float(tcp[0]), float(tcp[1]), float(tcp[2])))
+                            ix, iy = int(round(pu * sx)), int(round(pv * sy))
+                        except (TypeError, ValueError):
+                            continue
+                        if not (0 <= ix < tile_w and 0 <= iy < tile_h):
+                            continue
+                        color = arm_colors[aid]
+                        r = 7 if aid == active_arm else 5
+                        draw.ellipse((ix - r, iy - r, ix + r, iy + r), outline=color, width=2 if aid == active_arm else 1)
+                        lx = min(tile_w - 14, max(2, ix + r + 2))
+                        ly = min(tile_h - 14, max(2, iy - 6))
+                        draw.rectangle((lx - 1, ly - 1, lx + 9, ly + 10), fill=(12, 16, 20))
+                        draw.text((lx + 1, ly), tag, fill=color)
             images.append(image)
             view_extrinsics.append(view_ext)
         if images:
@@ -349,15 +382,22 @@ def mosaic_jpeg_b64(
                 clr_str = f"{clr:.1f}" if isinstance(clr, (int, float)) else "?"
                 grip = str(sensor.get("holdState") or "?")
                 max_px = tile_w - 1
+                active_arm = sensor.get("activeArmId")
+                dual_arm_hud = active_arm in ("left", "right")
+                arm_label = str(active_arm).upper() if dual_arm_hud else ""
+                wrist_title_color = (80, 220, 255) if active_arm == "left" else ((255, 190, 70) if active_arm == "right" else (235, 245, 255))
+                wrist_prefix = f"{arm_label} WRIST" if dual_arm_hud else "WRIST"
                 hud.line((0, tile_h, canvas.width, tile_h), fill=(70, 82, 96), width=1)
-                hud.text((6, tile_h + 6), f"WRIST | Z:{z_str}cm CLR:{clr_str}cm", fill=(235, 245, 255))
+                hud.text((6, tile_h + 6), f"{wrist_prefix} | Z:{z_str}cm CLR:{clr_str}cm", fill=wrist_title_color)
                 hud.text((6, tile_h + 24), f"GRIP:{grip}  (u,v in 0..{max_px})", fill=(190, 210, 230))
                 if view_extrinsics and view_extrinsics[0] is not None:
                     draw_base_axes_hud(hud, view_extrinsics[0], (tile_w - 26, tile_h + hud_h // 2), axis_len=13)
                 if len(images) >= 2:
                     hud.line((tile_w, tile_h, tile_w, tile_h + hud_h), fill=(70, 82, 96), width=1)
-                    hud.text((tile_w + 6, tile_h + 6), f"BASE | (u,v in 0..{max_px})", fill=(235, 245, 255))
-                    hud.text((tile_w + 6, tile_h + 24), "Base axes: +X:R +Y:G +Z:B", fill=(190, 210, 230))
+                    base_title = f"BASE | ACTIVE:{arm_label} (L/R)" if dual_arm_hud else f"BASE | (u,v in 0..{max_px})"
+                    base_sub = f"WORLD +X:R +Y:G +Z:B (0..{max_px})" if dual_arm_hud else "Base axes: +X:R +Y:G +Z:B"
+                    hud.text((tile_w + 6, tile_h + 6), base_title, fill=(235, 245, 255))
+                    hud.text((tile_w + 6, tile_h + 24), base_sub, fill=(190, 210, 230))
                     if len(view_extrinsics) >= 2 and view_extrinsics[1] is not None:
                         draw_base_axes_hud(hud, view_extrinsics[1], (tile_w * 2 - 26, tile_h + hud_h // 2), axis_len=13)
                 if height_tile is not None:

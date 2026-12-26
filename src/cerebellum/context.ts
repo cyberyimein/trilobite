@@ -134,6 +134,7 @@ export class CerebellumContext {
     const brief = {
       ActiveGoal: {
         goalId: goal.goalId,
+        ...(goal.armId === 'left' || goal.armId === 'right' ? { armId: goal.armId } : {}),
         epoch: goal.epoch,
         kind: goal.kind,
         objective: goal.objective,

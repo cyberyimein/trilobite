@@ -144,7 +144,7 @@ export class RuaAgent {
       this.finish = resolve
     })
     const timeoutMs = this.options.timeoutMs ?? config.timeout
-    const timeout = setTimeout(() => { void this.fail('run_timeout') }, timeoutMs)
+    let timeout = setTimeout(() => { void this.fail('run_timeout') }, timeoutMs)
     const onAbort = () => { void this.fail('run_aborted') }
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) onAbort()
@@ -173,6 +173,10 @@ export class RuaAgent {
       const resetArms = Array.isArray(reset.arms) ? reset.arms : []
       this.isDualArm = resetArms.includes('left') && resetArms.includes('right')
       if (this.isDualArm) {
+        if (this.options.timeoutMs === undefined) {
+          clearTimeout(timeout)
+          timeout = setTimeout(() => { void this.fail('run_timeout') }, Math.round(timeoutMs * 2))
+        }
         this.cerebellumByArm = {
           left: new Cerebellum(this.options.cerebellumModel, { opcodeOnly: this.options.opcodeOnly, bodyConfig: this.bodyConfig }),
           right: new Cerebellum(this.options.cerebellumModel, { opcodeOnly: this.options.opcodeOnly, bodyConfig: this.bodyConfig }),
@@ -1303,7 +1307,8 @@ export class RuaAgent {
       this.detector?.setActiveGoal(undefined)
       return
     }
-    const effectiveTimeoutMs = Math.max(goal.timeoutMs, this.options.minGoalTimeoutMs ?? 0)
+    const defaultMinGoalTimeoutMs = this.isDualArm ? 45_000 : 0
+    const effectiveTimeoutMs = Math.max(goal.timeoutMs, this.options.minGoalTimeoutMs ?? defaultMinGoalTimeoutMs)
     this.detector?.setActiveGoal({ ...goal, timeoutMs: effectiveTimeoutMs })
     this.goalTimer = setTimeout(() => {
       this.detector?.checkGoalTimeout(performance.now())

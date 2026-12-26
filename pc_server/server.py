@@ -41,7 +41,13 @@ from .config.perception import (
     BASE_HEIGHT_MIN_CM,
     MIN_VALID_DEPTH_CM,
 )
-from .config.timing import DEFAULT_FAST_FPS, MANISKILL_WATCHDOG_TIMEOUT_MS, WS_IDLE_TIMEOUT_S
+from .config.timing import (
+    DEFAULT_FAST_FPS,
+    DUAL_ARM_DEFAULT_MAX_CONTROL_STEPS,
+    DUAL_ARM_MANISKILL_WATCHDOG_TIMEOUT_MS,
+    MANISKILL_WATCHDOG_TIMEOUT_MS,
+    WS_IDLE_TIMEOUT_S,
+)
 from .reflex.contact import estimate_contact
 from .backend.maniskill import ManiSkillBackend, MockSimBackend
 from .backend.clock import SimulationClock
@@ -430,10 +436,18 @@ def _create_service(
         "robot_uids": resolved_robot_uids,
     }
     backend_options = {key: value for key, value in backend_options.items() if value}
+    is_dual_task = task.startswith("TwoRobot")
     if max_control_steps is not None:
         backend_options["max_episode_steps"] = int(max_control_steps)
+    elif is_dual_task:
+        backend_options["max_episode_steps"] = DUAL_ARM_DEFAULT_MAX_CONTROL_STEPS
     executor = ActionExecutor(ManiSkillBackend(task=task, observation_mode=observation_mode, **backend_options))
-    executor.reflex.watchdog_timeout_ms = MANISKILL_WATCHDOG_TIMEOUT_MS
+    watchdog_ms = (
+        DUAL_ARM_MANISKILL_WATCHDOG_TIMEOUT_MS
+        if (is_dual_task or getattr(executor.backend, "is_dual_arm", False) is True)
+        else MANISKILL_WATCHDOG_TIMEOUT_MS
+    )
+    executor.set_watchdog_timeout_ms(watchdog_ms)
     return executor
 
 

@@ -17,9 +17,9 @@
 
 首个交付只做轮流堆叠。两臂均有独立控制状态；一臂运动时，另一臂仍要稳住姿态、维持夹持、报告接触。先用固定指令检查执行链，再用模型做开放实验。固定脚本只在测试使用，不写入策略提示词。
 
-`TwoRobotStackCube-v1` 实验可用以下用户指令：
+`TwoRobotStackCube-v1` 实验可用以下用户指令（注：官方 `_initialize_episode()` 将目标圆区设在 `y = -10 cm`、偏向左臂一侧，右臂垂直俯抓最远约到中线 `y ≈ 0 cm`，因此不强制要求右臂直接放入圆区，允许大脑自主规划桌面中转/交接）：
 
-> Use the right arm to pick up the green cube and place it at a reachable point inside the circular target region, with the cube's center inside the circle. Any such point is valid, including a point near the edge closest to the right arm. Release the green cube, then use the left arm to stack the blue cube on it and release it.
+> Stack the blue cube on top of the green cube inside the circular target region, and release both cubes. Coordinate the two arms as needed—each arm has limited reach, so you may transfer or stage a cube on the table near the midline between the arms if one arm cannot directly reach the target region.
 
 ## 2. 一个大脑、两个小脑、一份共享记忆
 

@@ -227,7 +227,7 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>, requi
   const objective = nonEmptyString(value.objective, 'objective')
   const visualAnchor = nonEmptyString(value.visualAnchor, 'visualAnchor')
   const successCriteria = nonEmptyString(value.successCriteria, 'successCriteria')
-  const timeoutMs = boundedNumber(value.timeoutMs, 'timeoutMs', 250, 120_000)
+  const timeoutMs = boundedNumber(value.timeoutMs, 'timeoutMs', 250, 180_000)
   if (!Number.isSafeInteger(timeoutMs)) throw new Error('Invalid Brain response: timeoutMs must be an integer.')
   const abortConditions = stringArray(value.abortConditions, 'abortConditions', 12, 500)
   const relevantFacts = value.relevantFacts === undefined ? undefined : stringArray(value.relevantFacts, 'relevantFacts', 2, 500)

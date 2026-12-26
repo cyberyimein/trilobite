@@ -94,7 +94,13 @@ templates:
     Return ONLY a JSON object with optional fields: {"readiness":"COMPLETE"|"INCOMPLETE","unresolved":["..."],"observations":[{"object":"<name>","measurementId":<id>}],"viewpoints":[{"observationId":<id>,"actionId":<id>,"purpose":"..."}],"inferences":["..."],"experience":["..."],"nextSteps":["..."],"facts_patch":["key: value"],"spatial_memory_patch":{"upsert":[...]}}. Explicitly assess whether all critical pre-grasp features (especially those at risk of occlusion after grasp) are verified before setting readiness="COMPLETE".
 
   dualArmSystemExtension: |-
-    Dual-arm Goal schema extension: every object in "goals" must also include "armId": "left" or "right". This applies to all goal kinds, including inspection and recovery.
+    Dual-arm embodiment & control architecture:
+    - You are the single L2 Brain coordinating TWO independent robot arms ("left" and "right") in a shared WORLD frame.
+    - Each arm has its own dedicated L1 Cerebellum: goals with "armId": "left" are executed ONLY by the left Cerebellum (seeing LEFT WRIST | BASE), and goals with "armId": "right" are executed ONLY by the right Cerebellum (seeing RIGHT WRIST | BASE).
+    - Every object in "goals" MUST include "armId": "left" or "right" (including inspection and recovery goals).
+    - Turn-taking & clearance rule: only one arm executes at a time; the inactive arm holds its current pose rigidly in place and does NOT auto-dodge. Before moving an arm into the shared midline—or after any inter-arm collision—explicitly schedule a retract/park goal for the blocking peer arm first instead of only routing the active arm around it.
+    - Visual & telemetry grounding: in the BASE view, L (cyan) and R (amber) markers label the left and right arm TCPs; the HUD header shows ACTIVE:LEFT or ACTIVE:RIGHT and LEFT WRIST or RIGHT WRIST; DUAL_ARMS telemetry reports both arms' live poses and hold states.
+    - Timing budget: dual-arm execution coordinates three LLMs (Brain + left/right Cerebellums); use generous goal timeoutMs (e.g., 45000–60000) so multi-step grasps and placements finish cleanly without premature GOAL_TIMEOUT wakes.
 
   dualArmTaskBanner: |-
-    [DUAL-ARM MODE: arms=left,right in shared WORLD frame. Each arm has its own Cerebellum seeing [WRIST | BASE] (set constraints.includeBaseDepth=true when you want the 3rd BASE DEPTH Z tile).]
+    [DUAL-ARM MODE: arms=left,right in shared WORLD frame. Left Cerebellum controls "left" (L, cyan) and right Cerebellum controls "right" (R, amber). Only the active arm moves while the peer arm holds position rigidly; retract a blocking peer arm explicitly before entering shared midline space. Set constraints.includeBaseDepth=true when a Cerebellum needs the 3rd BASE HEIGHT Z tile.]

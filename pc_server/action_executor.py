@@ -25,6 +25,7 @@ from .config.safety import (
     TABLE_CLEARANCE_FLOOR_CM,
 )
 from .config.timing import (
+    DUAL_ARM_PAUSED_MIN_VALIDITY_MS,
     MAX_PHYSICS_STEP_AGE,
     MAX_VALID_FOR_MS_BY_OP,
     PAUSED_MIN_VALIDITY_MS,
@@ -91,6 +92,7 @@ class ActionExecutor:
         self.active_arm_id: str = str(getattr(self.backend, "active_arm_id", "arm"))
         self._world_lock_seq: int = 0
         self._lock_registry: dict[str, dict[str, Any]] = {}
+        self._watchdog_timeout_ms: float | None = None
         self._arms: dict[str, ArmRuntime] = {}
         self._ensure_arms()
         self.world_revision: int = 0
@@ -152,6 +154,8 @@ class ActionExecutor:
         reflex_engine.set_clock(self.backend.clock.capture_mono_ms)
         reflex_engine.set_lock_id_allocator(lambda aid=arm_id: self._allocate_world_lock_id(aid))
         reflex_engine.set_event_metadata_provider(lambda aid=arm_id: self._event_metadata_for_arm(aid))
+        if self._watchdog_timeout_ms is not None:
+            reflex_engine.watchdog_timeout_ms = float(self._watchdog_timeout_ms)
         if use_injected and self._injected_motion is not None:
             motion_ctrl = self._injected_motion
         else:
@@ -630,10 +634,20 @@ class ActionExecutor:
         for arm in self._arms.values():
             arm.reflex.set_force_calibration_verified(bool(verified))
 
+    def set_watchdog_timeout_ms(self, timeout_ms: float) -> None:
+        self._watchdog_timeout_ms = float(timeout_ms)
+        for arm in self._arms.values():
+            arm.reflex.watchdog_timeout_ms = float(timeout_ms)
+
     def _max_validity_for_op(self, op: str) -> float:
         base = self.max_valid_for_ms_by_op.get(str(op), 2000.0)
         if self.backend.clock.mode == "paused":
-            return max(base, PAUSED_MIN_VALIDITY_MS)
+            paused_floor = (
+                DUAL_ARM_PAUSED_MIN_VALIDITY_MS
+                if getattr(self.backend, "is_dual_arm", False) is True
+                else PAUSED_MIN_VALIDITY_MS
+            )
+            return max(base, paused_floor)
         return base
 
     def _receipt(self, command: dict[str, Any], status: str, note: str | None = None, **fields: Any) -> dict[str, Any]:

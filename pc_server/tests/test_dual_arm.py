@@ -874,6 +874,33 @@ class DualArmBackboneTests(unittest.TestCase):
         self.assertEqual(list(ex._arms.keys()), ["arm"])
         self.assertFalse(ex._is_world_locked())
 
+    def test_dual_arm_hud_renders_arm_specific_headers_and_lr_markers(self) -> None:
+        from pc_server.body.display import mosaic_jpeg_b64
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+
+        backend = MockSimBackend(clock=SimulationClock(mode="paused", max_control_steps=400))
+        backend.enable_dual_arm()
+        ex = ActionExecutor(backend)
+        ep = ex.reset("hud-dual")["episodeId"]
+        ex.heartbeat()
+
+        rgb_blank = np.zeros((64, 64, 3), dtype=np.uint8)
+        ex.sync_goal("req-l1", ep, 1, 1, "G_L1", {"maxStepCm": 8.0}, arm_id="left")
+        obs_l = ex.capture_observation()
+        obs_l["cameraViews"] = {"hand_camera": {"rgb": rgb_blank}, "base_camera": {"rgb": rgb_blank}}
+        b64_l = mosaic_jpeg_b64(obs_l, sensor=obs_l["sensor"], raw_observation=obs_l, show_hud=True)
+
+        ex.sync_goal("req-r1", ep, 2, 2, "G_R1", {"maxStepCm": 8.0}, arm_id="right")
+        obs_r = ex.capture_observation()
+        obs_r["cameraViews"] = {"hand_camera": {"rgb": rgb_blank}, "base_camera": {"rgb": rgb_blank}}
+        b64_r = mosaic_jpeg_b64(obs_r, sensor=obs_r["sensor"], raw_observation=obs_r, show_hud=True)
+
+        # Left and right dual-arm HUD mosaics must differ (LEFT WRIST cyan vs RIGHT WRIST amber + active L/R ring)
+        self.assertNotEqual(b64_l, b64_r)
+
 
 if __name__ == "__main__":
     unittest.main()
