@@ -114,4 +114,4 @@ For resumable multi-task evaluation over SSH, see [scripts/run-maniskill3-bench.
 
 ## License
 
-MIT Non-Commercial (MIT-NC) — see [LICENSE](LICENSE).
+MITNC-1.1 (`LicenseRef-MITNC-1.1`, MIT + No Claude / No Capture) — see [LICENSE](LICENSE).
