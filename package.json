@@ -2,7 +2,7 @@
   "name": "trilobite",
   "version": "0.1.0",
   "description": "Tri-tier Limb Orchestration & Bodied Interaction Engine (Brain / Cerebellum / Hardware Reflex)",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "engines": {
     "node": ">=22"
