@@ -19,6 +19,7 @@ const opcodeNames = new Set([
   'rotate',
   'orient',
   'descend',
+  'insert',
   'grip',
   'home',
 ])
@@ -32,19 +33,19 @@ function bounded(value: number | undefined, min: number, max: number) {
   return value !== undefined && value >= min && value <= max
 }
 function commandIn(text: string) {
-  return /\b(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
+  return /\b(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|insert|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
     text,
   )
 }
 function isAmbiguousObservation(text: string) {
   return (
-    /\b(?:do\s+not|don['’]t|never)\s+(?:(?:execute|run|call|issue|send|use)\s+)?(?:the\s+)?(?:opcode\s+)?(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
+    /\b(?:do\s+not|don['’]t|never)\s+(?:(?:execute|run|call|issue|send|use)\s+)?(?:the\s+)?(?:opcode\s+)?(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|insert|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
       text,
     ) ||
-    /\b(?:example|for example|e\.g\.)\s*[:\-]?\s*(?:the\s+)?(?:opcode\s+)?(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
+    /\b(?:example|for example|e\.g\.)\s*[:\-]?\s*(?:the\s+)?(?:opcode\s+)?(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|insert|home|wait|done|alert|grip\s+(?:hold|release|set))\b/i.test(
       text,
     ) ||
-    /["'`][^\n]*\b(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|home|wait|done|alert|grip\s+(?:hold|release|set))\b[^\n]*["'`]/i.test(
+    /["'`][^\n]*\b(?:align_pixel|measure_pixel|move_delta|move_ee|move_to|rotate|orient|descend|insert|home|wait|done|alert|grip\s+(?:hold|release|set))\b[^\n]*["'`]/i.test(
       text,
     )
   )
@@ -105,6 +106,15 @@ function parseAction(line: string): RobotOpcode | undefined {
       (a.length === 1 || (touch !== undefined && touch > 0 && touch <= 20))
     )
       return { op: name, args: a.length === 1 ? [dz] : [dz, touch!] }
+  }
+  if (name === 'insert' && (a.length === 3 || a.length === 4)) {
+    const values = nums()
+    if (values.slice(0, 3).every((v) => bounded(v, -12, 12))) {
+      const dist = Math.hypot(values[0]!, values[1]!, values[2]!)
+      if (dist >= 0.5 && dist <= 12 && (values.length === 3 || bounded(values[3], 0.2, 2.0))) {
+        return { op: name, args: values as number[] }
+      }
+    }
   }
   if (name === 'grip' && a[0] === 'hold' && (a.length === 1 || a.length === 2)) {
     if (a.length === 1 || ['fragile', 'normal', 'firm'].includes(a[1])) return { op: name, args: a }

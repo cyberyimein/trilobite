@@ -1056,7 +1056,7 @@ export class MockRobotEnv implements RobotEnv {
         verticalGapCm: Number((position[2] - surfaceZ).toFixed(2)),
         confidence: 'high',
       }
-    } else if (action.op === 'move_delta' || action.op === 'move_ee') {
+    } else if (action.op === 'move_delta' || action.op === 'move_ee' || action.op === 'insert') {
       const position = this.position()
       position[0] += Number(first)
       position[1] += Number(second)

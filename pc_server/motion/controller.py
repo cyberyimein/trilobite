@@ -369,6 +369,7 @@ class MotionController:
             completion_on_seal: Any = None,
             waypoint=None,
             orientation=None,
+            estop_force_n: float | None = None,
         ) -> tuple[float, float, float]:
             if cancel_event is not None and cancel_event.is_set():
                 reflex.cancel_arm_trajectory()
@@ -439,7 +440,8 @@ class MotionController:
                 feedback["remainingDeg"] = [angle_diff(v,u) for v,u in zip(feedback["requestedRpyDeltaDeg"], feedback["actualRpyDeltaDeg"])]
             force_value = getattr(backend, "contact_force_n", 0.0)
             force = 0.0 if force_value is None else float(force_value)
-            if force >= reflex.force_stop_n:
+            effective_estop_n = reflex.force_stop_n if estop_force_n is None else float(estop_force_n)
+            if force >= effective_estop_n:
                 residual_displacement = tuple(
                     actual_position[axis] - previous_position[axis] for axis in range(3)
                 )
@@ -530,6 +532,226 @@ class MotionController:
                         "_readOnly": True,
                     }
                 raise
+
+        if operation == "insert":
+            if len(args) not in (3, 4):
+                raise MotionError("invalid_arguments")
+            nums = validate_numbers(args)
+            dx, dy, dz = float(nums[0]), float(nums[1]), float(nums[2])
+            if not all(-12.0 <= v <= 12.0 for v in (dx, dy, dz)):
+                raise MotionError("invalid_arguments")
+            target_depth = math.hypot(dx, dy, dz)
+            if not (0.5 <= target_depth <= 12.0):
+                raise MotionError("invalid_arguments")
+            search_radius = float(nums[3]) if len(nums) == 4 else 1.0
+            if not (0.2 <= search_radius <= 2.0):
+                raise MotionError("invalid_arguments")
+
+            u = (dx / target_depth, dy / target_depth, dz / target_depth)
+            ref = (0.0, 0.0, 1.0) if abs(u[2]) < 0.9 else (1.0, 0.0, 0.0)
+            v1_raw = (
+                u[1] * ref[2] - u[2] * ref[1],
+                u[2] * ref[0] - u[0] * ref[2],
+                u[0] * ref[1] - u[1] * ref[0],
+            )
+            v1_norm = math.hypot(*v1_raw)
+            v1 = tuple(c / v1_norm for c in v1_raw)
+            v2 = (
+                u[1] * v1[2] - u[2] * v1[1],
+                u[2] * v1[0] - u[0] * v1[2],
+                u[0] * v1[1] - u[1] * v1[0],
+            )
+
+            origin = current
+            probe_touch_n = max(1.8, min(float(reflex.touch_stop_n), 3.5))
+            insert_estop_n = max(float(reflex.force_stop_n) * 3.0, 45.0)
+            probe_step_cm = 0.10
+            reposition_step_cm = 0.25
+            backoff_cm = 0.35
+            penetration_thresh_cm = 0.35
+            max_insert_steps = 240
+            steps_used = 0
+            spiral_probes = 0
+            hole_found = False
+            center_o1, center_o2 = 0.0, 0.0
+            feedback["requestedDeltaCm"] = [dx, dy, dz]
+            feedback["boundedDeltaCm"] = [dx, dy, dz]
+            feedback["targetDepthCm"] = round(target_depth, 2)
+            feedback["searchRadiusCm"] = round(search_radius, 2)
+
+            def dot3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+                return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+            def cur_pos() -> tuple[float, float, float]:
+                return tuple(float(c) for c in backend.ee_pos_cm)
+
+            def axial_progress(pos: tuple[float, float, float] | None = None) -> float:
+                p = cur_pos() if pos is None else pos
+                return dot3((p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]), u)
+
+            def world_pt(ax: float, o1: float, o2: float) -> tuple[float, float, float]:
+                return tuple(
+                    origin[i] + ax * u[i] + o1 * v1[i] + o2 * v2[i]
+                    for i in range(3)
+                )
+
+            def contact_detected() -> bool:
+                f = getattr(backend, "contact_force_n", None)
+                if f is None:
+                    return False
+                fv = float(f)
+                if fv >= probe_touch_n * 1.5:
+                    return True
+                return opposing_contact_force_n(u, fv, getattr(backend, "contact_force_vector_n", None)) >= probe_touch_n
+
+            def step_to_point(
+                dest: tuple[float, float, float],
+                *,
+                stop_on_contact: bool = False,
+                max_substeps: int = 8,
+            ) -> tuple[bool, bool]:
+                """Returns (reached_or_progressed, hit_contact)."""
+                nonlocal steps_used
+                stall_streak = 0
+                cur_step_cm = probe_step_cm if stop_on_contact else reposition_step_cm
+                for _ in range(max_substeps):
+                    if steps_used >= max_insert_steps or backend.clock.sealed:
+                        return (False, False)
+                    p = cur_pos()
+                    rem_vec = (dest[0] - p[0], dest[1] - p[1], dest[2] - p[2])
+                    rem = math.hypot(*rem_vec)
+                    if rem <= 0.08:
+                        return (True, False)
+                    if stop_on_contact and contact_detected():
+                        return (False, True)
+                    frac = min(1.0, cur_step_cm / rem)
+                    nxt = (p[0] + rem_vec[0] * frac, p[1] + rem_vec[1] * frac, p[2] + rem_vec[2] * frac)
+                    clamped, _ = reflex.guard_workspace(nxt)
+                    ctrl = reflex.compose_control(
+                        {
+                            "armTargetCm": clamped,
+                            "rpyDeg": start_rpy,
+                            "speedScale": min(motion_speed, 0.2),
+                            "gentleTouch": True,
+                        }
+                    )
+                    before_ax = axial_progress(p)
+                    run_step(
+                        lambda c=clamped, ct=ctrl: backend.move_tcp(c, ct),
+                        waypoint=clamped,
+                        orientation=start_rpy,
+                        estop_force_n=insert_estop_n,
+                    )
+                    steps_used += 1
+                    update_hold_state()
+                    if stop_on_contact:
+                        if contact_detected():
+                            return (False, True)
+                        cmd_ax = dot3((clamped[0] - p[0], clamped[1] - p[1], clamped[2] - p[2]), u)
+                        act_ax = axial_progress() - before_ax
+                        if cmd_ax >= 0.06 and act_ax < 0.025:
+                            stall_streak += 1
+                            if stall_streak >= 2:
+                                return (False, True)
+                        else:
+                            stall_streak = 0
+                return (math.dist(cur_pos(), dest) <= 0.20, False)
+
+            def build_spiral(radius_cm: float, pitch_cm: float = 0.22, arc_cm: float = 0.22) -> list[tuple[float, float]]:
+                pts: list[tuple[float, float]] = []
+                b = pitch_cm / (2.0 * math.pi)
+                r = 0.18
+                theta = 0.0
+                while r <= radius_cm + 1e-6 and len(pts) < 40:
+                    pts.append((r * math.cos(theta), r * math.sin(theta)))
+                    dtheta = arc_cm / max(r, 0.18)
+                    theta += dtheta
+                    r = 0.18 + b * theta
+                return pts
+
+            def advance_axial() -> bool:
+                """Advance straight along u at current (center_o1, center_o2). Returns True if seated."""
+                nonlocal steps_used
+                while steps_used < max_insert_steps and not backend.clock.sealed:
+                    prog = axial_progress()
+                    if prog >= target_depth - 0.30:
+                        return True
+                    nxt_ax = min(target_depth, prog + probe_step_cm)
+                    dest = world_pt(nxt_ax, center_o1, center_o2)
+                    _, hit = step_to_point(dest, stop_on_contact=True, max_substeps=2)
+                    if hit:
+                        return axial_progress() >= target_depth - 0.30
+                return axial_progress() >= target_depth - 0.30
+
+            seated = advance_axial()
+            for search_round in range(2):
+                if seated or steps_used >= max_insert_steps or backend.clock.sealed:
+                    break
+                contact_ax = axial_progress()
+                round_radius = search_radius if search_round == 0 else min(0.35, search_radius)
+                found_this_round = False
+                for o1, o2 in build_spiral(round_radius):
+                    if steps_used >= max_insert_steps or backend.clock.sealed:
+                        break
+                    spiral_probes += 1
+                    try:
+                        # 1. Back off slightly along -u to release faceplate friction
+                        cur_p = cur_pos()
+                        cur_rel = (cur_p[0] - origin[0], cur_p[1] - origin[1], cur_p[2] - origin[2])
+                        cur_o1 = dot3(cur_rel, v1)
+                        cur_o2 = dot3(cur_rel, v2)
+                        step_to_point(world_pt(max(-0.5, contact_ax - backoff_cm), cur_o1, cur_o2), stop_on_contact=False, max_substeps=3)
+                        # 2. Shift laterally to candidate spiral point
+                        cand_o1 = center_o1 + o1
+                        cand_o2 = center_o2 + o2
+                        step_to_point(world_pt(max(-0.5, contact_ax - backoff_cm), cand_o1, cand_o2), stop_on_contact=False, max_substeps=4)
+                        # 3. Probe forward past contact plane in 1 mm micro-steps
+                        probe_target_ax = min(target_depth, contact_ax + 0.60)
+                        step_to_point(world_pt(probe_target_ax, cand_o1, cand_o2), stop_on_contact=True, max_substeps=10)
+                    except MotionError as err:
+                        if str(err) in {"IK_UNREACHABLE", "JOINT_LIMIT", "WORKSPACE_REJECTED"}:
+                            continue
+                        raise
+                    new_ax = axial_progress()
+                    if new_ax >= contact_ax + penetration_thresh_cm:
+                        hole_found = True
+                        found_this_round = True
+                        p_now = cur_pos()
+                        rel_now = (p_now[0] - origin[0], p_now[1] - origin[1], p_now[2] - origin[2])
+                        center_o1 = dot3(rel_now, v1)
+                        center_o2 = dot3(rel_now, v2)
+                        seated = advance_axial()
+                        break
+                if not found_this_round:
+                    break
+
+            final_depth = axial_progress()
+            if not seated and steps_used < max_insert_steps and not backend.clock.sealed:
+                # Leave arm cleanly backed off from faceplate (no jam, no reflex lock)
+                try:
+                    p_now = cur_pos()
+                    rel_now = (p_now[0] - origin[0], p_now[1] - origin[1], p_now[2] - origin[2])
+                    step_to_point(
+                        world_pt(max(-0.5, final_depth - backoff_cm), dot3(rel_now, v1), dot3(rel_now, v2)),
+                        stop_on_contact=False,
+                        max_substeps=2,
+                    )
+                except MotionError:
+                    pass
+            maintain_grip_after_motion()
+            feedback["insertedDepthCm"] = round(final_depth, 2)
+            feedback["holeFound"] = bool(hole_found or seated)
+            feedback["spiralProbes"] = int(spiral_probes)
+            feedback["foundOffsetCm"] = [round(center_o1, 2), round(center_o2, 2)]
+            feedback["note"] = "COMPLETED" if seated else "CONTACT_STOP"
+            return {
+                "note": "COMPLETED" if seated else "CONTACT_STOP",
+                "deltaCm": measured_delta(),
+                "insertedDepthCm": round(final_depth, 2),
+                "targetDepthCm": round(target_depth, 2),
+                "holeFound": bool(hole_found or seated),
+                "spiralProbes": int(spiral_probes),
+            }
 
         measurement_payload: dict[str, Any] | None = None
         if operation == "align_pixel":

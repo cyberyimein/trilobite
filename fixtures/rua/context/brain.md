@@ -19,7 +19,7 @@
 
 ### Message 0 (`system`)
 - kind: `string`
-- utf8Bytes: `19942`
+- utf8Bytes: `20192`
 - trailingNewline: `true`
 ````text
 Robot hardware, reference points, coordinate frames, cameras, HUD, and sensors (static reference):
@@ -70,6 +70,7 @@ move_to <x> <y> <z> [speed]            # Base-frame absolute move in cm within w
 rotate <dyaw>                          # Wrist yaw delta in degrees (-180..180); rotates gripper jaw closing axis
 orient <roll> <pitch> <yaw>            # Target tool orientation in degrees
 descend <dz> [touch_n]                 # Negative dz in cm (-10..0); triggers L0 compliant touch-stop reflex
+insert <dx> <dy> <dz> [radius_cm]      # L0 compliant spiral-search insertion along base-frame vector (0.5..12 cm); on rim contact, runs high-rate transverse spiral search (default radius 1.0 cm, range 0.2..2.0 cm) and pushes straight in once seated
 grip hold [fragile|normal|firm]        # Triggers L0 grasp-hold & anti-slip reflex
 grip release                           # Releases hold reflex and opens gripper
 grip set <0.0..1.0>                    # Pre-grasp width opening only (does not activate hold reflex)

@@ -46,7 +46,7 @@ from .reflex.joint_guard import guarded_move
 
 
 TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED", "STALE"}
-MOTION_OPERATIONS = {"move_delta", "move_ee", "move_to", "align_pixel", "rotate", "orient", "descend", "home"}
+MOTION_OPERATIONS = {"move_delta", "move_ee", "move_to", "align_pixel", "rotate", "orient", "descend", "insert", "home"}
 
 
 class ActionExecutor:

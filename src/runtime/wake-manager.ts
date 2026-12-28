@@ -319,7 +319,7 @@ const MIN_NET_PROGRESS_RATIO = 0.5
 const OSCILLATION_PATH_CM = 4
 const OSCILLATION_NET_CM = 0.6
 const OSCILLATION_REVERSALS = 2
-export const translationOps = new Set(['move_delta', 'move_to', 'move_ee', 'home', 'descend', 'align_pixel'])
+export const translationOps = new Set(['move_delta', 'move_to', 'move_ee', 'home', 'descend', 'align_pixel', 'insert'])
 
 export class DeterministicDetector {
   private motionFailures = 0

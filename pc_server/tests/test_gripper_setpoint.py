@@ -172,6 +172,43 @@ class GripperSetpointTests(unittest.TestCase):
         self.assertAlmostEqual(backend.ee_pos_cm[1], 62.0, delta=0.5)
         self.assertAlmostEqual(backend.ee_pos_cm[2], 18.0, delta=0.5)
 
+    def test_insert_spiral_search_finds_offset_hole_and_seats(self) -> None:
+        import math
+        from pc_server.backend.mock import MockSimBackend
+        from pc_server.motion.controller import MotionController
+        from pc_server.reflex.engine import ReflexEngine
+
+        backend = MockSimBackend()
+        backend.reset("insert-spiral")
+        backend.clock.max_control_steps = 400
+        backend.ee_pos_cm = (0.0, 0.0, 12.0)
+        # Simulated vertical faceplate at x = 1.0 cm with a 0.25 cm radius hole at (y=0.35, z=11.75)
+        hole_y, hole_z, hole_r = 0.35, 11.75, 0.25
+        orig_move = backend.move_tcp
+
+        def hole_move(target, control=None):
+            tx, ty, tz = target
+            if tx > 1.0 and math.hypot(ty - hole_y, tz - hole_z) > hole_r:
+                # Blocked by rigid faceplate at x = 1.0 cm with a transient 20 N spike (> force_stop_n)
+                ok = orig_move((1.0, ty, tz), control)
+                backend.contact_force_n = 20.0
+                backend.contact_force_vector_n = (-20.0, 0.0, 0.0)
+                return ok
+            ok = orig_move((tx, ty, tz), control)
+            backend.contact_force_n = 0.0
+            backend.contact_force_vector_n = (0.0, 0.0, 0.0)
+            return ok
+
+        backend.move_tcp = hole_move  # type: ignore[method-assign]
+        reflex = ReflexEngine()
+        controller = MotionController()
+        res = controller.execute("insert", [5.0, 0.0, 0.0, 1.0], backend, reflex)
+        self.assertEqual(res["note"], "COMPLETED")
+        self.assertTrue(res["holeFound"])
+        self.assertGreater(res["spiralProbes"], 0)
+        self.assertGreaterEqual(backend.ee_pos_cm[0], 4.7)
+        self.assertFalse(reflex.locked)
+
 
 if __name__ == "__main__":
     unittest.main()
