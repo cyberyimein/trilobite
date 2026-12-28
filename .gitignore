@@ -4,6 +4,8 @@ bench.config.json
 runs/
 runs_archive/
 benchmarks/
+scripts/run-maniskill3-bench.mjs
+docs/RUA_MANISKILL_BATCH_EVAL.md
 work/
 .npm/
 .pytest_cache/

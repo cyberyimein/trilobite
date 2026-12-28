@@ -101,8 +101,6 @@ Then run Trilobite:
 npm start -- rua --ui --task StackCube-v1 --seed 3407 "Pick up the red cube and stack it stably on top of the green cube, then release the gripper."
 ```
 
-For resumable multi-task evaluation over SSH, see [scripts/run-maniskill3-bench.mjs](scripts/run-maniskill3-bench.mjs) (`npm run bench:ms3 -- --help`).
-
 ## Repository Map & Docs
 
 - `src/brain/`, `src/cerebellum/`, `src/runtime/` — Brain planner, Cerebellum visuomotor controller, and scheduler

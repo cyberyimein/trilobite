@@ -9,8 +9,7 @@
   },
   "scripts": {
     "start": "node --import tsx src/cli.ts",
-    "test": "node --import tsx --test tests/*.test.ts",
-    "bench:ms3": "node scripts/run-maniskill3-bench.mjs"
+    "test": "node --import tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "sharp": "^0.35.6",
