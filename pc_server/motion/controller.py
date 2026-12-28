@@ -578,7 +578,11 @@ class MotionController:
         elif operation == "home":
             if args:
                 raise MotionError("invalid_arguments")
-            target = HOME_TARGET_CM
+            home_target = getattr(backend, "home_pos_cm", None)
+            if isinstance(home_target, (tuple, list)) and len(home_target) >= 3:
+                target = tuple(float(v) for v in home_target[:3])
+            else:
+                target = HOME_TARGET_CM
             delta = tuple(target[index] - current[index] for index in range(3))
             home_rpy = getattr(backend, "home_rpy_deg", None)
             if isinstance(home_rpy, (tuple, list)) and len(home_rpy) >= 3:

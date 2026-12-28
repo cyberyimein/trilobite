@@ -125,6 +125,53 @@ class GripperSetpointTests(unittest.TestCase):
             self.assertFalse(reflex.locked, "Free-air micro-move PD sag must never lock HARD_STALL")
             self.assertFalse(any(ev.get("code") == "HARD_STALL" for ev in reflex.events))
 
+    def test_single_arm_rotated_base_transforms_world_delta_to_base_frame(self) -> None:
+        import math
+        import sys
+        from unittest.mock import patch
+
+        backend = _make_stub_backend()
+        # Base rotated -90 deg around Z (facing -Y in world, like RollBall-v1)
+        half = -math.pi / 4.0
+        backend.env = SimpleNamespace(
+            unwrapped=SimpleNamespace(
+                agent=SimpleNamespace(
+                    robot=SimpleNamespace(
+                        pose=SimpleNamespace(
+                            p=[-0.10, 1.00, 0.0],
+                            q=[math.cos(half), 0.0, 0.0, math.sin(half)],
+                        )
+                    )
+                )
+            )
+        )
+        backend._init_arm_descriptors()
+        self.assertFalse(backend.is_dual_arm)
+        self.assertIsNotNone(backend._active_arm_descriptor())
+        # World -Y move is forward (+X) in the -90 deg rotated robot base frame
+        fake_np = SimpleNamespace(asarray=lambda v, dtype=None: list(v), float32=float)
+        with patch.dict(sys.modules, {"numpy": fake_np}):
+            action = backend._make_action((0.0, -4.0, 0.0), 1.0)
+        self.assertGreater(float(action[0]), 0.5)
+        self.assertAlmostEqual(float(action[1]), 0.0, places=5)
+        self.assertAlmostEqual(float(action[2]), 0.0, places=5)
+
+    def test_home_uses_backend_home_pos_cm_when_present(self) -> None:
+        from pc_server.backend.mock import MockSimBackend
+        from pc_server.motion.controller import MotionController
+        from pc_server.reflex.engine import ReflexEngine
+
+        backend = MockSimBackend()
+        backend.reset("rollball-home")
+        backend.ee_pos_cm = (-14.0, 65.0, 16.0)
+        backend.home_pos_cm = (-10.0, 62.0, 18.0)
+        reflex = ReflexEngine(workspace=((-100.0, 80.0), (10.0, 190.0), (0.5, 95.0)))
+        controller = MotionController()
+        controller.execute("home", [], backend, reflex)
+        self.assertAlmostEqual(backend.ee_pos_cm[0], -10.0, delta=0.5)
+        self.assertAlmostEqual(backend.ee_pos_cm[1], 62.0, delta=0.5)
+        self.assertAlmostEqual(backend.ee_pos_cm[2], 18.0, delta=0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

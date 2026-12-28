@@ -92,12 +92,15 @@ class ManiSkillBackend:
         self.width_contraction_rate_cm_s = 0.0
         self.is_dual_arm = False
         self.arm_descriptors: dict[str, ArmDescriptor] = {}
+        self._single_arm_descriptor: ArmDescriptor | None = None
         self.active_arm_id: str = "arm"
         self._arm_grip_hold: dict[str, float] = {}
         self._arm_gripper_setpoint: dict[str, float] = {}
         self._arm_grasped: dict[str, bool] = {}
         self._arm_ee_vel: dict[str, tuple[float, float, float]] = {}
         self._arm_home_rpy_deg: dict[str, tuple[float, float, float]] = {}
+        self._arm_home_pos_cm: dict[str, tuple[float, float, float]] = {}
+        self.home_pos_cm: tuple[float, float, float] | None = None
         self.env_step_count = 0
         self._init_arm_descriptors()
         if observation_mode not in {"vision", "sensors", "oracle"}:
@@ -120,6 +123,7 @@ class ManiSkillBackend:
             if len(uids) < 2 or any(not u for u in uids) or len(set(uids)) != len(uids):
                 raise ValueError(f"invalid_dual_arm_descriptors:{uids}")
             self.is_dual_arm = True
+            self._single_arm_descriptor = None
             self.arm_descriptors = {}
             for arm_id, (_, uid, base_cm, quat) in zip(("left", "right"), entries):
                 self.arm_descriptors[arm_id] = ArmDescriptor(
@@ -149,11 +153,38 @@ class ManiSkillBackend:
         else:
             self.is_dual_arm = False
             self.arm_descriptors = {}
+            self._single_arm_descriptor = None
+            robot = getattr(agent, "robot", None)
+            pose = getattr(robot, "pose", None)
+            p = getattr(pose, "p", None)
+            q = getattr(pose, "q", None)
+            if p is not None and q is not None:
+                bp = self._unbatch(p)
+                bq = self._unbatch(q)
+                if isinstance(bp, (list, tuple)) and len(bp) >= 3 and isinstance(bq, (list, tuple)) and len(bq) >= 4:
+                    try:
+                        base_cm = (float(bp[0]) * 100.0, float(bp[1]) * 100.0, float(bp[2]) * 100.0)
+                        quat = (float(bq[0]), float(bq[1]), float(bq[2]), float(bq[3]))
+                        if all(math.isfinite(v) for v in (*base_cm, *quat)):
+                            self._single_arm_descriptor = ArmDescriptor(
+                                arm_id="arm",
+                                agent_uid="arm",
+                                wrist_camera_uid="hand_camera",
+                                base_pos_cm=base_cm,
+                                base_quat_wxyz=quat,
+                            )
+                    except (TypeError, ValueError, OverflowError):
+                        self._single_arm_descriptor = None
             self.active_arm_id = "arm"
             self._arm_grip_hold = {}
             self._arm_grasped = {}
             self._arm_ee_vel = {}
             self._arm_backend_state = {}
+
+    def _active_arm_descriptor(self) -> ArmDescriptor | None:
+        if self.is_dual_arm:
+            return self.arm_descriptors.get(self.active_arm_id)
+        return getattr(self, "_single_arm_descriptor", None)
 
     @property
     def arm_ids(self) -> tuple[str, ...]:
@@ -233,6 +264,8 @@ class ManiSkillBackend:
             self.contact_force_vector_n = restored.get("contact_force_vector_n")
         if arm_id in self._arm_home_rpy_deg:
             self.home_rpy_deg = self._arm_home_rpy_deg[arm_id]
+        if arm_id in getattr(self, "_arm_home_pos_cm", {}):
+            self.home_pos_cm = self._arm_home_pos_cm[arm_id]
         self._refresh_robot_state()
 
     def _read_agent_live_telemetry(self, arm_id: str, agent: Any) -> dict[str, Any]:
@@ -865,17 +898,20 @@ class ManiSkillBackend:
         self._last_opposing_squeeze = False
         self._arm_gripper_setpoint = {}
         self.env_step_count = 0
+        self._init_arm_descriptors()
+        self._arm_home_rpy_deg = {}
+        self._arm_home_pos_cm = {}
         if self.is_dual_arm:
-            self._init_arm_descriptors()
-            self._arm_home_rpy_deg = {}
             orig_arm = self.active_arm_id
             for aid in self.arm_descriptors:
                 self.active_arm_id = aid
                 self._refresh_robot_state()
                 self._arm_home_rpy_deg[aid] = tuple(float(v) for v in self.ee_rpy_deg)
+                self._arm_home_pos_cm[aid] = tuple(float(v) for v in self.ee_pos_cm)
             self.active_arm_id = orig_arm
         self._refresh_robot_state()
-        self.home_rpy_deg = getattr(self, "_arm_home_rpy_deg", {}).get(self.active_arm_id, tuple(float(v) for v in self.ee_rpy_deg))
+        self.home_rpy_deg = self._arm_home_rpy_deg.get(self.active_arm_id, tuple(float(v) for v in self.ee_rpy_deg))
+        self.home_pos_cm = self._arm_home_pos_cm.get(self.active_arm_id, tuple(float(v) for v in self.ee_pos_cm))
         result: dict[str, Any] = {
             "episodeId": self._episode_id,
             "observation": self.capture_observation(),
@@ -1222,8 +1258,8 @@ class ManiSkillBackend:
         # apply a bounded proportional gain so each control step tracks the commanded waypoint cleanly,
         # while keeping gentle tactile-probe / low downward (-Z) motion compliant to avoid impact spikes.
         gentle = bool(getattr(self, "_gentle_touch_active", False))
-        if self.is_dual_arm and self.active_arm_id in self.arm_descriptors:
-            desc = self.arm_descriptors[self.active_arm_id]
+        desc = self._active_arm_descriptor()
+        if desc is not None:
             delta_cm = desc.delta_world_to_base_cm(delta_cm)
             rpy_delta_deg = desc.delta_world_to_base_cm(rpy_delta_deg)
         pos_gain = PD_GENTLE_TOUCH_GAIN if gentle else PD_POS_GAIN
@@ -1314,8 +1350,8 @@ class ManiSkillBackend:
             arm = state["arm"]
             delta_cm = tuple(float(next_pos_cm[i]) - float(cur_pos_cm[i]) for i in range(3))
             rot_delta_deg = self._base_rot_delta_deg(cur_rpy_deg, next_rpy_deg)
-            if self.is_dual_arm and self.active_arm_id in self.arm_descriptors:
-                desc = self.arm_descriptors[self.active_arm_id]
+            desc = self._active_arm_descriptor()
+            if desc is not None:
                 delta_cm = desc.delta_world_to_base_cm(delta_cm)
                 rot_delta_deg = desc.delta_world_to_base_cm(rot_delta_deg)
             # Construct pure geometric delta action (gain = 1.0, no PD amplification) matching
