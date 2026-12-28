@@ -8,7 +8,7 @@ MANISKILL_WATCHDOG_TIMEOUT_MS: float = 5000.0
 DUAL_ARM_MANISKILL_WATCHDOG_TIMEOUT_MS: float = 10000.0
 
 # Dual-arm default control-step budget (3-LLM handover + stacking)
-DUAL_ARM_DEFAULT_MAX_CONTROL_STEPS: int = 1000
+DUAL_ARM_DEFAULT_MAX_CONTROL_STEPS: int = 2000
 
 # Action freshness validity windows (ms)
 DEFAULT_OBSERVATION_AGE_MS: float = 1500.0

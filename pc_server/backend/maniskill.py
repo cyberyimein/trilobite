@@ -94,6 +94,7 @@ class ManiSkillBackend:
         self.arm_descriptors: dict[str, ArmDescriptor] = {}
         self.active_arm_id: str = "arm"
         self._arm_grip_hold: dict[str, float] = {}
+        self._arm_gripper_setpoint: dict[str, float] = {}
         self._arm_grasped: dict[str, bool] = {}
         self._arm_ee_vel: dict[str, tuple[float, float, float]] = {}
         self._arm_home_rpy_deg: dict[str, tuple[float, float, float]] = {}
@@ -157,6 +158,34 @@ class ManiSkillBackend:
     @property
     def arm_ids(self) -> tuple[str, ...]:
         return tuple(self.arm_descriptors.keys()) if self.is_dual_arm else ("arm",)
+
+    def get_arm_workspace_bounds(
+        self, arm_id: str | None = None
+    ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None:
+        """Compute base-centered workspace geofence (cm) from the arm's actual base pose."""
+        aid = arm_id or self.active_arm_id
+        base_cm: tuple[float, float, float] | None = None
+        if self.is_dual_arm and aid in self.arm_descriptors:
+            base_cm = self.arm_descriptors[aid].base_pos_cm
+        else:
+            unwrapped = getattr(self.env, "unwrapped", self.env)
+            agent = getattr(unwrapped, "agent", None)
+            robot = getattr(agent, "robot", None)
+            pose = getattr(robot, "pose", None)
+            p = getattr(pose, "p", None)
+            if p is not None:
+                bp = self._unbatch(p)
+                if isinstance(bp, (list, tuple)) and len(bp) >= 3:
+                    vals = tuple(float(v) * 100.0 for v in bp[:3])
+                    if all(math.isfinite(v) for v in vals):
+                        base_cm = vals
+        if base_cm is None:
+            return None
+        bx, by, bz = base_cm
+        # Panda physical reach is ~85 cm in XY and ~95 cm in Z from the robot base.
+        reach_xy = 90.0
+        max_z = max(60.0, bz + 95.0)
+        return ((bx - reach_xy, bx + reach_xy), (by - reach_xy, by + reach_xy), (0.5, max_z))
 
     def _active_agent(self) -> Any:
         unwrapped = getattr(self.env, "unwrapped", self.env)
@@ -834,6 +863,7 @@ class ManiSkillBackend:
         self._next_observation_id = 0
         self._hold_finger_residual_local_n = None
         self._last_opposing_squeeze = False
+        self._arm_gripper_setpoint = {}
         self.env_step_count = 0
         if self.is_dual_arm:
             self._init_arm_descriptors()
@@ -1381,12 +1411,7 @@ class ManiSkillBackend:
     def idle_control_step(self, control: dict[str, Any]) -> bool:
         if self.clock.sealed:
             return False
-        force_target = control.get("gripperForceTargetN")
-        gripper = (
-            -min(1.0, max(0.0, float(force_target)) / max(self.hold_force_cap_n, 1e-6))
-            if force_target is not None
-            else (-1.0 if (control.get("gripper") in {"hold", "hold_position"} or self.grasped) else 1.0)
-        )
+        gripper = self._motion_gripper(control)
         advanced = self._env_step_action((0.0, 0.0, 0.0), gripper)
         return advanced
 
@@ -1394,7 +1419,12 @@ class ManiSkillBackend:
         force = control.get("gripperForceTargetN")
         if force is not None:
             return -min(1.0, max(0.0, float(force)) / max(self.hold_force_cap_n, 1e-6))
-        return -1.0 if control.get("gripper") in {"hold", "hold_position"} or self.grasped else 1.0
+        if control.get("gripper") in {"hold", "hold_position"} or self.grasped:
+            return -1.0
+        setpoint = getattr(self, "_arm_gripper_setpoint", {}).get(self.active_arm_id)
+        if setpoint is not None:
+            return float(setpoint)
+        return 1.0
 
     def move_tcp(self, target_cm: tuple[float, float, float], control: dict[str, Any] | None = None) -> bool:
         target = tuple(float(value) for value in target_cm)
@@ -1434,6 +1464,7 @@ class ManiSkillBackend:
     def hold_object(self, profile: str) -> tuple[float, bool]:
         if self.clock.sealed:
             return self.grip_width_cm, self.grasped
+        getattr(self, "_arm_gripper_setpoint", {}).pop(self.active_arm_id, None)
         self._settle_gripper(opening=False)
         grasped = self._is_grasping()
         self.grasped = grasped
@@ -1497,11 +1528,27 @@ class ManiSkillBackend:
     def release_object(self) -> str:
         if self.clock.sealed:
             raise RuntimeError("episode_sealed")
+        getattr(self, "_arm_gripper_setpoint", {}).pop(self.active_arm_id, None)
         return self._settle_gripper(opening=True)
 
     def set_gripper(self, open_fraction: float) -> None:
         if self.clock.sealed:
             return
         normalized = max(0.0, min(1.0, float(open_fraction))) * 2.0 - 1.0
-        self._step_action((0.0, 0.0, 0.0), normalized)
+        setpoints = getattr(self, "_arm_gripper_setpoint", None)
+        if not isinstance(setpoints, dict):
+            setpoints = {}
+            self._arm_gripper_setpoint = setpoints
+        setpoints[self.active_arm_id] = normalized
+        stable = 0
+        for _ in range(GRIP_CONTROL_BUDGET):
+            previous = self.grip_width_cm
+            if not self._step_action((0.0, 0.0, 0.0), normalized):
+                break
+            width = self.grip_width_cm
+            if self.clock.sealed or not math.isfinite(width):
+                break
+            stable = stable + 1 if abs(previous - width) <= GRIP_SETTLE_CM else 0
+            if stable >= GRIP_STABLE_SAMPLES:
+                break
         self._refresh_robot_state()

@@ -148,8 +148,11 @@ class ActionExecutor:
                 local_grip_force_cap_n=tpl.local_grip_force_cap_n,
             )
         else:
+            ws_fn = getattr(self.backend, "get_arm_workspace_bounds", None)
+            ws_bounds = ws_fn(arm_id) if callable(ws_fn) else None
             reflex_engine = ReflexEngine(
-                force_calibration_verified=bool(getattr(self.backend, "force_calibration_verified", False))
+                force_calibration_verified=bool(getattr(self.backend, "force_calibration_verified", False)),
+                **({"workspace": ws_bounds} if ws_bounds is not None else {}),
             )
         reflex_engine.set_clock(self.backend.clock.capture_mono_ms)
         reflex_engine.set_lock_id_allocator(lambda aid=arm_id: self._allocate_world_lock_id(aid))
@@ -428,7 +431,12 @@ class ActionExecutor:
             self.explore.reset()
             calibration_verified = getattr(self.backend, "force_calibration_verified", None)
             now_ms = self.backend.clock.capture_mono_ms()
+            ws_fn = getattr(self.backend, "get_arm_workspace_bounds", None) if self._injected_reflex is None else None
             for arm in self._arms.values():
+                if callable(ws_fn):
+                    ws_bounds = ws_fn(arm.arm_id)
+                    if ws_bounds is not None:
+                        arm.reflex.workspace = ws_bounds
                 arm.reset_episode(
                     force_calibration_verified=calibration_verified,
                     force_calibration_explicit=self._force_calibration_explicit,

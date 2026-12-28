@@ -657,6 +657,10 @@ class ReflexEngine:
         self.residual_displacement_cm = tuple(float(value) for value in residual_displacement)
         return self._lock("COLLISION_ESTOP", "CRITICAL", contactForceN=float(contact_force_n), residualDisplacementCm=self.residual_displacement_cm)
 
+    def reset_stall_tracker(self) -> None:
+        self._stall_started_ms = None
+        self._stall_count = 0
+
     def observe_motion(self, commanded_cm: float, actual_cm: float, simulation_time_ms: float) -> dict[str, Any] | None:
         stalled = abs(commanded_cm) > 0 and actual_cm < abs(commanded_cm) * STALL_PROGRESS_FRACTION
         if not stalled:

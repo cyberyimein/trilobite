@@ -3,6 +3,11 @@ node_modules/
 bench.config.json
 runs/
 runs_archive/
+benchmarks/
+work/
 .npm/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
 __pycache__/
 *.pyc

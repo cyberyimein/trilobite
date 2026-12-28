@@ -697,6 +697,8 @@ class MotionController:
         distance = math.hypot(*bounded_delta)
         reached_tol = tolerance(distance, POSITION_REACHED_TOL_CM) if distance else POSITION_REACHED_TOL_CM
         settle_tol = min(reached_tol, POSITION_SETTLE_TOL_CM)
+        if hasattr(reflex, "reset_stall_tracker"):
+            reflex.reset_stall_tracker()
         if (self._path_check_fn is not None and observation and bounded_delta[2] < 0 and reflex.hold_state.value == "OPEN"
                 and operation in {"descend", "move_to", "move_delta", "move_ee"}
                 and getattr(backend, "observation_mode", None) != "vision"):
@@ -860,9 +862,16 @@ class MotionController:
                 step_cmd_cm = math.dist(step_start_pos, settle_waypoint)
                 step_act_cm = step_cmd_cm - math.dist(settle_waypoint, final_position)
                 post_err = math.dist(final_position, target)
-                if post_err <= reached_tol:
-                    # Already within reached tolerance: settling tail is bonus damping only,
-                    # never escalate static equilibrium / gravity sag into a false HARD_STALL.
+                cur_force = float(getattr(backend, "contact_force_n", 0.0) or 0.0)
+                settle_stall_floor = (
+                    max(reached_tol, POSITION_REACHED_TOL_CM)
+                    if cur_force < effective_touch_threshold
+                    else reached_tol
+                )
+                if post_err <= settle_stall_floor:
+                    # Within physical PD settling accuracy (free-air) or reached tolerance:
+                    # settling tail is bonus damping only, never escalate static equilibrium /
+                    # gravity sag on sub-cm micro-moves into a false HARD_STALL.
                     post_vel = getattr(backend, "ee_vel_cm_s", (0.0, 0.0, 0.0))
                     post_vel_mag = (
                         math.sqrt(sum(float(v) * float(v) for v in post_vel))

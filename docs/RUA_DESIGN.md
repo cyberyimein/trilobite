@@ -616,7 +616,7 @@ CEREBELLUM_REASONING_EFFORT=low
 CEREBELLUM_MAX_TOKENS=256
 
 # Windows PC ManiSkill3 服务（局域网直连或 SSH 隧道 http://127.0.0.1:8000）
-MANISKILL_URL=http://192.168.31.62:8000
+MANISKILL_URL=http://127.0.0.1:8000
 MANISKILL_TASK=PickCube-v1
 
 # 感知与反射默认参数
@@ -656,7 +656,7 @@ REFLEX_DEFAULT_HOLD_PROFILE=normal
   - `POST /evaluate`（调用 ManiSkill3 原生 `env.evaluate()` 评分）
   - `GET /health`（服务健康检查与仿真状态、锁定、活动版本和未决动作）
 
-> **Windows PC 连通方式**：直接复用 [WINDOWS_OSWORLD2_SETUP.md](./WINDOWS_OSWORLD2_SETUP.md) 的成熟经验，支持 **SSH 隧道**（`ssh -N -L 8000:127.0.0.1:8000 winpc`，Mac 侧填 `http://127.0.0.1:8000`）或 **局域网直连**（`http://192.168.31.62:8000`）。
+> **Windows PC 连通方式**：支持 **SSH 隧道**（`ssh -N -L 8000:127.0.0.1:8000 <winpc-host>`，Mac 侧填 `http://127.0.0.1:8000`）或 **局域网直连**（`http://<winpc-ip>:8000`）。
 
 ---
 
