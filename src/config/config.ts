@@ -27,6 +27,15 @@ const providerAllowFallbacks =
       : undefined
 const model = e.LLM_MODEL || 'google/gemini-2.5-flash'
 const maxTokens = positive('LLM_MAX_TOKENS', 4096)
+const seedRaw = e.LLM_SEED?.trim()
+const seed =
+  seedRaw !== undefined && seedRaw !== ''
+    ? (() => {
+        const value = Number(seedRaw)
+        if (!Number.isSafeInteger(value) || value < 0) throw Error('Invalid LLM_SEED')
+        return value
+      })()
+    : undefined
 const cache = e.CACHE_CONTROL || 'auto'
 const base = (e.LLM_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/$/, '')
 const observationMode = e.OBSERVATION_MODE || 'sensors'
@@ -41,6 +50,7 @@ const sharedProfile = {
   model,
   providerOnly,
   providerAllowFallbacks,
+  ...(seed !== undefined && { seed }),
   cache,
 }
 const brainMaxTokensOverride = e.BRAIN_MAX_TOKENS !== undefined ? positive('BRAIN_MAX_TOKENS', 4096) : undefined
@@ -58,6 +68,7 @@ export const config = {
   model,
   providerOnly,
   providerAllowFallbacks,
+  ...(seed !== undefined && { seed }),
   reasoningEffort: e.LLM_REASONING_EFFORT?.trim() || undefined,
   history: positive('IMAGE_HISTORY_LIMIT', 4),
   timeout: positive('MAX_WALL_TIME_SEC', 180) * 1000,

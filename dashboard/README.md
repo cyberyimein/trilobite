@@ -27,3 +27,17 @@ npm start -- dashboard --port 3456
 npm start -- rua --mock --ui --task PickCube-v1 "Pick up the cube"
 node --import tsx --test tests/dashboard.test.ts tests/dashboard-isolation.test.ts
 ```
+
+## EmbodiedBench
+
+Start the console in the repository root and leave it running during a single episode or a batch.
+
+```sh
+npm start -- dashboard --port 3456
+```
+
+In another terminal, use the existing EB commands, for example `npm start -- eb --task base:0 --group E`. A single run can also launch its own temporary console with `--ui`.
+
+Select **EmbodiedBench** to see `eb`, `eb-c`, `eb-d` and `eb-e` traces. Click a camera frame, action marker or event to inspect the corresponding point in the run. **Follow live** advances to the newest frame and picks up newer running EB episodes. Seeking back or starting playback suspends following.
+
+The action lane uses recorded receipts. A completed action can belong to a failed episode. Model outputs may include multiple proposed commands. Only a matching sent-action audit entry supplies exact parameters in a receipt. Frame numbers count saved images, which can skip identical observations. Batch traces close on `robot_outcome` even when there is no CLI summary.

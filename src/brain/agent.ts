@@ -2,6 +2,7 @@ import { getBodyConfig, type BodyConfig } from '../config/body-config.ts'
 import { evaluateSuccessChecks } from '../runtime/goal-queue.ts'
 import type { Message, Model, Stats } from '../models/llm.ts'
 import { loadSharedPrompts } from '../config/prompt-loader.ts'
+import type { EmbodimentAdapter, EmbodimentPlanValidator } from '../contracts/embodiment-adapter.ts'
 import type {
   ExploreSummaryPayload,
   Goal,
@@ -88,7 +89,12 @@ export type BrainTurn = {
 }
 
 export type BrainModel = Partial<Pick<Model, 'chat' | 'chatStream'>>
-export type BrainOptions = { config?: BrainConfig; prompts?: BrainPrompts; bodyConfig?: BodyConfig }
+export type BrainOptions = {
+  config?: BrainConfig
+  prompts?: BrainPrompts
+  bodyConfig?: BodyConfig
+  embodiment?: EmbodimentAdapter
+}
 
 const goalKinds = new Set<GoalKind>([
   'APPROACH', 'ALIGN', 'GRASP', 'TRANSPORT', 'PLACE', 'PUSH', 'INSPECT', 'RECOVER',
@@ -203,7 +209,12 @@ function validateSuccessChecks(value: unknown, goalId: string) {
   return value as Goal['successChecks']
 }
 
-function validateGoal(value: unknown, epoch: number, usedIds: Set<string>, requireArmId = false): Goal {
+function validateGoal(
+  value: unknown,
+  epoch: number,
+  usedIds: Set<string>,
+  requireArmId = false,
+): Goal {
   if (!isRecord(value)) throw new Error('Invalid Brain response: every goal must be an object.')
   assertAllowedKeys(value, [
     'goalId', 'armId', 'kind', 'objective', 'visualAnchor', 'relevantFacts', 'approxTargetCm', 'approachHint',
@@ -259,6 +270,7 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>, requi
       )
     }
   }
+  const constraints = validateConstraints(value.constraints, goalId)
   return {
     goalId,
     ...(armId && { armId }),
@@ -269,7 +281,7 @@ function validateGoal(value: unknown, epoch: number, usedIds: Set<string>, requi
     ...(relevantFacts && { relevantFacts }),
     ...(approxTargetCm && { approxTargetCm }),
     ...(approachHint && { approachHint }),
-    constraints: validateConstraints(value.constraints, goalId),
+    constraints,
     successCriteria,
     ...(checked && { successChecks: checked }),
     abortConditions,
@@ -405,7 +417,13 @@ function validatePreviewCandidates(value: unknown): MotionPreviewCandidate[] | u
   })
 }
 
-function validatePlan(value: unknown, epoch: number, usedIds: Set<string>, requireArmId = false): GoalPlan {
+function validatePlan(
+  value: unknown,
+  epoch: number,
+  usedIds: Set<string>,
+  requireArmId = false,
+  customValidator?: EmbodimentPlanValidator,
+): GoalPlan {
   if (!isRecord(value)) throw new Error('Invalid Brain response: expected a JSON object.')
   assertAllowedKeys(value, ['diagnosis', 'facts_patch', 'spatial_memory_patch', 'queue_op', 'explore_objective', 'preview_candidates', 'preview_keep_level', 'request_recovery', 'fail_reason', 'goals'], 'plan')
   const diagnosis = nonEmptyString(value.diagnosis, 'diagnosis')
@@ -441,7 +459,7 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>, requi
   } else if (!goals.length) {
     throw new Error('Invalid Brain response: queue operations require at least one goal.')
   }
-  return {
+  const plan: GoalPlan = {
     diagnosis,
     ...(factsPatch && { facts_patch: factsPatch }),
     ...(spatialMemoryPatch && { spatial_memory_patch: spatialMemoryPatch }),
@@ -453,12 +471,16 @@ function validatePlan(value: unknown, epoch: number, usedIds: Set<string>, requi
     ...(failReason && { fail_reason: failReason }),
     goals,
   }
+  customValidator?.(plan)
+  return plan
 }
 
 export class Brain {
   private readonly context: BrainContext
+  private readonly embodiment?: EmbodimentAdapter
 
   constructor(private readonly model: BrainModel, options: BrainOptions = {}) {
+    this.embodiment = options.embodiment
     const config = options.config ?? getBrainConfig()
     const bodyConfig = options.bodyConfig ?? getBodyConfig()
     const customPromptVisibility =
@@ -470,7 +492,7 @@ export class Brain {
       (customPromptVisibility
         ? loadBrainPrompts(undefined, loadSharedPrompts(undefined, bodyConfig, config.memory))
         : getBrainPrompts())
-    this.context = new BrainContext(config, prompts, bodyConfig)
+    this.context = new BrainContext(config, prompts, bodyConfig, this.embodiment)
   }
 
   get brainMessages() {
@@ -508,7 +530,13 @@ export class Brain {
     let repairMessages: Message[] = [...prepared.callMessages]
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        parsed = validatePlan(parseJson(response.content), wakeContext.epoch, this.context.committedIds, this.requireArmId)
+        parsed = validatePlan(
+          parseJson(response.content),
+          wakeContext.epoch,
+          this.context.committedIds,
+          this.requireArmId,
+          this.embodiment?.validateBrainPlan,
+        )
         break
       } catch (validationError) {
         if (attempt >= 2) throw validationError

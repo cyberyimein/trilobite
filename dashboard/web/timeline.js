@@ -27,7 +27,29 @@ function isActionEvent(ev) {
   return ev.event.startsWith('action_') || isRobotActionEvent(ev)
 }
 
-function formatEventDetail(ev) {
+const ebLabels = new Map([
+  ['episode_reset', 'Episode'], ['brain_wake', 'Brain wake'], ['inference_start', 'Inference'],
+  ['robot_action', 'Receipt'], ['robot_outcome', 'Outcome'], ['goal_verified', 'Goal verified'],
+  ['robot_action_submit_error', 'Submit error'], ['plan_completed', 'Plan complete'],
+])
+
+function formatEventDetail(ev, eb, filter, sent) {
+  if (sent && Array.isArray(sent.sentDiscreteAction)) {
+    return [`#${ev.id} · eb_act ${sent.sentDiscreteAction.join(' ')} · ${ev.status}`, sent.envFeedback].filter(Boolean).join('\n')
+  }
+  if (eb && ev.event === 'brain_plan' && filter !== 'outputs') {
+    try {
+      const plan = JSON.parse(ev.output)
+      return [plan.diagnosis, ...(plan.goals ?? []).map(g => [g.goalId, g.objective].join(' · '))].filter(Boolean).join('\n')
+    } catch { /* show original output */ }
+  }
+  if (eb && ev.event === 'frame') return 'Front camera · #' + ev.id
+  if (ev.event === 'robot_outcome') return [ev.success ? 'Passed' : 'Failed', ev.terminationReason].filter(Boolean).join(' · ')
+  if (ev.event === 'goal_verified') return String(ev.goalId ?? '')
+  if (ev.event === 'brain_wake' && Array.isArray(ev.events)) return ev.events.map(e => e.code).join(' · ')
+  if (ev.event === 'episode_reset') return String(ev.task ?? '')
+  if (ev.event === 'inference_start' || ev.event === 'inference_end') return ev.layer ?? ''
+  if (ev.event === 'plan_completed') return ev.epoch == null ? '' : 'Epoch ' + ev.epoch
   if (ev.event === 'brain_plan') {
     if (typeof ev.output === 'string' && ev.output.trim()) return ev.output.trim()
     const goals = Array.isArray(ev.goals) ? ev.goals.map((goal) => [goal?.goalId, goal?.kind].filter(Boolean).join(' · ')) : []
@@ -62,6 +84,8 @@ function formatEventDetail(ev) {
 }
 
 function eventClass(ev) {
+  if (ev.event === 'robot_outcome') return ev.success ? 'ev-ok' : 'ev-err'
+  if (ev.status === 'FAILED') return 'ev-err'
   if (ev.event === 'frame') return 'ev-frame'
   if (ev.event === 'brain_plan') return 'ev-infer'
   if (ev.event === 'cerebellum_output') return ev.ambiguityError || ev.errors?.length ? 'ev-err' : 'ev-action'
@@ -73,27 +97,34 @@ function eventClass(ev) {
   return ''
 }
 
-export function renderEventFeed(events, frames, eventFilter, onSelectFrame, preserveScroll = false) {
+export function renderEventFeed(events, frames, eventFilter, onSelectFrame, preserveScroll = false, eb) {
   const feed = document.getElementById('event-feed')
   const prevScrollTop = preserveScroll ? feed.scrollTop : 0
   const rows = []
+  const audit = eb && events.findLast(e => Array.isArray(e.auditLog))?.auditLog
+  const sentById = new Map((audit || []).filter(a => a?.decision === 'SENT').map(a => [a.actionId, a]))
+  let visibleCount = 0
   let frameCursor = -1
   for (const ev of events) {
     const isFrame = ev.event === 'frame'
     if (isFrame) frameCursor++
+    if (eb && ['robot_sensor', 'robot_clock', 'robot_summary', 'usage', 'inference_end', 'facts_committed', 'goal_plan_installed'].includes(ev.event)) continue
+    visibleCount++
     const outputLabel = modelOutputLabels.get(ev.event)
+    const label = outputLabel ?? (eb ? ebLabels.get(ev.event) : undefined) ?? ev.event
+    const sent = ev.event === 'robot_action' ? sentById.get(ev.id) : undefined
     if (eventFilter === 'actions' && !isActionEvent(ev)) continue
     if (eventFilter === 'outputs' && !outputLabel) continue
     const fIdx = frames.length ? Math.max(0, Math.min(frameCursor < 0 ? 0 : frameCursor, frames.length - 1)) : -1
     rows.push(`
       <div class="ev-row ${eventClass(ev)}" data-frame-idx="${fIdx}"${isFrame ? ' data-is-frame="1"' : ''}>
         <span class="ev-t">${fmtMs(ev.t)}</span>
-        <span class="ev-type${outputLabel ? ' ev-output-type' : ''}">${esc(outputLabel ?? ev.event)}</span>
-        <span class="ev-detail">${esc(formatEventDetail(ev))}</span>
+        <span class="ev-type${outputLabel ? ' ev-output-type' : ''}">${esc(label)}</span>
+        <span class="ev-detail">${esc(formatEventDetail(ev, eb, eventFilter, sent))}</span>
       </div>
     `)
   }
-  document.getElementById('event-count').textContent = eventFilter ? `${rows.length} / ${events.length} events` : `${events.length} events`
+  document.getElementById('event-count').textContent = eventFilter ? `${rows.length} / ${visibleCount} events` : `${visibleCount} events`
   const emptyMessage = { actions: 'No action events', outputs: 'No model outputs recorded' }[eventFilter] ?? 'No events'
   const missingCerebellumOutput = eventFilter === 'outputs' &&
     events.some((ev) => ev.event === 'inference_end' && ev.layer === 'cerebellum') &&
@@ -124,7 +155,7 @@ export function syncEventFeedHighlight(detail, frameIdx, playing, scrollToActive
     const isFrameRow = sameFrame && row.getAttribute('data-is-frame') === '1'
     row.classList.toggle('ev-in-window', sameFrame && !isFrameRow)
     row.classList.toggle('ev-active', isFrameRow)
-    if (isFrameRow) activeRow = row
+    if (isFrameRow || (sameFrame && !activeRow)) activeRow = row
   })
   if (scrollToActive && activeRow) {
     const desiredTop = Math.max(0, activeRow.offsetTop - feed.offsetTop - 24)
@@ -149,6 +180,8 @@ export function renderRuaTimeline(detail, frameIdx, onSelectFrame) {
     ? detail.frames[Math.max(0, Math.min(frameIdx, detail.frames.length - 1))]
     : null
   const playheadPct = activeFrame ? pct(activeFrame.t) : null
+  const eb = detail.meta.eb
+  const actions = eb ? detail.events.filter(ev => ev.event === 'robot_action' && ev.op === 'eb_act') : []
   const hasCritical = tracks.reflex.some((ev) => ev.severity.toUpperCase() === 'CRITICAL' || ev.locked)
 
   document.getElementById('rua-track-summary').innerHTML = `
@@ -157,7 +190,7 @@ export function renderRuaTimeline(detail, frameIdx, onSelectFrame) {
       ? `<span class="rua-meta-item"><span class="rua-swatch" style="background:var(--exec)"></span>Cerebellum L <strong>${leftCereb.length}</strong> · ${esc(fmtMs(leftDur))}</span>
          <span class="rua-meta-item"><span class="rua-swatch" style="background:#38bdf8"></span>Cerebellum R <strong>${rightCereb.length}</strong> · ${esc(fmtMs(rightDur))}</span>`
       : `<span class="rua-meta-item"><span class="rua-swatch" style="background:var(--exec)"></span>Cerebellum <strong>${tracks.cerebellum.length}</strong> · ${esc(fmtMs(cerebDur))}</span>`}
-    <span class="rua-meta-item"><span class="rua-swatch-diamond" style="background:${hasCritical ? 'var(--danger)' : 'var(--warning)'}"></span>Reflex <strong>${tracks.reflex.length}</strong></span>
+    <span class="rua-meta-item"><span class="rua-swatch-diamond" style="background:${eb ? 'var(--exec)' : hasCritical ? 'var(--danger)' : 'var(--warning)'}"></span>${eb ? 'Actions' : 'Reflex'} <strong>${eb ? actions.length : tracks.reflex.length}</strong></span>
     ${activeFrame ? `<span class="rua-meta-item">Playhead <strong>#${activeFrame.id} · ${esc(fmtMs(activeFrame.t))}</strong></span>` : ''}
   `
 
@@ -180,8 +213,13 @@ export function renderRuaTimeline(detail, frameIdx, onSelectFrame) {
     return `<div class="rua-span ${cls}" style="left:${leftPct}%;width:${widthPct}%" title="${esc(spanTitle)}">${esc(inlineLabel)}</div>`
   }).join('')
 
-  const reflexHtml = tracks.reflex.map((ev) => {
+  const reflexHtml = (eb ? actions : tracks.reflex).map((ev) => {
     const leftPct = pct(ev.t)
+    if (eb) {
+      const color = ev.status === 'FAILED' ? 'var(--danger)' : 'var(--exec)'
+      const title = `Action #${ev.id} · ${ev.status} · ${fmtMs(ev.t)}`
+      return `<span class="rua-reflex-dot" data-reflex-t="${ev.t}" style="left:${leftPct}%;background:${color}" title="${esc(title)}"></span>`
+    }
     const color = ev.severity.toUpperCase() === 'CRITICAL' || ev.locked ? 'var(--danger)' : 'var(--warning)'
     const title = `${ev.code} · ${ev.severity}${ev.locked ? ' · locked' : ''} @ ${fmtMs(ev.t)}`
     return `<span class="rua-reflex-dot" data-reflex-t="${ev.t}" style="left:${leftPct}%;background:${color}" title="${esc(title)}"></span>`
@@ -210,7 +248,7 @@ export function renderRuaTimeline(detail, frameIdx, onSelectFrame) {
       <div class="rua-lane-label" style="color:var(--infer)">Brain</div>
       <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${renderSpanBars(tracks.brain, 'rua-span-brain', 'Brain')}${playheadHtml}</div>
       ${cerebellumLanesHtml}
-      <div class="rua-lane-label">Reflex</div>
+      <div class="rua-lane-label">${eb ? 'Actions' : 'Reflex'}</div>
       <div class="rua-lane-plot" data-scrub="1">${gridLinesHtml}${reflexHtml}${playheadHtml}</div>
       <div class="rua-axis-row">${axisHtml}</div>
     </div>

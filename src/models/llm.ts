@@ -28,6 +28,7 @@ export type LlmProfile = {
   providerOnly?: string[]
   providerAllowFallbacks?: boolean
   reasoningEffort?: string
+  seed?: number
   maxTokens?: number
   cache?: string
 }
@@ -101,7 +102,7 @@ function isRetryableStatus(status: number) {
 export class OpenRouter implements Model {
   constructor(private profile?: LlmProfile) {}
   private settings(): Required<Pick<LlmProfile, 'base' | 'model' | 'providerOnly' | 'cache' | 'maxTokens'>> &
-    Pick<LlmProfile, 'key' | 'providerAllowFallbacks' | 'reasoningEffort'> {
+    Pick<LlmProfile, 'key' | 'providerAllowFallbacks' | 'reasoningEffort' | 'seed'> {
     return {
       base: this.profile?.base ?? config.base,
       key: this.profile?.key ?? config.key,
@@ -109,6 +110,7 @@ export class OpenRouter implements Model {
       providerOnly: this.profile?.providerOnly ?? config.providerOnly,
       providerAllowFallbacks: this.profile?.providerAllowFallbacks ?? config.providerAllowFallbacks,
       reasoningEffort: this.profile?.reasoningEffort ?? config.reasoningEffort,
+      seed: this.profile?.seed ?? config.seed,
       maxTokens: this.profile?.maxTokens ?? config.maxTokens,
       cache: this.profile?.cache ?? config.cache,
     }
@@ -171,6 +173,7 @@ export class OpenRouter implements Model {
             messages: input,
             ...(provider && { provider }),
             ...(settings.reasoningEffort && { reasoning: { effort: settings.reasoningEffort } }),
+            ...(settings.seed !== undefined && { seed: settings.seed }),
             ...params,
           }),
         })

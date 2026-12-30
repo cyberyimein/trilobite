@@ -232,3 +232,50 @@ test('DashboardServer HTTP routes, robot-only filtering, error handling, and rea
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('EB console indexes single and paired runs, tails receipts and closes on robot_outcome', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dashboard-eb-'))
+  const id = '2026-12-29T01-00-00.000Z_eb-e_base_36'
+  const { RunIndex } = await import('../dashboard/server/run-index.ts')
+  const index = new RunIndex({ runsDir: root })
+  makeRunDir(root, id, [
+    { t: 0, event: 'start', mode: 'eb-e', task: 'base:36' },
+    { t: 1, event: 'frame', id: 1 },
+    { t: 2, event: 'cerebellum_output', output: 'eb_act 1 2 3 0 60 60 1' },
+    { t: 3, event: 'frame', id: 2 },
+    { t: 4, event: 'robot_action', id: 1, op: 'eb_act', status: 'FAILED' },
+  ], { 2: Buffer.from('front') })
+  for (const mode of ['eb', 'eb-c', 'eb-d', 'eb-e']) {
+    assert.equal(isRobotRun('custom', [{ t: 0, event: 'start', mode }]), true)
+  }
+  assert.equal(isRobotRun(id, []), true)
+  assert.equal(isRobotRun(id, [{ t: 0, event: 'start', mode: 'eb-unknown' }]), false)
+  const [live] = await index.listRuns()
+  assert.equal(live.status, 'running')
+  assert.equal(live.eb?.actions, 1)
+  assert.equal(live.eb?.failed, 1)
+  assert.equal((await index.readFrame(id, '2'))?.toString(), 'front')
+  appendFileSync(join(root, id, 'trace.jsonl'), [
+    { t: 5, event: 'robot_action', id: 2, op: 'eb_act', status: 'COMPLETED' },
+    { t: 6, event: 'robot_outcome', success: true, terminationReason: 'task_success' },
+    { t: 7, event: 'robot_summary', summary: {} },
+  ].map(e => JSON.stringify(e) + '\n').join(''))
+  const [done] = await index.listRuns()
+  assert.equal(done.status, 'done')
+  assert.equal(done.score, 1)
+  assert.equal(done.eb?.actions, 2)
+  assert.equal(done.eb?.reason, 'task_success')
+  const detail = await index.getRunDetail(id)
+  assert.deepEqual(detail?.meta, done)
+  assert.equal(detail?.frames.length, 2)
+  assert.equal(detail?.events.filter(e => e.event === 'robot_action').length, 2)
+  makeRunDir(root, 'single', [
+    { t: 0, event: 'start', mode: 'eb', task: 'base:0' },
+    { t: 1, event: 'robot_outcome', success: false, terminationReason: 'max_steps_reached' },
+    { t: 2, event: 'summary', ebGroup: 'D', task: 'Pick the cube', evaluation: { score: 0 } },
+  ])
+  const single = await getRunDetail(root, 'single')
+  assert.equal(single?.meta.task, 'Pick the cube')
+  assert.equal(single?.meta.score, 0)
+  assert.equal(single?.meta.eb?.group, 'D')
+})

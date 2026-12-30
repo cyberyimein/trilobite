@@ -36,10 +36,19 @@ function summarizeTrackSpans(spans) {
   }
 }
 
-export function renderKpiStrip(meta) {
+export function renderKpiStrip(meta, tracks) {
   const scoreTxt = meta.score === null ? 'n/a' : String(meta.score)
   const totalTok = (meta.promptTokens || 0) + (meta.completionTokens || 0)
-  document.getElementById('kpi-strip').innerHTML = [
+  const eb = meta.eb
+  const outcome = meta.status === 'done' && meta.score !== null ? (meta.score ? 'Passed' : 'Failed') : meta.status
+  const cards = eb ? [
+    { label: 'Episode', val: outcome, sub: eb.reason?.replaceAll('_', ' ') || eb.instance || meta.task },
+    { label: 'Elapsed', val: fmtMs(meta.wallMs), sub: meta.frames + ' frames' },
+    { label: 'Actions', val: eb.actions, sub: eb.failed + ' failed' },
+    { label: 'Brain', val: tracks.brain.length, sub: 'planner calls' },
+    { label: 'Cerebellum', val: tracks.cerebellum.length, sub: 'controller calls' },
+    { label: 'Cost', val: fmtUsd(meta.usd), sub: fmtTokens(totalTok) + ' tokens' },
+  ] : [
     {
       label: 'Status & Score',
       val: `${meta.status.toUpperCase()} · ${scoreTxt}`,
@@ -70,16 +79,41 @@ export function renderKpiStrip(meta) {
       val: fmtUsd(meta.usd),
       sub: `${totalTok.toLocaleString()} tok (${meta.promptTokens}/${meta.completionTokens})`,
     },
-  ].map((k) => `
+  ]
+  document.getElementById('kpi-strip').innerHTML = cards.map((k) => `
     <div class="kpi-card">
       <div class="kpi-label">${k.label}</div>
       <div class="kpi-value">${esc(k.val)}</div>
-      <div class="kpi-sub">${esc(k.sub)}</div>
+      <div class="kpi-sub" title="${esc(k.sub)}">${esc(k.sub)}</div>
     </div>
   `).join('')
 }
 
+function renderEbState(detail, frameIdx) {
+  // Frame ids are capture indices. They can skip unchanged images and are not simulator steps.
+  const cutoff = detail.frames[frameIdx + 1]?.t ?? Infinity
+  const visible = detail.events.filter(e => e.t < cutoff)
+  const output = visible.findLast(e => e.event === 'cerebellum_output')
+  const plan = visible.findLast(e => e.event === 'brain_plan')
+  const action = visible.findLast(e => e.event === 'robot_action')
+  const audit = detail.events.findLast(e => e.event === 'summary' && Array.isArray(e.auditLog))?.auditLog
+  const sent = action && audit?.find(a => a.actionId === action.id && a.decision === 'SENT')
+  let goals = plan?.goals
+  try { if (plan?.output) goals = JSON.parse(plan.output).goals } catch { /* raw model output remains in the feed */ }
+  const goal = Array.isArray(goals) && goals.find(g => g?.goalId === output?.goalId)
+  const command = String(output?.output ?? '').split('\n').filter(line => /^eb_act\s/.test(line.trim()))
+  const rows = [
+    ['Goal', [output?.goalId, goal?.objective].filter(Boolean).join(' · ') || '—'],
+    ['Model', command.join(' · ') || output?.output || '—'],
+    ['Receipt', action ? ['#' + action.id, sent?.sentDiscreteAction?.join(' '), action.status].filter(Boolean).join(' · ') : '—'],
+  ]
+  document.getElementById('rua-sensor-time').textContent = detail.meta.eb.instance ?? ''
+  document.getElementById('rua-sensor-state').innerHTML = rows.map(([label, text]) =>
+    `<div class="eb-state"><span>${label}</span><strong title="${esc(text)}">${esc(text)}</strong></div>`).join('')
+}
+
 export function renderRuaSensorState(detail, frameIdx) {
+  if (detail?.meta.eb) return renderEbState(detail, frameIdx)
   if (!detail) return
   const activeFrame = detail.frames.length
     ? detail.frames[Math.max(0, Math.min(frameIdx, detail.frames.length - 1))]

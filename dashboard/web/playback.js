@@ -1,6 +1,6 @@
 import { esc, fmtMs } from './api.js'
 
-export function renderFrameViewer(frames, idx) {
+export function renderFrameViewer(frames, idx, eb) {
   const stage = document.getElementById('frame-stage')
   const metaEl = document.getElementById('frame-meta')
   const counter = document.getElementById('frame-counter')
@@ -35,7 +35,7 @@ export function renderFrameViewer(frames, idx) {
       <span>Frame <strong>#${f.id}</strong></span>
       <span>Time <strong>${fmtMs(f.t)}</strong></span>
       <span>Obs <strong>#${esc(obsMatch[1])}</strong></span>
-      ${obsMatch[2] ? `<span>State <strong>${esc(obsMatch[2])}</strong></span>` : ''}
+      ${!eb && obsMatch[2] ? `<span>State <strong>${esc(obsMatch[2])}</strong></span>` : ''}
     `
   } else {
     metaEl.innerHTML = `
@@ -117,6 +117,7 @@ export function createPlaybackController(state, { onFrameChange }) {
       }
     } else {
       setFollowLive(false)
+      onFrameChange(false)
     }
   })
 

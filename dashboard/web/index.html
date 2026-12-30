@@ -44,6 +44,11 @@
       </div>
       <button id="btn-refresh" class="btn-secondary">Refresh</button>
     </div>
+    <div class="run-filters" role="group" aria-label="Filter runs">
+      <button data-body="all" aria-pressed="true">All</button>
+      <button data-body="eb" aria-pressed="false">EmbodiedBench</button>
+      <button data-body="rua" aria-pressed="false">ManiSkill</button>
+    </div>
     <div id="run-list" class="run-list"></div>
   </aside>
 
@@ -124,7 +129,7 @@
         </div>
         <div class="rua-panels">
           <div class="card">
-            <div class="card-head"><h3>Sensor &amp; Reflex State</h3><span id="rua-sensor-time" class="sub">No samples</span></div>
+            <div class="card-head"><h3 id="state-title">Sensor &amp; Reflex State</h3><span id="rua-sensor-time" class="sub">No samples</span></div>
             <div id="rua-sensor-state" class="rua-state-wrap"></div>
           </div>
           <div class="card">

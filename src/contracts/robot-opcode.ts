@@ -10,6 +10,14 @@ const NORMAL_PIXEL_MAX = pixelMaxCoord(NORMAL_TILE_SIZE_PX)
 export type RobotOpcode = { op: string; args: (number | string)[] }
 export type RobotControl = 'wait' | 'alert' | 'done'
 
+export type CustomOpcodeLineParser = (
+  line: string,
+) =>
+  | { kind: 'action'; action: RobotOpcode }
+  | { kind: 'computed'; destination: string; result: unknown }
+  | { kind: 'invalid'; message?: string }
+  | { kind: 'not_opcode' }
+
 const opcodeNames = new Set([
   'align_pixel',
   'measure_pixel',
@@ -128,8 +136,18 @@ function parseAction(line: string): RobotOpcode | undefined {
   return undefined
 }
 
+export type OpcodeParserEvent =
+  | { kind: 'action'; action: RobotOpcode; index: number; lineNumber: number; rawLine: string }
+  | { kind: 'computed'; destination: string; result: unknown; lineNumber: number; rawLine: string }
+  | { kind: 'control'; control: RobotControl; alertReason?: string; lineNumber: number; rawLine: string }
+  | { kind: 'error'; message: string; lineNumber: number; rawLine: string }
+
 export class StreamingRobotOpcodeParser {
+  private readonly parseActionLine?: CustomOpcodeLineParser
+  private readonly isAmbiguousLine?: (text: string) => boolean
+  private readonly onEvent?: (event: OpcodeParserEvent) => void
   private buffer = ''
+  private lineNumber = 0
   private inFence = false
   private stopped = false
   private actionSeen = false
@@ -139,13 +157,29 @@ export class StreamingRobotOpcodeParser {
   ambiguityError?: string
   noAction = true
   readonly actions: RobotOpcode[] = []
+  readonly computedEvents: Array<{ destination: string; result: unknown; lineNumber: number; rawLine: string }> = []
   readonly errors: string[] = []
+  readonly events: OpcodeParserEvent[] = []
   doneRequested = false
   waitRequested = false
   alertReason?: string
   control?: RobotControl
 
-  constructor(_options?: { requireObservation?: boolean }) {}
+  constructor(options?: {
+    requireObservation?: boolean
+    parseActionLine?: CustomOpcodeLineParser
+    isAmbiguousLine?: (text: string) => boolean
+    onEvent?: (event: OpcodeParserEvent) => void
+  }) {
+    this.parseActionLine = options?.parseActionLine
+    this.isAmbiguousLine = options?.isAmbiguousLine
+    this.onEvent = options?.onEvent
+  }
+
+  private emit(event: OpcodeParserEvent) {
+    this.events.push(event)
+    this.onEvent?.(event)
+  }
 
   feed(chunk: string) {
     if (this.stopped) return
@@ -167,12 +201,16 @@ export class StreamingRobotOpcodeParser {
     this.stopped = true
   }
 
+  private isAmbiguous(text: string) {
+    return this.isAmbiguousLine ? this.isAmbiguousLine(text) : isAmbiguousObservation(text)
+  }
+
   private finishObservation() {
     const value = this.observationLines.join('\n').trim()
     if (value) {
       this.observation = value
       this.observationMissing = false
-      if (isAmbiguousObservation(value)) {
+      if (this.isAmbiguous(value)) {
         this.ambiguityError = 'Ambiguous command directive in the visual observation.'
         this.actions.length = 0
         this.stopped = true
@@ -183,11 +221,14 @@ export class StreamingRobotOpcodeParser {
 
   private processLine(raw: string) {
     if (this.stopped) return
+    this.lineNumber++
     const line = raw.trim()
     if (!line) return
     if (line.startsWith('```')) {
       if (this.actionSeen) {
-        this.errors.push('Unexpected markdown fence after a robot opcode.')
+        const msg = 'Unexpected markdown fence after a robot opcode.'
+        this.errors.push(msg)
+        this.emit({ kind: 'error', message: msg, lineNumber: this.lineNumber, rawLine: line })
         this.stopped = true
         return
       }
@@ -196,7 +237,9 @@ export class StreamingRobotOpcodeParser {
     }
     if (this.inFence || line.startsWith('>') || /^['"].*['"]$/.test(line)) {
       if (this.actionSeen) {
-        this.errors.push('Unexpected quoted or fenced text between robot opcodes: ' + line)
+        const msg = 'Unexpected quoted or fenced text between robot opcodes: ' + line
+        this.errors.push(msg)
+        this.emit({ kind: 'error', message: msg, lineNumber: this.lineNumber, rawLine: line })
         this.stopped = true
         return
       }
@@ -207,7 +250,9 @@ export class StreamingRobotOpcodeParser {
     const observationPrefix = line.match(/^@obs(?::|\s+)?(.*)$/i)
     if (observationPrefix) {
       if (this.actionSeen) {
-        this.errors.push('Observation text appeared after an opcode.')
+        const msg = 'Observation text appeared after an opcode.'
+        this.errors.push(msg)
+        this.emit({ kind: 'error', message: msg, lineNumber: this.lineNumber, rawLine: line })
         this.stopped = true
         return
       }
@@ -224,38 +269,92 @@ export class StreamingRobotOpcodeParser {
       if (this.control === 'alert') this.alertReason = alertMatch?.[1]
       this.stopped = true
       this.finishObservation()
+      if (!this.ambiguityError) {
+        this.emit({
+          kind: 'control',
+          control: this.control,
+          ...(this.alertReason && { alertReason: this.alertReason }),
+          lineNumber: this.lineNumber,
+          rawLine: line,
+        })
+      }
       return
     }
 
     const opcodeName = lower.split(/\s+/, 1)[0]
-    const action = parseAction(line)
-    if (action) {
+    let action: RobotOpcode | undefined
+    let computed: { destination: string; result: unknown } | undefined
+    let customInvalidMsg: string | undefined
+    if (this.parseActionLine) {
+      const parsed = this.parseActionLine(line)
+      if (parsed.kind === 'action') {
+        action = parsed.action
+      } else if (parsed.kind === 'computed') {
+        computed = { destination: parsed.destination, result: parsed.result }
+      } else if (parsed.kind === 'invalid') {
+        customInvalidMsg = parsed.message ?? 'Invalid robot opcode: ' + line
+      }
+    } else {
+      action = parseAction(line)
+    }
+
+    if (computed) {
       if (!this.actionSeen && this.observationLines.length) {
         const prefix = this.observationLines.join('\n').trim()
-        if (prefix && isAmbiguousObservation(prefix)) {
+        if (prefix && this.isAmbiguous(prefix)) {
           this.finishObservation()
           return
         }
       }
       this.actionSeen = true
-      this.actions.push(action)
+      const entry = {
+        destination: computed.destination,
+        result: computed.result,
+        lineNumber: this.lineNumber,
+        rawLine: line,
+      }
+      this.computedEvents.push(entry)
+      this.emit({ kind: 'computed', ...entry })
       return
     }
-    if (opcodeNames.has(opcodeName) || /^(?:wait|done|alert)\b/.test(lower)) {
-      this.errors.push('Invalid robot opcode: ' + line)
+
+    if (action) {
+      if (!this.actionSeen && this.observationLines.length) {
+        const prefix = this.observationLines.join('\n').trim()
+        if (prefix && this.isAmbiguous(prefix)) {
+          this.finishObservation()
+          return
+        }
+      }
+      this.actionSeen = true
+      const index = this.actions.length
+      this.actions.push(action)
+      this.emit({ kind: 'action', action, index, lineNumber: this.lineNumber, rawLine: line })
+      return
+    }
+    const isInvalidOpcode =
+      customInvalidMsg !== undefined ||
+      (!this.parseActionLine && opcodeNames.has(opcodeName)) ||
+      /^(?:wait|done|alert)\b/.test(lower)
+    if (isInvalidOpcode) {
+      const msg = customInvalidMsg ?? 'Invalid robot opcode: ' + line
+      this.errors.push(msg)
+      this.emit({ kind: 'error', message: msg, lineNumber: this.lineNumber, rawLine: line })
       this.stopped = true
       this.finishObservation()
       return
     }
     if (this.actionSeen) {
-      this.errors.push('Unexpected text between robot opcodes: ' + line)
+      const msg = 'Unexpected text between robot opcodes: ' + line
+      this.errors.push(msg)
+      this.emit({ kind: 'error', message: msg, lineNumber: this.lineNumber, rawLine: line })
       this.stopped = true
       this.finishObservation()
       return
     }
     this.observationLines.push(line)
     const observation = this.observationLines.join('\n')
-    if (isAmbiguousObservation(observation)) {
+    if (this.isAmbiguous(observation)) {
       this.observation = observation.trim()
       this.observationMissing = false
       this.ambiguityError = 'Ambiguous command directive in the visual observation.'

@@ -1,9 +1,42 @@
 import { getBodyConfig, type BodyConfig } from '../config/body-config.ts'
 import { GoalQueue, evaluateSuccessChecks } from './goal-queue.ts'
 import type { Cerebellum, CerebellumTurn } from '../cerebellum/agent.ts'
+import type { EmbodimentAdapter } from '../contracts/embodiment-adapter.ts'
+import type { OpcodeParserEvent } from '../contracts/robot-opcode.ts'
 import type { PerceptionRouter } from '../perception/router.ts'
 import type { RobotEnv } from '../transport/robot-env.ts'
 import type { ActionReceipt, Goal, PixelMeasurement, PreemptAck, PreemptRequest, ReflexEvent, RegionMeasurement, RobotAction, TelemetryFrame } from '../contracts/robot-types.ts'
+
+export type SchedulerAuditCategory =
+  | 'executed_ok'
+  | 'parse_rejected'
+  | 'pre_transport_rejected'
+  | 'planning_failed'
+  | 'cancelled_unsent'
+  | 'outcome_unknown'
+
+export type SchedulerActionAuditEvent = Readonly<{
+  category: SchedulerAuditCategory
+  turnIndex: number
+  lineNumber?: number
+  actionId?: number
+  decisionObservationId: number
+  submitObservationId?: number
+  resultObservationId?: number
+  op?: string
+  args?: readonly (number | string)[]
+  rawLine?: string
+  reason?: string
+}>
+
+export type SchedulerAuditSummary = Readonly<{
+  executedOk: number
+  parseRejected: number
+  preTransportRejected: number
+  planningFailed: number
+  cancelledUnsent: number
+  outcomeUnknown: number
+}>
 
 type SchedulerOptions = {
   goals: GoalQueue
@@ -12,10 +45,14 @@ type SchedulerOptions = {
   cerebellumByArm?: Record<string, Cerebellum>
   env: RobotEnv
   bodyConfig?: BodyConfig
+  turnBased?: boolean
+  turnBasedMaxRetries?: number
+  extractTerminationState?: EmbodimentAdapter['extractTerminationState']
   actionValidForMs?: number
   maxEmptyGripRetries?: number
   waitTimeoutMs?: number
   p1Threshold?: number
+  onAuditEvent?: (event: SchedulerActionAuditEvent) => void
   onEscalate?: (reason: string, detail?: string) => void
   onP1Escalation?: (reason: string, detail?: string) => void
   onAlert?: (reason: string, detail?: string) => void
@@ -60,6 +97,12 @@ export class DecisionScheduler {
   private noActionStreak = 0
   private parseErrorStreak = 0
   private p1Escalated = false
+  private turnIndex = 0
+  private turnBasedRetryKey?: string
+  private turnBasedRetryCount = 0
+  private turnBasedRetryPending = false
+  private pendingTurnFeedback?: { op: string; args?: (number | string)[]; status: string; note?: string }
+  private _actionAudit: SchedulerActionAuditEvent[] = []
   private waitingObservationId?: number
   private waitingSignature?: string
   private waitingTimer?: ReturnType<typeof setTimeout>
@@ -92,6 +135,33 @@ export class DecisionScheduler {
 
   get counters() {
     return { noActionStreak: this.noActionStreak, parseErrorStreak: this.parseErrorStreak, emptyGripAttempts: this.emptyGripAttempts }
+  }
+
+  get actionAudit(): readonly SchedulerActionAuditEvent[] {
+    return this._actionAudit
+  }
+
+  auditSummary(): SchedulerAuditSummary {
+    let executedOk = 0
+    let parseRejected = 0
+    let preTransportRejected = 0
+    let planningFailed = 0
+    let cancelledUnsent = 0
+    let outcomeUnknown = 0
+    for (const ev of this._actionAudit) {
+      if (ev.category === 'executed_ok') executedOk++
+      else if (ev.category === 'parse_rejected') parseRejected++
+      else if (ev.category === 'pre_transport_rejected') preTransportRejected++
+      else if (ev.category === 'planning_failed') planningFailed++
+      else if (ev.category === 'cancelled_unsent') cancelledUnsent++
+      else if (ev.category === 'outcome_unknown') outcomeUnknown++
+    }
+    return { executedOk, parseRejected, preTransportRejected, planningFailed, cancelledUnsent, outcomeUnknown }
+  }
+
+  private recordAudit(event: SchedulerActionAuditEvent) {
+    this._actionAudit.push(Object.freeze(event))
+    this.options.onAuditEvent?.(event)
   }
 
   async onTelemetry(frame: TelemetryFrame) {
@@ -333,6 +403,10 @@ export class DecisionScheduler {
       this.reflexFrozen = true
       return
     }
+    const termState = this.options.extractTerminationState?.(frame)
+    if (termState?.terminated === true || termState?.truncated === true) {
+      return
+    }
 
     if (this.canVerify(goal, frame)) {
       const next = queue.advance(frame.observationId)
@@ -376,7 +450,9 @@ export class DecisionScheduler {
       return
     }
     if (this.dependentActionInFlight) return
-    if (this.lastActionObservationId !== undefined && frame.observationId <= this.lastActionObservationId) return
+    const isTurnBasedRetry = this.turnBasedRetryPending
+    this.turnBasedRetryPending = false
+    if (!isTurnBasedRetry && this.lastActionObservationId !== undefined && frame.observationId <= this.lastActionObservationId) return
     if (this.waitingObservationId !== undefined) {
       if (frame.observationId <= this.waitingObservationId || this.waitingSignature === this.waitSignature(frame)) return
       this.waitingObservationId = undefined
@@ -397,6 +473,8 @@ export class DecisionScheduler {
     const capturedEpoch = queue.epoch
     const capturedGoalId = goal.goalId
     const capturedGeneration = this.dispatchGeneration
+    const currentTurnIndex = ++this.turnIndex
+    const decisionObservationId = frame.observationId
     const abortController = new AbortController()
     this.cerebellumAbortController = abortController
     let batchId: string | undefined
@@ -404,11 +482,27 @@ export class DecisionScheduler {
     let previousId: number | undefined
     let actionFrame = frame
     let streamedCount = 0
+    let transmittedAnyAction = false
+    let localRejectionFeedback: { op: string; args?: (number | string)[]; status: string; note?: string } | undefined
     let streamChain: Promise<void> = Promise.resolve()
 
-    const executeOne = async (parsed: CerebellumTurn['actions'][number]) => {
+    const executeOne = async (
+      parsed: CerebellumTurn['actions'][number],
+      meta?: { lineNumber?: number; rawLine?: string },
+    ) => {
       if (!completedAllActions || abortController.signal.aborted || !this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
         completedAllActions = false
+        this.recordAudit({
+          category: 'cancelled_unsent',
+          turnIndex: currentTurnIndex,
+          ...(meta?.lineNumber !== undefined && { lineNumber: meta.lineNumber }),
+          decisionObservationId,
+          submitObservationId: actionFrame.observationId,
+          op: parsed.op,
+          args: [...parsed.args],
+          ...(meta?.rawLine !== undefined && { rawLine: meta.rawLine }),
+          reason: abortController.signal.aborted ? 'aborted' : 'preceding_stop_or_goal_changed',
+        })
         return
       }
       if (!batchId) {
@@ -438,17 +532,84 @@ export class DecisionScheduler {
       } catch (error) {
         this.dependentActionInFlight = false
         completedAllActions = false
+        const isUnknown = (error as { code?: string } | null)?.code === 'STEP_OUTCOME_UNKNOWN'
+        this.recordAudit({
+          category: isUnknown ? 'outcome_unknown' : 'pre_transport_rejected',
+          turnIndex: currentTurnIndex,
+          ...(meta?.lineNumber !== undefined && { lineNumber: meta.lineNumber }),
+          actionId: action.id,
+          decisionObservationId,
+          submitObservationId: action.observationId,
+          op: action.op,
+          args: [...action.args],
+          reason: String(error),
+        })
         if (this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
           this.options.onActionSubmitFailed?.(action, actionFrame, error)
+          if (isUnknown) {
+            this.reflexFrozen = true
+            return
+          }
           this.escalate('opcode_submit_failed', String(error))
         }
         return
       }
       this.dependentActionInFlight = false
+      const isPreTransportRejection =
+        result.receipt.status === 'FAILED' && result.receipt.completionObservationId === undefined
+      if (result.receipt.status === 'COMPLETED') {
+        transmittedAnyAction = true
+        this.recordAudit({
+          category: 'executed_ok',
+          turnIndex: currentTurnIndex,
+          ...(meta?.lineNumber !== undefined && { lineNumber: meta.lineNumber }),
+          actionId: action.id,
+          decisionObservationId,
+          submitObservationId: action.observationId,
+          resultObservationId: result.telemetry.observationId,
+          op: action.op,
+          args: [...action.args],
+          ...(result.receipt.note && { reason: result.receipt.note }),
+        })
+      } else if (isPreTransportRejection) {
+        localRejectionFeedback = {
+          op: action.op,
+          args: action.args,
+          status: result.receipt.status,
+          note: result.receipt.note ?? result.receipt.detail,
+        }
+        this.recordAudit({
+          category: 'pre_transport_rejected',
+          turnIndex: currentTurnIndex,
+          ...(meta?.lineNumber !== undefined && { lineNumber: meta.lineNumber }),
+          actionId: action.id,
+          decisionObservationId,
+          submitObservationId: action.observationId,
+          resultObservationId: result.telemetry.observationId,
+          op: action.op,
+          args: [...action.args],
+          reason: result.receipt.note ?? result.receipt.detail,
+        })
+      } else {
+        transmittedAnyAction = true
+        this.recordAudit({
+          category: 'planning_failed',
+          turnIndex: currentTurnIndex,
+          ...(meta?.lineNumber !== undefined && { lineNumber: meta.lineNumber }),
+          actionId: action.id,
+          decisionObservationId,
+          submitObservationId: action.observationId,
+          resultObservationId: result.telemetry.observationId,
+          op: action.op,
+          args: [...action.args],
+          reason: result.receipt.note ?? result.receipt.detail,
+        })
+      }
       const sameEpisode = action.episodeId === queue.episodeId && result.telemetry.episodeId === queue.episodeId
       if (sameEpisode) {
         if (result.telemetry.sensor.reflexLocked === true) this.reflexFrozen = true
-        this.coalesced = this.newerOf(this.coalesced, this.options.perception.route(result.telemetry))
+        const routed = this.options.perception.route(result.telemetry)
+        if (routed) this.coalesced = this.newerOf(this.coalesced, routed)
       }
       if (!sameEpisode || !this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
         completedAllActions = false
@@ -474,7 +635,10 @@ export class DecisionScheduler {
         completedAllActions = false
         return
       }
+      const resultTerm = this.options.extractTerminationState?.(result.telemetry)
       if (
+        resultTerm?.terminated === true ||
+        resultTerm?.truncated === true ||
         result.telemetry.sensor.reflexLocked === true ||
         result.telemetry.sensor.holdState === 'CLOSING' ||
         result.telemetry.sensor.holdState === 'SLIP_COMPENSATING' ||
@@ -488,9 +652,13 @@ export class DecisionScheduler {
     }
 
     let turn: CerebellumTurn
+    const parserErrorsObserved: Array<{ lineNumber: number; rawLine: string; message: string }> = []
     try {
+      const retryFeedback = this.pendingTurnFeedback
+      this.pendingTurnFeedback = undefined
       const lastActionFeedback =
-        this.lastAction &&
+        retryFeedback ??
+        (this.lastAction &&
         this.lastReceipt &&
         this.lastAction.epoch === goal.epoch &&
         this.lastAction.goalId === goal.goalId
@@ -506,7 +674,7 @@ export class DecisionScheduler {
                 ? { deltaCm: this.lastReceipt.deltaCm }
                 : {}),
             }
-          : undefined
+          : undefined)
       const goalRegions = this.options.perception.mode !== 'vision'
         ? this.recentGoalRegions
             .filter((entry) => entry.epoch === goal.epoch && entry.goalId === goal.goalId)
@@ -539,9 +707,18 @@ export class DecisionScheduler {
       const activeCerebellum = (goal.armId && this.options.cerebellumByArm?.[goal.armId]) || this.options.cerebellum
       const request = () =>
         activeCerebellum.run(goal, cerebellumFrame, abortController.signal, {
-          onAction: (parsed) => {
+          onAction: (parsed, _idx, meta) => {
             streamedCount++
-            streamChain = streamChain.then(() => executeOne(parsed))
+            streamChain = streamChain.then(() => executeOne(parsed, meta))
+          },
+          onEvent: (event: OpcodeParserEvent) => {
+            if (event.kind === 'error') {
+              parserErrorsObserved.push({
+                lineNumber: event.lineNumber,
+                rawLine: event.rawLine,
+                message: event.message,
+              })
+            }
           },
         })
       turn = this.options.inferCerebellum
@@ -562,18 +739,40 @@ export class DecisionScheduler {
       this.activeBatchId = undefined
       return
     }
+    for (const errEv of parserErrorsObserved) {
+      this.recordAudit({
+        category: 'parse_rejected',
+        turnIndex: currentTurnIndex,
+        lineNumber: errEv.lineNumber,
+        decisionObservationId,
+        rawLine: errEv.rawLine,
+        reason: errEv.message,
+      })
+    }
     if (turn.ambiguityError) {
       await streamChain
       this.activeBatchId = undefined
+      this.recordAudit({
+        category: 'parse_rejected',
+        turnIndex: currentTurnIndex,
+        decisionObservationId,
+        reason: turn.ambiguityError,
+      })
+      this.options.onCerebellumResult?.({ parseFailure: true, noAction: true, observationMissing: turn.observationMissing })
+      if (this.options.turnBased) {
+        this.handleTurnBasedNoProgress(goal, frame, 'ambiguous_cerebellum_output', turn.ambiguityError)
+        return
+      }
       this.recordNoAction()
       this.parseErrorStreak++
-      this.options.onCerebellumResult?.({ parseFailure: true, noAction: true, observationMissing: turn.observationMissing })
       this.escalateAfterStreak('ambiguous_cerebellum_output', turn.ambiguityError)
       return
     }
     if (turn.errors.length) {
       this.parseErrorStreak++
-      this.escalateAfterStreak('cerebellum_parse_error', turn.errors.join(' '))
+      if (!this.options.turnBased) {
+        this.escalateAfterStreak('cerebellum_parse_error', turn.errors.join(' '))
+      }
     } else {
       this.parseErrorStreak = 0
       if (!turn.noAction) this.p1Escalated = false
@@ -593,17 +792,29 @@ export class DecisionScheduler {
     if (turn.waitRequested && !turn.actions.length) {
       await streamChain
       this.activeBatchId = undefined
+      if (this.options.turnBased) {
+        this.handleTurnBasedNoProgress(
+          goal,
+          frame,
+          'turn_based_wait_no_op',
+          'Turn-based environment produces no new observation on wait; emit a valid action, done, or alert.',
+        )
+        return
+      }
       this.noActionStreak = 0
       this.setWaiting(frame)
       return
     }
-    const visualOnlyDone = turn.control === 'done' && !goal.successChecks?.length
+    const turnBasedPostActionDone = this.options.turnBased === true && turn.control === 'done' && turn.actions.length > 0
+    const visualOnlyDone = turn.control === 'done' && !goal.successChecks?.length && !turnBasedPostActionDone
     const checkedStationaryDone = turn.control === 'done' && !turn.actions.length && Boolean(goal.successChecks?.length)
     if (turn.control === 'done' && Boolean(goal.successChecks?.length)) {
       this.goalCheckedDoneRequested = true
     }
-    if (turn.noAction) this.recordNoAction()
-    else if (!checkedStationaryDone) this.noActionStreak = 0
+    if (!this.options.turnBased) {
+      if (turn.noAction) this.recordNoAction()
+      else if (!checkedStationaryDone) this.noActionStreak = 0
+    }
     if (visualOnlyDone) {
       this.pendingVisualDone = true
       this.pendingVisualGoalId = goal.goalId
@@ -630,17 +841,46 @@ export class DecisionScheduler {
             this.recordNoAction()
           }
         }
+      } else if (this.options.turnBased) {
+        const reasonCode = turn.errors.length ? 'cerebellum_parse_error' : 'no_action'
+        const detail = turn.errors.length
+          ? turn.errors.join(' ')
+          : 'No valid action emitted on this turn-based observation.'
+        this.handleTurnBasedNoProgress(goal, frame, reasonCode, detail)
       }
       return
     }
-    if (turn.errors.length === 0) {
-      for (let index = streamedCount; index < turn.actions.length; index++) {
-        const parsed = turn.actions[index]
-        streamChain = streamChain.then(() => executeOne(parsed))
-      }
+    for (let index = streamedCount; index < turn.actions.length; index++) {
+      const parsed = turn.actions[index]
+      streamChain = streamChain.then(() => executeOne(parsed))
     }
     await streamChain
     this.activeBatchId = undefined
+    if (this.options.turnBased) {
+      if (transmittedAnyAction) {
+        // Real simulator step occurred; reset same-observation retry counters.
+        this.turnBasedRetryKey = undefined
+        this.turnBasedRetryCount = 0
+        this.noActionStreak = 0
+        this.p1Escalated = false
+        if (turn.errors.length && this.coalesced) {
+          this.pendingTurnFeedback = {
+            op: 'parse_error',
+            status: 'FAILED',
+            note: `Trailing line rejected (${turn.errors.join(' ')}); valid prefix executed and new observation attached.`,
+          }
+        }
+      } else if (localRejectionFeedback && this.dispatchIsCurrent(capturedEpoch, capturedGoalId, capturedGeneration)) {
+        // All submitted actions were rejected pre-transport (0 official steps); actively recover on same frame!
+        this.handleTurnBasedNoProgress(
+          goal,
+          frame,
+          'pre_transport_rejected',
+          `${localRejectionFeedback.op}: ${localRejectionFeedback.note ?? 'rejected locally'}`,
+        )
+        return
+      }
+    }
     if (visualOnlyDone) {
       const completedFrame = this.coalesced ?? actionFrame
       const completedReceipt = this.lastReceipt
@@ -652,7 +892,7 @@ export class DecisionScheduler {
         this.escalate('visual_verification_action_failed', completedReceipt.note)
       }
     }
-    if (turn.waitRequested) this.setWaiting(this.coalesced ?? actionFrame)
+    if (turn.waitRequested && !this.options.turnBased) this.setWaiting(this.coalesced ?? actionFrame)
   }
 
   private canVerify(goal: Goal, frame: TelemetryFrame) {
@@ -762,12 +1002,46 @@ export class DecisionScheduler {
     this.goalCheckedDoneRequested = false
     this.lastVisualVerificationObservationId = undefined
     this.p1Escalated = false
+    this.turnBasedRetryKey = undefined
+    this.turnBasedRetryCount = 0
+    this.turnBasedRetryPending = false
+    this.pendingTurnFeedback = undefined
     this.waitingObservationId = undefined
     this.waitingSignature = undefined
     if (this.waitingTimer) clearTimeout(this.waitingTimer)
     this.waitingTimer = undefined
     this.emptyGripAttempts = 0
     this.lastEmptyReceiptId = -1
+  }
+
+  private handleTurnBasedNoProgress(goal: Goal, frame: TelemetryFrame, reason: string, detail: string) {
+    if (this.stopped || this.reflexFrozen || this.exploreFrozen) return
+    const termState = this.options.extractTerminationState?.(frame)
+    if (termState?.terminated === true || termState?.truncated === true) return
+    const stepKey = `${goal.epoch}:${goal.goalId}:${typeof termState?.step === 'number' ? termState.step : frame.observationId}`
+    if (this.turnBasedRetryKey !== stepKey) {
+      this.turnBasedRetryKey = stepKey
+      this.turnBasedRetryCount = 0
+      this.p1Escalated = false
+    }
+    const maxRetries = this.options.turnBasedMaxRetries ?? 2
+    if (this.turnBasedRetryCount < maxRetries) {
+      this.turnBasedRetryCount++
+      this.pendingTurnFeedback = {
+        op: reason,
+        status: 'RETRY',
+        note: `${detail} (same observation retry ${this.turnBasedRetryCount}/${maxRetries})`,
+      }
+      this.turnBasedRetryPending = true
+      this.coalesced = frame
+      return
+    }
+    // Retry budget exhausted on this (goal, step): escalate ONCE to Brain without waiting for Goal timeout
+    if (!this.p1Escalated) {
+      this.p1Escalated = true
+      this.options.onP1Escalation?.(reason, detail)
+      this.escalate('P1:' + reason, detail)
+    }
   }
 
   private recordNoAction() {

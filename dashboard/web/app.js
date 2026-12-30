@@ -5,6 +5,7 @@ import { renderEventFeed, renderRuaTimeline, syncEventFeedHighlight } from './ti
 
 const state = {
   runs: [],
+  body: 'all',
   selectedRunId: null,
   selectionGen: 0,
   detail: null,
@@ -28,7 +29,8 @@ const playback = createPlaybackController(state, {
 
 function syncActiveFrame(scrollFeed = true) {
   if (!state.detail) return
-  renderFrameViewer(state.detail.frames, state.frameIdx)
+  renderFrameViewer(state.detail.frames, state.frameIdx, state.detail.meta.eb)
+  renderStatusBanner()
   renderRuaSensorState(state.detail, state.frameIdx)
   renderRuaTimeline(state.detail, state.frameIdx, (idx, scroll) => {
     playback.seek(idx, { scrollFeed: scroll, fromUser: true })
@@ -61,9 +63,18 @@ function renderStatusBanner() {
   banner.style.display = 'none'
 }
 
+function visibleRuns() {
+  return state.runs.filter(r => state.body === 'all' || (r.eb ? 'eb' : 'rua') === state.body)
+}
+
+function modeLabel(meta) {
+  return meta.eb ? ['EB', meta.eb.group].filter(Boolean).join(' · ') : meta.mode
+}
+
 function renderRunList() {
+  const runs = visibleRuns()
   const list = $('run-list')
-  $('run-count').textContent = String(state.runs.length)
+  $('run-count').textContent = String(runs.length)
 
   if (state.listStatus === 'loading' && !state.runs.length) {
     list.innerHTML = '<div style="padding:20px 14px;color:var(--subtle);text-align:center;font-family:var(--font-ui);font-size:11.5px;">Loading runs…</div>'
@@ -73,26 +84,30 @@ function renderRunList() {
     list.innerHTML = `<div style="padding:20px 14px;color:var(--danger);text-align:center;font-family:var(--font-ui);font-size:11.5px;">${esc(state.listError || 'Failed to read runs/')}</div>`
     return
   }
-  if (!state.runs.length) {
+  if (!runs.length) {
     list.innerHTML = '<div style="padding:20px 14px;color:var(--subtle);text-align:center;font-family:var(--font-ui);font-size:11.5px;">No robot runs found in runs/</div>'
     return
   }
 
   const prevScrollTop = list.scrollTop
-  list.innerHTML = state.runs.map((r) => {
+  list.innerHTML = runs.map((r) => {
+    const status = r.eb && r.status === 'done' && r.score !== null ? (r.score ? 'passed' : 'failed') : r.status
+    const time = r.id.match(/T(\d{2})-(\d{2})-(\d{2})\./)
+    const timestamp = time ? time.slice(1).join(':') + ' UTC' : ''
     const sel = r.id === state.selectedRunId ? 'selected' : ''
     return `
       <div class="run-item ${sel}" data-id="${esc(r.id)}">
         <div class="run-top">
-          <span class="pill rua">${esc(r.mode)}</span>
-          <span class="status-badge status-${esc(r.status)}">
-            <span class="status-dot"></span>${esc(r.status)}
+          <span class="pill ${r.eb ? 'eb' : 'rua'}">${esc(modeLabel(r))}</span>
+          ${r.eb ? `<time title="${esc(r.id)}">${esc(timestamp)}</time>` : ''}
+          <span class="status-badge status-${esc(status)}">
+            <span class="status-dot"></span>${esc(status)}
           </span>
         </div>
         <div class="run-task" title="${esc(r.task)}">${esc(r.task)}</div>
         <div class="run-meta">
           <span>${fmtMs(r.wallMs)}</span>
-          <span>overlap ${fmtPct(r.overlapRatio)}</span>
+          <span>${r.eb ? `${r.eb.actions} ${r.eb.actions === 1 ? 'action' : 'actions'} · ${r.eb.failed} failed` : 'overlap ' + fmtPct(r.overlapRatio)}</span>
         </div>
       </div>
     `
@@ -137,8 +152,11 @@ function renderEmptyOrDetail({ preserveScroll = false, scrollFeed = true } = {})
 
   const { meta, events, frames } = state.detail
   const pill = $('detail-mode-pill')
-  pill.className = 'pill rua'
-  pill.textContent = meta.mode
+  $('live-content').classList.toggle('is-eb', !!meta.eb)
+  $('frame-viewer-title').textContent = meta.eb ? 'Front camera' : 'Dual-Camera Mosaic Frame Viewer'
+  $('state-title').textContent = meta.eb ? 'Goal & action history' : 'Sensor & Reflex State'
+  pill.className = meta.eb ? 'pill eb' : 'pill rua'
+  pill.textContent = modeLabel(meta)
   const taskEl = $('detail-task')
   taskEl.textContent = meta.task
   taskEl.title = meta.task
@@ -155,13 +173,14 @@ function renderEmptyOrDetail({ preserveScroll = false, scrollFeed = true } = {})
   idEl.textContent = meta.id
   idEl.title = meta.id
 
-  renderKpiStrip(meta)
+  renderKpiStrip(meta, state.detail.tracks)
   renderEventFeed(
     events,
     frames,
     state.eventFilter,
     (idx, scroll) => playback.seek(idx, { scrollFeed: scroll, fromUser: true }),
     preserveScroll,
+    meta.eb,
   )
   renderRuaCostTable(state.detail)
   syncActiveFrame(scrollFeed)
@@ -229,6 +248,7 @@ async function refreshSelectedRunInBackground() {
     if (!nextDetail) return
 
     const prevFrameCount = state.detail?.frames.length ?? 0
+    const newEvents = nextDetail.events.length > (state.detail?.events.length ?? 0)
     state.detail = nextDetail
     state.detailStatus = 'ready'
     const nextCount = nextDetail.frames.length
@@ -236,6 +256,9 @@ async function refreshSelectedRunInBackground() {
     if (state.followLive && !state.playing && nextCount > prevFrameCount) {
       state.frameIdx = Math.max(0, nextCount - 1)
       renderEmptyOrDetail({ preserveScroll: false, scrollFeed: true })
+    } else if (nextDetail.meta.eb && state.followLive && newEvents) {
+      renderEmptyOrDetail({ scrollFeed: false })
+      $('event-feed').scrollTop = $('event-feed').scrollHeight
     } else {
       state.frameIdx = Math.max(0, Math.min(state.frameIdx, Math.max(0, nextCount - 1)))
       renderEmptyOrDetail({ preserveScroll: true, scrollFeed: false })
@@ -252,8 +275,9 @@ async function loadRuns(autoSelect = false) {
     state.listStatus = 'ready'
     state.listError = ''
     renderRunList()
-    if (autoSelect && !state.selectedRunId && runs.length) {
-      await selectRun(runs[0].id)
+    const first = visibleRuns()[0]
+    if (autoSelect && !state.selectedRunId && first) {
+      await selectRun(first.id)
     } else if (!state.detail) {
       renderEmptyOrDetail()
     }
@@ -267,8 +291,14 @@ async function loadRuns(autoSelect = false) {
 
 async function handleRunsChanged(runIds) {
   await loadRuns(false)
+  const latest = visibleRuns()[0]
   if (!state.selectedRunId) {
-    if (state.runs.length) await selectRun(state.runs[0].id)
+    if (latest) await selectRun(latest.id)
+    return
+  }
+  if (state.followLive && state.detail?.meta.eb && latest?.eb && latest.status === 'running'
+      && latest.id > state.selectedRunId && state.detailStatus === 'ready') {
+    await selectRun(latest.id)
     return
   }
   const affectsSelected = runIds.includes('*') || runIds.includes(state.selectedRunId)
@@ -276,6 +306,22 @@ async function handleRunsChanged(runIds) {
     await refreshSelectedRunInBackground()
   }
 }
+
+const filters = document.querySelectorAll('[data-body]')
+filters.forEach(button => button.addEventListener('click', () => {
+  state.body = button.dataset.body
+  filters.forEach(b => b.setAttribute('aria-pressed', String(b === button)))
+  const runs = visibleRuns()
+  $('run-list').scrollTop = 0
+  renderRunList()
+  if (runs.some(r => r.id === state.selectedRunId)) return
+  if (runs.length) return void selectRun(runs[0].id)
+  playback.stopPlay()
+  state.selectionGen++
+  state.selectedRunId = null
+  state.detail = null
+  renderEmptyOrDetail()
+}))
 
 // Prompt drawer toggle (preserves state across background updates)
 $('btn-prompt-toggle').addEventListener('click', () => {
@@ -305,6 +351,7 @@ eventFilters.forEach((button) => {
       state.eventFilter,
       (idx, scroll) => playback.seek(idx, { scrollFeed: scroll, fromUser: true }),
       false,
+      state.detail.meta.eb,
     )
     $('event-feed').scrollTop = 0
     syncEventFeedHighlight(state.detail, state.frameIdx, state.playing, false)

@@ -22,6 +22,13 @@ export type RunSummary = {
   completionTokens: number
   usd: number
   score: number | null
+  eb?: {
+    group?: string
+    instance?: string
+    actions: number
+    failed: number
+    reason?: string
+  }
 }
 
 export type RunSpans = {
@@ -116,10 +123,12 @@ export function isValidRunId(id: string): boolean {
 }
 
 function parseMetaFromId(id: string): { mode: string; task: string } {
-  const match = id.match(/^[^_]+_(rua|mode\d+)_(.*)$/)
+  const match = id.match(/^[^_]+_(rua|eb(?:-[cde])?|mode\d+)_(.*)$/)
   if (match) return { mode: match[1], task: match[2].replaceAll('_', ' ') }
   return { mode: 'unknown', task: id }
 }
+
+const robotModes = new Set(['rua', 'eb', 'eb-c', 'eb-d', 'eb-e'])
 
 /**
  * Shared robot-run recognition rule used by list, detail, and frame endpoints.
@@ -134,8 +143,7 @@ export function isRobotRun(id: string, events: TraceEvent[]): boolean {
       if (ev.event === 'start') break
     }
   }
-  if (explicitMode !== undefined) return explicitMode === 'rua'
-  return parseMetaFromId(id).mode === 'rua'
+  return robotModes.has(explicitMode ?? parseMetaFromId(id).mode)
 }
 
 function parseJsonLine(line: string): TraceEvent | undefined {
@@ -226,10 +234,13 @@ function computeSpans(events: TraceEvent[], wallMs: number): RunSpans {
 type SummaryAccumulator = {
   explicitMode?: string
   hasStartExplicitMode: boolean
-  startMode?: string
   startTask?: string
   hasStart: boolean
   summaryEv?: TraceEvent
+  outcome?: TraceEvent
+  instance?: string
+  ebActions: number
+  ebFailed: number
   evalScore?: number
   errorEv?: TraceEvent
   firstFrame?: number
@@ -251,6 +262,8 @@ function createAccumulator(): SummaryAccumulator {
   return {
     hasStartExplicitMode: false,
     hasStart: false,
+    ebActions: 0,
+    ebFailed: 0,
     valid: 0,
     invalid: 0,
     promptTokens: 0,
@@ -283,8 +296,14 @@ function applyEventToAccumulator(acc: SummaryAccumulator, ev: TraceEvent) {
 
   if (ev.event === 'start' && !acc.hasStart) {
     acc.hasStart = true
-    if (ev.mode !== undefined) acc.startMode = String(ev.mode)
     if (ev.task !== undefined) acc.startTask = String(ev.task)
+  } else if (ev.event === 'episode_reset' && typeof ev.task === 'string') {
+    acc.instance = ev.task
+  } else if (ev.event === 'robot_outcome') {
+    acc.outcome = ev
+  } else if (ev.event === 'robot_action' && ev.op === 'eb_act') {
+    acc.ebActions++
+    if (ev.status === 'FAILED') acc.ebFailed++
   } else if (ev.event === 'summary') {
     acc.summaryEv = ev
   } else if (ev.event === 'evaluation') {
@@ -322,11 +341,12 @@ function applyEventToAccumulator(acc: SummaryAccumulator, ev: TraceEvent) {
 
 function finalizeSummary(id: string, acc: SummaryAccumulator): { isRobot: boolean; meta: RunSummary } {
   const fallback = parseMetaFromId(id)
-  const isRobot = acc.explicitMode !== undefined ? acc.explicitMode === 'rua' : fallback.mode === 'rua'
+  const mode = acc.explicitMode ?? fallback.mode
+  const isRobot = robotModes.has(mode)
+  const eb = isRobot && mode !== 'rua'
   const terminal = acc.summaryEv ?? acc.errorEv
-  const status: RunSummary['status'] = acc.errorEv ? 'error' : acc.summaryEv ? 'done' : 'running'
-  const mode = String(acc.startMode ?? terminal?.mode ?? fallback.mode)
-  const task = String(acc.startTask ?? terminal?.task ?? fallback.task)
+  const status: RunSummary['status'] = acc.errorEv ? 'error' : acc.summaryEv || (eb && acc.outcome) ? 'done' : 'running'
+  const task = String((eb ? terminal?.task : undefined) ?? acc.startTask ?? terminal?.task ?? fallback.task)
   const wallMs = typeof terminal?.wallMs === 'number' ? terminal.wallMs : acc.lastT
 
   const inferenceSpans = acc.inferStart !== undefined
@@ -371,7 +391,7 @@ function finalizeSummary(id: string, acc: SummaryAccumulator): { isRobot: boolea
         ? evaluation.score
         : typeof evaluation?.success === 'boolean'
           ? (evaluation.success ? 1 : 0)
-          : null
+          : eb && typeof acc.outcome?.success === 'boolean' ? Number(acc.outcome.success) : null
 
   return {
     isRobot,
@@ -389,6 +409,13 @@ function finalizeSummary(id: string, acc: SummaryAccumulator): { isRobot: boolea
       completionTokens: finalCompletionTokens,
       usd: finalUsd,
       score,
+      ...(eb && { eb: {
+        group: typeof terminal?.ebGroup === 'string' ? terminal.ebGroup : mode.split('-')[1]?.toUpperCase(),
+        instance: acc.instance,
+        actions: acc.ebActions,
+        failed: acc.ebFailed,
+        reason: typeof acc.outcome?.terminationReason === 'string' ? acc.outcome.terminationReason : undefined,
+      } }),
     },
   }
 }

@@ -1,7 +1,13 @@
 import { getBodyConfig, type BodyConfig } from '../config/body-config.ts'
 import type { Model, Stats } from '../models/llm.ts'
 import { loadSharedPrompts } from '../config/prompt-loader.ts'
-import { StreamingRobotOpcodeParser, type RobotControl, type RobotOpcode } from '../contracts/robot-opcode.ts'
+import type { EmbodimentAdapter } from '../contracts/embodiment-adapter.ts'
+import {
+  StreamingRobotOpcodeParser,
+  type OpcodeParserEvent,
+  type RobotControl,
+  type RobotOpcode,
+} from '../contracts/robot-opcode.ts'
 import type { Goal, TelemetryFrame } from '../contracts/robot-types.ts'
 import {
   CerebellumContext,
@@ -17,6 +23,7 @@ export type CerebellumTurn = {
   observation?: string
   observationMissing: boolean
   actions: RobotOpcode[]
+  computedEvents?: Array<{ destination: string; result: unknown; lineNumber: number; rawLine: string }>
   control?: RobotControl
   alertReason?: string
   doneRequested: boolean
@@ -37,12 +44,15 @@ export type CerebellumOptions = {
   config?: CerebellumConfig
   prompts?: CerebellumPrompts
   bodyConfig?: BodyConfig
+  embodiment?: EmbodimentAdapter
 }
 
 export class Cerebellum {
   private readonly context: CerebellumContext
+  private readonly embodiment?: EmbodimentAdapter
 
   constructor(private model: Pick<Model, 'chatStream'>, options: CerebellumOptions = {}) {
+    this.embodiment = options.embodiment
     const config = options.config ?? getCerebellumConfig()
     const bodyConfig = options.bodyConfig ?? getBodyConfig()
     const customPromptVisibility =
@@ -57,7 +67,12 @@ export class Cerebellum {
     this.context = new CerebellumContext(
       config,
       prompts,
-      { opcodeOnly: options.opcodeOnly, compactAfterFrames: options.compactAfterFrames, bodyConfig },
+      {
+        opcodeOnly: options.opcodeOnly,
+        compactAfterFrames: options.compactAfterFrames,
+        bodyConfig,
+        embodiment: this.embodiment,
+      },
     )
   }
 
@@ -77,19 +92,24 @@ export class Cerebellum {
     goal: Goal,
     frame: TelemetryFrame,
     signal = AbortSignal.timeout(30_000),
-    hooks?: { onAction?: (action: RobotOpcode, index: number) => void },
+    hooks?: {
+      onAction?: (action: RobotOpcode, index: number, meta?: { lineNumber: number; rawLine: string }) => void
+      onEvent?: (event: OpcodeParserEvent) => void
+    },
   ): Promise<CerebellumTurn> {
     this.context.ensureGoal(goal)
-    const parser = new StreamingRobotOpcodeParser()
+    const parseActionLine = this.embodiment?.createTurnOpcodeParser?.(frame) ?? this.embodiment?.parseOpcodeLine
+    const parser = new StreamingRobotOpcodeParser({
+      ...(parseActionLine && { parseActionLine }),
+      ...(this.embodiment?.isAmbiguousObservation && { isAmbiguousLine: this.embodiment.isAmbiguousObservation }),
+      onEvent: (event) => {
+        hooks?.onEvent?.(event)
+        if (event.kind === 'action') {
+          hooks?.onAction?.(event.action, event.index, { lineNumber: event.lineNumber, rawLine: event.rawLine })
+        }
+      },
+    })
     const output: string[] = []
-    let emittedActions = 0
-    const flushActions = () => {
-      if (!hooks?.onAction || parser.ambiguityError || parser.errors.length) return
-      while (emittedActions < parser.actions.length) {
-        const index = emittedActions++
-        hooks.onAction(parser.actions[index], index)
-      }
-    }
     const messages = this.context.pushFrame(frame)
     let stats: Stats
     try {
@@ -98,11 +118,9 @@ export class Cerebellum {
         onDelta: (delta) => {
           output.push(delta)
           parser.feed(delta)
-          flushActions()
         },
       })
       parser.flush()
-      flushActions()
     } catch (error) {
       parser.abort()
       this.context.rollbackLastUserMessage()
@@ -121,6 +139,7 @@ export class Cerebellum {
       observation: parser.observation,
       observationMissing: parser.observationMissing,
       actions: [...parser.actions],
+      ...(parser.computedEvents.length > 0 && { computedEvents: [...parser.computedEvents] }),
       control: parser.control,
       alertReason: parser.alertReason,
       doneRequested: parser.doneRequested,

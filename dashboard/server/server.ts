@@ -367,7 +367,7 @@ export class DashboardServer {
           return
         }
         res.writeHead(200, {
-          'Content-Type': 'image/jpeg',
+          'Content-Type': jpeg[0] === 0x89 && jpeg.toString('ascii', 1, 4) === 'PNG' ? 'image/png' : 'image/jpeg',
           'Cache-Control': 'public, max-age=60',
         })
         res.end(jpeg)

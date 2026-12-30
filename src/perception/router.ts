@@ -70,18 +70,30 @@ export function filterTelemetryByMode(frame: TelemetryFrame, mode: ObservationMo
   return clone
 }
 
+export type PerceptionRouterOptions = {
+  filterFrame?: (frame: TelemetryFrame) => TelemetryFrame
+  keyframeStepKey?: (frame: TelemetryFrame) => number | string | undefined
+}
+
 export class PerceptionRouter {
   private latestByEpisode = new Map<string, TelemetryFrame>()
   private frames: TelemetryFrame[] = []
   private causalFrames: TelemetryFrame[] = []
+  private frameStepKeys: Array<number | string> = []
   private anomalies: Array<{ frame?: TelemetryFrame; receipt?: unknown }> = []
+  private readonly customFilter?: (frame: TelemetryFrame) => TelemetryFrame
+  private readonly keyframeStepKey?: (frame: TelemetryFrame) => number | string | undefined
 
   constructor(
     readonly mode: ObservationMode = config.observationMode,
     readonly maxFrames = 20,
     readonly retentionMs = 10_000,
     readonly sampleIntervalMs = 500,
-  ) {}
+    options: PerceptionRouterOptions = {},
+  ) {
+    this.customFilter = options.filterFrame
+    this.keyframeStepKey = options.keyframeStepKey
+  }
 
   route(frame: TelemetryFrame): TelemetryFrame | undefined {
     const prior = this.latestByEpisode.get(frame.episodeId)
@@ -91,6 +103,27 @@ export class PerceptionRouter {
     if (this.frames.at(-1)?.episodeId !== frame.episodeId) {
       this.frames = []
       this.causalFrames = []
+      this.frameStepKeys = []
+    }
+    const stepKey = this.keyframeStepKey?.(filtered)
+    if (stepKey !== undefined) {
+      // Step-based retention (turn-based embodiments): deduplicate by official step and keep most recent N
+      // regardless of wall-clock LLM inference latency!
+      const existingIdx = this.frameStepKeys.indexOf(stepKey)
+      if (existingIdx >= 0) {
+        this.frames[existingIdx] = filtered
+        this.causalFrames[existingIdx] = filtered
+      } else {
+        this.frameStepKeys.push(stepKey)
+        this.frames.push(filtered)
+        this.causalFrames.push(filtered)
+        while (this.frames.length > this.maxFrames) {
+          this.frameStepKeys.shift()
+          this.frames.shift()
+          this.causalFrames.shift()
+        }
+      }
+      return filtered
     }
     const lastFrame = this.frames.at(-1)
     if (!lastFrame || frame.captureMonoMs - lastFrame.captureMonoMs >= this.sampleIntervalMs) {
@@ -140,6 +173,6 @@ export class PerceptionRouter {
   }
 
   private filter(frame: TelemetryFrame): TelemetryFrame {
-    return filterTelemetryByMode(frame, this.mode)
+    return this.customFilter ? this.customFilter(frame) : filterTelemetryByMode(frame, this.mode)
   }
 }

@@ -26,6 +26,7 @@ import {
   REGION_MIN_SIDE_PX,
   pixelMaxCoord,
 } from '../contracts/robot-opcode.ts'
+import type { EmbodimentAdapter } from '../contracts/embodiment-adapter.ts'
 import type { HighResSnapshot, SensorPacket, TelemetryFrame } from '../contracts/robot-types.ts'
 import type { WakeBundle } from '../runtime/wake-manager.ts'
 import { deepFreeze, parseYaml } from '../config/yaml.ts'
@@ -58,6 +59,7 @@ export type BrainEnvironment = {
   clockMode?: string
   timeScale?: number
   taskGoalCm?: number[]
+  [key: string]: unknown
 }
 
 export type PendingBrainTurn = { userMessage: Message; compactedMessages?: Message[] }
@@ -254,8 +256,13 @@ export function countImageParts(messages: Message[]) {
   }, 0)
 }
 
-async function imageUrl(value: unknown, fallbackWidth: number, fallbackHeight: number): Promise<string | undefined> {
-  if (typeof value === 'string' && value) return value.startsWith('data:image/') ? value : 'data:image/jpeg;base64,' + value
+async function imageUrl(
+  value: unknown,
+  fallbackWidth: number,
+  fallbackHeight: number,
+  mime = 'image/jpeg',
+): Promise<string | undefined> {
+  if (typeof value === 'string' && value) return value.startsWith('data:image/') ? value : `data:${mime};base64,` + value
   if (value instanceof Uint8Array) {
     const channels =
       value.byteLength === fallbackWidth * fallbackHeight * 3
@@ -300,8 +307,21 @@ async function imageUrl(value: unknown, fallbackWidth: number, fallbackHeight: n
   return 'data:image/jpeg;base64,' + image.toString('base64')
 }
 
-async function addSnapshotImages(parts: Array<TextPart | ImagePart>, snapshot: HighResSnapshot | undefined) {
+async function addSnapshotImages(
+  parts: Array<TextPart | ImagePart>,
+  snapshot: HighResSnapshot | undefined,
+  describeImage?: EmbodimentAdapter['describeImage'],
+) {
   if (!snapshot) return
+  if (describeImage) {
+    const desc = describeImage({ sensor: snapshot.sensor, imageSize: snapshot.observation?.imageSize })
+    const url = await imageUrl(snapshot.baseRgb ?? snapshot.mosaicJpegB64, 500, 500, desc.mime ?? 'image/jpeg')
+    if (url) {
+      parts.push({ type: 'text', text: desc.label ?? 'High-resolution view:' })
+      parts.push({ type: 'image_url', image_url: { url } })
+    }
+    return
+  }
   const snapArm =
     snapshot.observation?.armId === 'left' || snapshot.observation?.armId === 'right'
       ? snapshot.observation.armId
@@ -331,11 +351,16 @@ async function addSnapshotImages(parts: Array<TextPart | ImagePart>, snapshot: H
   }
 }
 
-export async function addFrameImage(parts: Array<TextPart | ImagePart>, frame: TelemetryFrame) {
+export async function addFrameImage(
+  parts: Array<TextPart | ImagePart>,
+  frame: TelemetryFrame,
+  describeImage?: EmbodimentAdapter['describeImage'],
+) {
+  const mime = describeImage?.(frame).mime ?? 'image/jpeg'
   const url = frame.mosaicJpegB64
-    ? await imageUrl(frame.mosaicJpegB64, 512, 256)
+    ? await imageUrl(frame.mosaicJpegB64, 512, 256, mime)
     : frame.mosaicJpeg
-      ? await imageUrl(frame.mosaicJpeg, 512, 256)
+      ? await imageUrl(frame.mosaicJpeg, 512, 256, mime)
       : undefined
   if (url) parts.push({ type: 'image_url', image_url: { url } })
 }
@@ -353,6 +378,7 @@ export class BrainContext {
     readonly config: BrainConfig = getBrainConfig(),
     readonly prompts: BrainPrompts = getBrainPrompts(),
     readonly bodyConfig: BodyConfig = getBodyConfig(),
+    readonly embodiment?: EmbodimentAdapter,
   ) {}
 
   get brainMessages() {
@@ -393,29 +419,28 @@ export class BrainContext {
     const effectiveTask = dualArm
       ? `${task}\n${this.prompts.dualArmTaskBanner}`
       : task
+    const fixedMetadata = this.embodiment?.formatBrainResetMetadata
+      ? this.embodiment.formatBrainResetMetadata(environment)
+      : {
+          episodeId: environment.episodeId,
+          task: environment.task,
+          arms: environment.arms,
+          clock: environment.clock ?? {},
+          observationMode: environment.observationMode ?? 'sensors',
+          physicsHz: environment.physicsHz,
+          controlHz: environment.controlHz,
+          maxSteps: environment.maxSteps,
+          clockMode: environment.clockMode,
+          timeScale: environment.timeScale,
+          workspace: environment.workspace ?? {},
+          calibration: environment.calibration ?? {},
+          ...(environment.taskGoalCm !== undefined && { taskGoalCm: environment.taskGoalCm }),
+        }
     this.messages = [
       { role: 'system', content: systemPrompt },
       {
         role: 'user',
-        content:
-          'Task: ' +
-          effectiveTask +
-          '\nFixed environment metadata: ' +
-          JSON.stringify({
-            episodeId: environment.episodeId,
-            task: environment.task,
-            arms: environment.arms,
-            clock: environment.clock ?? {},
-            observationMode: environment.observationMode ?? 'sensors',
-            physicsHz: environment.physicsHz,
-            controlHz: environment.controlHz,
-            maxSteps: environment.maxSteps,
-            clockMode: environment.clockMode,
-            timeScale: environment.timeScale,
-            workspace: environment.workspace ?? {},
-            calibration: environment.calibration ?? {},
-            ...(environment.taskGoalCm !== undefined && { taskGoalCm: environment.taskGoalCm }),
-          }),
+        content: 'Task: ' + effectiveTask + '\nFixed environment metadata: ' + JSON.stringify(fixedMetadata),
       },
     ]
   }
@@ -428,22 +453,21 @@ export class BrainContext {
   }> {
     this.wakesSinceCompaction++
     const userParts: Array<TextPart | ImagePart> = [{ type: 'text', text: this.formatWakeBundle(wakeBundle) }]
-    await addSnapshotImages(userParts, wakeBundle.highResSnapshot)
+    await addSnapshotImages(userParts, wakeBundle.highResSnapshot, this.embodiment?.describeImage)
     for (const frame of wakeBundle.causalKeyframes ?? []) {
-      userParts.push({
-        type: 'text',
-        text:
-          'Causal keyframe #' +
-          frame.observationId +
-          ': ' +
-          JSON.stringify({
+      const keyframePayload = this.embodiment?.formatBrainKeyframe
+        ? this.embodiment.formatBrainKeyframe(frame)
+        : {
             ...(frame.armId ? { armId: frame.armId } : {}),
             captureMonoMs: frame.captureMonoMs,
             sensor: compactKeyframeSensor(frame.sensor),
             rawSummary: frame.rawSummary,
-          }),
+          }
+      userParts.push({
+        type: 'text',
+        text: 'Causal keyframe #' + frame.observationId + ': ' + JSON.stringify(keyframePayload),
       })
-      await addFrameImage(userParts, frame)
+      await addFrameImage(userParts, frame, this.embodiment?.describeImage)
     }
     const userMessage: Message = { role: 'user', content: userParts }
     const callMessages = [...this.messages.map(cloneMessage), userMessage]
@@ -512,6 +536,9 @@ export class BrainContext {
   }
 
   formatWakeBundle(bundle: WakeBundle) {
+    if (this.embodiment?.formatBrainWakeBundle) {
+      return this.embodiment.formatBrainWakeBundle(bundle, this.committedGoalIds)
+    }
     const events = bundle.events.map((event) => ({
       code: event.code,
       priority: event.priority,

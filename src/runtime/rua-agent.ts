@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { getBodyConfig, type BodyConfig } from '../config/body-config.ts'
 import { config } from '../config/config.ts'
 import { Brain, type BrainModel, type GoalPlan } from '../brain/agent.ts'
-import { EXPLORE_MAX_MODEL_TURNS, formatExploreReviewPrompt, formatExploreStepPrompt } from '../brain/context.ts'
+import { EXPLORE_MAX_MODEL_TURNS, formatExploreReviewPrompt, formatExploreStepPrompt, type BrainPrompts } from '../brain/context.ts'
 import { Cerebellum } from '../cerebellum/agent.ts'
+import type { CerebellumPrompts } from '../cerebellum/context.ts'
+import type { EmbodimentAdapter } from '../contracts/embodiment-adapter.ts'
 import { DecisionScheduler } from './decision-scheduler.ts'
 import { GoalQueue } from './goal-queue.ts'
 import type { Model } from '../models/llm.ts'
@@ -35,6 +37,9 @@ export type RuaAgentOptions = {
   observationMode?: 'vision' | 'sensors' | 'oracle'
   opcodeOnly?: boolean
   bodyConfig?: BodyConfig
+  embodiment?: EmbodimentAdapter
+  brainPrompts?: BrainPrompts
+  cerebellumPrompts?: CerebellumPrompts
   timeoutMs?: number
   terminalTimeoutMs?: number
   evaluationTimeoutMs?: number
@@ -60,6 +65,14 @@ export class RuaAgent {
   private episodeId = ''
   private resetMetadata: Record<string, unknown> = {}
   private recentCerebellumObservations: string[] = []
+  private recentActionHistory: Array<{
+    step: number
+    op: string
+    args: (number | string)[]
+    status: string
+    note?: string
+    feedback?: string
+  }> = []
   private lastRegion?: RegionMeasurement
   private recentRegions: RegionMeasurement[] = []
   private lastMotion?: LastActionFeedback
@@ -74,6 +87,7 @@ export class RuaAgent {
   private consecutiveBaseDepthViews = 0
   private consecutiveMotionPreviews = 0
   private consecutiveExplores = 0
+  private prematureDoneBounces = 0
   private exploreSoftWarningPending = false
   private lookaheadRequestedForGoalId?: string
   private wakes = 0
@@ -93,16 +107,38 @@ export class RuaAgent {
   private finalTraceRecorded = false
   private cerebellumByArm?: Record<string, Cerebellum>
   private isDualArm = false
+  private _lastActionAuditSummary?: ReturnType<DecisionScheduler['auditSummary']>
 
   private readonly bodyConfig: BodyConfig
+  private readonly embodiment?: EmbodimentAdapter
+
+  get lastActionAuditSummary() {
+    return this.scheduler?.auditSummary() ?? this._lastActionAuditSummary
+  }
 
   constructor(private readonly options: RuaAgentOptions) {
     this.bodyConfig = options.bodyConfig ?? getBodyConfig()
-    this.brain = new Brain(options.brainModel, { bodyConfig: this.bodyConfig })
-    this.perception = new PerceptionRouter(options.observationMode ?? config.observationMode)
+    this.embodiment = options.embodiment
+    this.brain = new Brain(options.brainModel, {
+      bodyConfig: this.bodyConfig,
+      embodiment: this.embodiment,
+      ...(options.brainPrompts && { prompts: options.brainPrompts }),
+    })
+    this.perception = new PerceptionRouter(
+      options.observationMode ?? config.observationMode,
+      20,
+      10_000,
+      500,
+      {
+        ...(this.embodiment?.filterTelemetry && { filterFrame: this.embodiment.filterTelemetry }),
+        ...(this.embodiment?.keyframeStepKey && { keyframeStepKey: this.embodiment.keyframeStepKey }),
+      },
+    )
     this.cerebellum = new Cerebellum(options.cerebellumModel, {
       opcodeOnly: options.opcodeOnly,
       bodyConfig: this.bodyConfig,
+      embodiment: this.embodiment,
+      ...(options.cerebellumPrompts && { prompts: options.cerebellumPrompts }),
     })
   }
 
@@ -122,6 +158,7 @@ export class RuaAgent {
     this.runAbortController = new AbortController()
     this.finalResult = undefined
     this.recentCerebellumObservations = []
+    this.recentActionHistory = []
     this.lastRegion = undefined
     this.recentRegions = []
     this.lastMotion = undefined
@@ -138,6 +175,7 @@ export class RuaAgent {
     this.consecutiveBaseDepthViews = 0
     this.consecutiveMotionPreviews = 0
     this.consecutiveExplores = 0
+    this.prematureDoneBounces = 0
     this.exploreSoftWarningPending = false
 
     const terminal = new Promise<RuaResult>((resolve) => {
@@ -184,7 +222,11 @@ export class RuaAgent {
       } else {
         this.cerebellumByArm = undefined
       }
-      this.brain.reset(task, {
+      const defaultTask = (!task || !task.trim()) ? this.embodiment?.extractDefaultTask?.(reset) : undefined
+      const effectiveTask = defaultTask ?? task
+      this.task = effectiveTask
+      this.brain.reset(effectiveTask, {
+        ...(reset as Record<string, unknown>),
         episodeId: reset.episodeId,
         task: reset.task,
         ...(this.isDualArm ? { arms: resetArms } : {}),
@@ -225,6 +267,7 @@ export class RuaAgent {
       if (this.brainRetryTimer) clearTimeout(this.brainRetryTimer)
       this.brainRetryTimer = undefined
       this.scheduler?.stop()
+      this._lastActionAuditSummary = this.scheduler?.auditSummary()
       this.unsubscribeTraceTelemetry?.()
       this.unsubscribeTraceTelemetry = undefined
       this.wakeManager?.abort('RuaAgent run finished.')
@@ -270,7 +313,8 @@ export class RuaAgent {
 
   private installScheduler() {
     const clock = this.resetMetadata?.clock as { mode?: string } | undefined
-    const actionValidForMs = clock?.mode === 'paused' ? 15_000 : undefined
+    const turnBased = clock?.mode === 'turn_based'
+    const actionValidForMs = clock?.mode === 'paused' || turnBased ? 15_000 : undefined
     this.scheduler = new DecisionScheduler({
       goals: this.goals,
       perception: this.perception,
@@ -278,6 +322,10 @@ export class RuaAgent {
       ...(this.cerebellumByArm ? { cerebellumByArm: this.cerebellumByArm } : {}),
       env: this.options.env,
       bodyConfig: this.bodyConfig,
+      turnBased,
+      ...(this.embodiment?.extractTerminationState && {
+        extractTerminationState: this.embodiment.extractTerminationState,
+      }),
       ...(actionValidForMs !== undefined && { actionValidForMs }),
       onEscalate: (reason, detail) => {
         const code = reason.includes('GRIP_LOST') ? 'GRIP_LOST' : reason.includes('watchdog') ? 'WATCHDOG_STOP' : 'ALERT_SOFT'
@@ -311,6 +359,7 @@ export class RuaAgent {
           goalId: frame.goalId,
           observationId: frame.observationId,
           output: turn.rawText,
+          ...(turn.computedEvents?.length && { computedEvents: turn.computedEvents }),
           ...(turn.errors.length > 0 && { errors: turn.errors }),
           ...(turn.ambiguityError && { ambiguityError: turn.ambiguityError }),
         })
@@ -324,6 +373,7 @@ export class RuaAgent {
       },
       onGoalActivated: (goal, meta) => {
         this.armGoalTimeout(goal)
+        if (this.embodiment?.disableLookahead) return
         if (
           goal &&
           meta?.advanced &&
@@ -370,6 +420,26 @@ export class RuaAgent {
         if (receipt.status === 'FAILED' && (receipt.note === 'episode_sealed' || receipt.note === 'budget_exhausted')) {
           void this.fail(receipt.note)
           return
+        }
+        const termState = this.embodiment?.extractTerminationState?.(after)
+        if (termState) {
+          this.recentActionHistory.push({
+            step: typeof termState.step === 'number' ? termState.step : this.recentActionHistory.length + 1,
+            op: action.op,
+            args: [...action.args],
+            status: receipt.status,
+            ...(receipt.note ? { note: receipt.note } : {}),
+            ...(termState.feedback !== undefined ? { feedback: termState.feedback } : {}),
+          })
+          if (this.recentActionHistory.length > 20) this.recentActionHistory.shift()
+          if (termState.terminated === true) {
+            void this.fail('episode_sealed')
+            return
+          }
+          if (termState.truncated === true) {
+            void this.fail('budget_exhausted')
+            return
+          }
         }
         if (after.episodeId === this.episodeId) this.recordSensor(after)
         if (meta?.stale) return
@@ -430,6 +500,9 @@ export class RuaAgent {
           ...(action.armId && { armId: action.armId }),
           error: String(error),
         })
+        if ((error as { code?: string } | null)?.code === 'STEP_OUTCOME_UNKNOWN') {
+          void this.fail('step_outcome_unknown')
+        }
       },
       onVisualVerify: (goal, frame) => this.traceEvent('goal_verified', {
         goalId: goal.goalId,
@@ -486,6 +559,7 @@ export class RuaAgent {
       ...((latest?.rawSummary ?? latestCausal?.rawSummary) && { rawSummary: latest?.rawSummary ?? latestCausal?.rawSummary }),
       causalKeyframes,
       recentCerebellumObservations: [...this.recentCerebellumObservations],
+      ...(this.recentActionHistory.length ? { recentActionHistory: [...this.recentActionHistory] } : {}),
       ...(this.recentMeasurements.length && this.perception.mode !== 'vision'
         ? { recentMeasurements: [...this.recentMeasurements] }
         : {}),
@@ -702,6 +776,35 @@ export class RuaAgent {
       this.exploreSoftWarningPending = false
     }
     if (turn.plan.queue_op === 'TASK_DONE') {
+      if (this.embodiment?.onPrematureTaskDone) {
+        const latestFrame = this.options.env.latestTelemetry
+        const guard = this.embodiment.onPrematureTaskDone({
+          latestFrame,
+          bounceCount: this.prematureDoneBounces,
+        })
+        if (guard.intercept) {
+          this.prematureDoneBounces++
+          this.brain.commitTurn(turn.rawText, turn.factsPatch)
+          this.traceEvent('premature_done_intercepted', {
+            bounce: this.prematureDoneBounces,
+            wakeGeneration: context.wakeGeneration,
+          })
+          const follow = await this.buildWakeBundle(
+            [
+              {
+                code: guard.wakeCode ?? 'EPISODE_NOT_TERMINATED',
+                priority: 'P1',
+                detail: guard.detail ?? 'Episode has not terminated yet; diagnose and issue a corrective Goal.',
+              },
+            ],
+            context.signal,
+          )
+          if (context.isCurrent() && !this.terminalStarted) {
+            await this.handleBrainWake(follow, context)
+          }
+          return
+        }
+      }
       const terminal = this.beginTerminal('task_done')
       if (!terminal.claimed) {
         this.brain.discardTurn(turn.rawText)

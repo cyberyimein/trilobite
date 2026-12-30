@@ -18,6 +18,7 @@ import {
   parseCerebellumConfig,
   type CerebellumConfig,
 } from '../config/role-config.ts'
+import type { EmbodimentAdapter } from '../contracts/embodiment-adapter.ts'
 import type { Goal, TelemetryFrame } from '../contracts/robot-types.ts'
 import { deepFreeze, parseYaml } from '../config/yaml.ts'
 
@@ -98,15 +99,17 @@ export class CerebellumContext {
   private frameCount = 0
   private readonly systemPrompt: string
   private readonly compactAfterFrames: number
+  private readonly embodiment?: EmbodimentAdapter
 
   constructor(
     readonly config: CerebellumConfig = getCerebellumConfig(),
     readonly prompts: CerebellumPrompts = getCerebellumPrompts(),
-    options: { opcodeOnly?: boolean; compactAfterFrames?: number; bodyConfig?: BodyConfig } = {},
+    options: { opcodeOnly?: boolean; compactAfterFrames?: number; bodyConfig?: BodyConfig; embodiment?: EmbodimentAdapter } = {},
   ) {
     this.systemPrompt = options.opcodeOnly ? prompts.opcodeOnlySystemPrompt : prompts.systemPrompt
     this.compactAfterFrames = options.compactAfterFrames ?? config.context.compactAfterFrames
     this.bodyConfig = options.bodyConfig ?? getBodyConfig()
+    this.embodiment = options.embodiment
   }
 
   readonly bodyConfig: BodyConfig
@@ -131,21 +134,23 @@ export class CerebellumContext {
     this.goalKey = key
     this.frameCount = 0
     const facts = (goal.relevantFacts ?? []).slice(0, this.config.memory.relevantFactsLimit)
-    const brief = {
-      ActiveGoal: {
-        goalId: goal.goalId,
-        ...(goal.armId === 'left' || goal.armId === 'right' ? { armId: goal.armId } : {}),
-        epoch: goal.epoch,
-        kind: goal.kind,
-        objective: goal.objective,
-        visualAnchor: goal.visualAnchor,
-        relevantFacts: facts,
-        approxTargetCm: goal.approxTargetCm,
-        approachHint: goal.approachHint,
-        constraints: goal.constraints,
-        successCriteria: goal.successCriteria,
-      },
-    }
+    const brief = this.embodiment?.formatCerebellumGoalBrief
+      ? this.embodiment.formatCerebellumGoalBrief(goal, facts)
+      : {
+          ActiveGoal: {
+            goalId: goal.goalId,
+            ...(goal.armId === 'left' || goal.armId === 'right' ? { armId: goal.armId } : {}),
+            epoch: goal.epoch,
+            kind: goal.kind,
+            objective: goal.objective,
+            visualAnchor: goal.visualAnchor,
+            relevantFacts: facts,
+            approxTargetCm: goal.approxTargetCm,
+            approachHint: goal.approachHint,
+            constraints: goal.constraints,
+            successCriteria: goal.successCriteria,
+          },
+        }
     this.messages = [
       { role: 'system', content: this.systemPrompt },
       { role: 'user', content: 'Active Goal:\n' + JSON.stringify(brief) },
@@ -154,14 +159,17 @@ export class CerebellumContext {
 
   pushFrame(frame: TelemetryFrame): Message[] {
     const selectedFrame = selectCerebellumFrameMemory(frame, this.config.memory)
-    const parts: Array<{ type: 'text'; text: string } | ImagePart> = [
-      { type: 'text', text: formatSensorPacket(selectedFrame, this.bodyConfig) },
-    ]
+    const packetText = this.embodiment?.formatCerebellumObservation
+      ? this.embodiment.formatCerebellumObservation(selectedFrame)
+      : formatSensorPacket(selectedFrame, this.bodyConfig)
+    const parts: Array<{ type: 'text'; text: string } | ImagePart> = [{ type: 'text', text: packetText }]
     const image =
       selectedFrame.mosaicJpegB64 ??
       (selectedFrame.mosaicJpeg ? Buffer.from(selectedFrame.mosaicJpeg).toString('base64') : undefined)
     if (image) {
-      parts.push({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + image } })
+      const mime = this.embodiment?.describeImage?.(selectedFrame).mime ?? 'image/jpeg'
+      const url = image.startsWith('data:image/') ? image : `data:${mime};base64,` + image
+      parts.push({ type: 'image_url', image_url: { url } })
     }
     this.messages.push({ role: 'user', content: parts })
     return this.messages
