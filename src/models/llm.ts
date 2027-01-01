@@ -17,6 +17,7 @@ export type Stats = {
     cost?: number
     prompt_tokens_details?: { cached_tokens?: number }
   }
+  model?: string
   provider?: string
   ttftMs?: number
   totalMs?: number
@@ -32,12 +33,17 @@ export type LlmProfile = {
   maxTokens?: number
   cache?: string
 }
+export type ChatOptions = {
+  toolChoice?: 'auto' | 'required' | { type: 'function'; function: { name: string } }
+  parallelToolCalls?: boolean
+}
 type Stream = { signal: AbortSignal; onDelta: (text: string) => void }
 export interface Model {
   chat(
     messages: Message[],
     tools: object[],
     signal: AbortSignal,
+    options?: ChatOptions,
   ): Promise<Stats & { content?: string | null; tool_calls?: Call[] }>
   chatStream(messages: Message[], options: Stream): Promise<Stats>
 }
@@ -193,16 +199,23 @@ export class OpenRouter implements Model {
     }
     throw lastError instanceof LlmError ? lastError : new LlmError(String(lastError))
   }
-  async chat(messages: Message[], tools: object[], signal: AbortSignal) {
+  async chat(messages: Message[], tools: object[], signal: AbortSignal, options?: ChatOptions) {
     const start = performance.now()
     try {
-      const data = await (await this.request(messages, signal, { tools })).json()
+      const data = await (
+        await this.request(messages, signal, {
+          tools,
+          ...(options?.toolChoice !== undefined && { tool_choice: options.toolChoice }),
+          ...(options?.parallelToolCalls !== undefined && { parallel_tool_calls: options.parallelToolCalls }),
+        })
+      ).json()
       const message = data.choices?.[0]?.message
       if (!message) throw new LlmError(data.error?.message ?? 'Missing response')
       return {
         content: message.content,
         tool_calls: message.tool_calls,
         usage: data.usage,
+        model: typeof data.model === 'string' ? data.model : undefined,
         provider: typeof data.provider === 'string' ? data.provider : undefined,
         totalMs: performance.now() - start,
       }

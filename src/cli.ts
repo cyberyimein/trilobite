@@ -3,6 +3,7 @@ import { config } from './config/config.ts'
 import { DashboardServer, spawnDashboardChild, type DashboardChildHandle } from '../dashboard/server/index.ts'
 import { OpenRouter, type Model } from './models/llm.ts'
 import { RuaAgent } from './runtime/rua-agent.ts'
+import { SingleAgent } from './runtime/single-agent.ts'
 import { createMockRuaRunner, runRuaAblation, type AblationVariant } from './benchmark/rua-bench.ts'
 import {
   createLiveEbEpisodeRunner,
@@ -22,6 +23,7 @@ import {
   getEbPromptVersion,
   type EbMotionMode,
 } from './embodiment/eb-harness.ts'
+import { createEbSingleAgentAdapter } from './embodiment/eb-single-adapter.ts'
 import { Trace } from './observability/trace.ts'
 
 function mockRuaBrainModel(): Model {
@@ -97,6 +99,7 @@ const { values, positionals } = parseArgs({
     seed: { type: 'string' },
     seeds: { type: 'string' },
     'opcode-only': { type: 'boolean' },
+    agent: { type: 'string' },
     group: { type: 'string' },
     'eb-derived': { type: 'boolean' },
     'eb-estimated': { type: 'boolean' },
@@ -314,24 +317,104 @@ if (command === 'eb-bench') {
 if (command === 'eb') {
   const environmentTask = values.task?.[0] ?? 'base:0'
   const prompt = words.join(' ')
-  const { ebGroup, allowDerived, allowEstimated } = resolveEbRunGroup({
-    group: values.group,
-    allowDerived: values['eb-derived'] === true,
-    allowEstimated: values['eb-estimated'] === true,
-  })
+  const agentMode = (values.agent ?? 'rua').trim().toLowerCase()
+  if (agentMode !== 'rua' && agentMode !== 'single') {
+    throw Error(`Invalid --agent '${values.agent}'. Expected 'rua' or 'single'.`)
+  }
   if (!config.key) throw Error('Set LLM_API_KEY in .env to run eb with live models.')
   let dashboard: DashboardChildHandle | undefined
   if (values.ui) {
     dashboard = await spawnDashboardChild({ port })
     if (dashboard) console.log('Dashboard: ' + dashboard.url)
   }
+  const multiview = values.multiview === true
+
+  if (agentMode === 'single') {
+    if (values.group && values.group.trim().toUpperCase() !== 'C') {
+      throw Error(`Invalid options: --agent single requires Group C (got --group '${values.group}').`)
+    }
+    if (values['eb-derived'] === true || values['eb-estimated'] === true) {
+      throw Error('Invalid options: --agent single forbids --eb-derived and --eb-estimated (strict Group C only).')
+    }
+    if (values['motion-mode'] && values['motion-mode'].trim().toLowerCase() !== 'native') {
+      throw Error(`Invalid options: --agent single requires --motion-mode native (got '${values['motion-mode']}').`)
+    }
+    if (values['eb-registers'] === true) {
+      throw Error('Invalid options: --agent single forbids --eb-registers.')
+    }
+    const env = new EmbodiedBenchRobotEnv({
+      baseUrl: values.url ?? process.env.EB_SERVER_URL ?? 'http://127.0.0.1:8100',
+      token: process.env.RUA_EB_TOKEN,
+      multiview,
+      capabilityOptions: { allowDerived: false, allowEstimated: false, multiview },
+      motionMode: 'native',
+    })
+    const trace = new Trace('eb', prompt || environmentTask)
+    const adapter = createEbSingleAgentAdapter(env.capabilities)
+    const singleAgent = new SingleAgent({
+      env,
+      model: new OpenRouter(config.brain),
+      adapter,
+      trace,
+      timeoutMs: config.timeout,
+    })
+    try {
+      const result = await singleAgent.run(prompt, environmentTask)
+      const summary = {
+        runId: trace.id,
+        body: 'eb-manipulation',
+        agent: 'single',
+        ebGroup: 'C',
+        ebMotionMode: 'native',
+        ebRegisters: false,
+        multiview,
+        capabilities: { allowDerived: false, allowEstimated: false },
+        task: prompt || ((env.latestObservation?.instruction) ?? environmentTask),
+        environmentTask,
+        toolCalls: result.toolCalls,
+        localRejects: result.localRejects,
+        envValidActions: result.envValidActions,
+        envInvalidActions: result.envInvalidActions,
+        ...(result.actualModel && { actualModel: result.actualModel }),
+        ...(result.provider && { provider: result.provider }),
+        result,
+        ...(result.evaluation && { evaluation: result.evaluation }),
+        auditLog: env.auditLog,
+        ...trace.summary(),
+      }
+      trace.event('summary', summary)
+      console.log(JSON.stringify(summary))
+      if (result.status === 'failed') process.exitCode = 1
+    } catch (error) {
+      const failure = {
+        runId: trace.id,
+        body: 'eb-manipulation',
+        agent: 'single',
+        environmentTask,
+        error: String(error),
+        ...trace.summary(),
+      }
+      trace.event('error', failure)
+      console.error(JSON.stringify(failure))
+      process.exitCode = 1
+    } finally {
+      await env.close()
+      if (dashboard) await dashboard.close()
+    }
+    process.exit(process.exitCode ?? 0)
+  }
+
+  const { ebGroup, allowDerived, allowEstimated } = resolveEbRunGroup({
+    group: values.group,
+    allowDerived: values['eb-derived'] === true,
+    allowEstimated: values['eb-estimated'] === true,
+  })
   const rawMotionMode = (values['motion-mode'] ?? process.env.EB_MOTION_MODE ?? DEFAULT_EB_MOTION_MODE).trim().toLowerCase()
   if (rawMotionMode !== 'native' && rawMotionMode !== 'compact') {
     throw Error(`Invalid --motion-mode '${rawMotionMode}'. Expected 'native' or 'compact'.`)
   }
   const ebMotionMode: EbMotionMode = rawMotionMode
   const ebRegisters = values['eb-registers'] === true
-  const multiview = values.multiview === true
   if (ebRegisters && ebMotionMode !== 'compact') {
     throw Error("Invalid options: --eb-registers requires --motion-mode compact (got 'native').")
   }
@@ -357,6 +440,7 @@ if (command === 'eb') {
     const summary = {
       runId: trace.id,
       body: 'eb-manipulation',
+      agent: 'rua',
       ebGroup,
       ebMotionMode,
       ebRegisters,

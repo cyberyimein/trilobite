@@ -59,6 +59,7 @@ Default behavior (no flags needed):
   If interrupted (Ctrl+C / crash), simply re-run to resume all interrupted/pending/error episodes.
 
 Options:
+  --agent <rua|single>       Agent runner: rua (default) or single (B++ zero-shot native tool baseline)
   --set <name>               Force a specific subset instead of auto-selecting next unfinished
   --subsets <a,b,...>        Override subset order (default: ${SUBSET_ORDER.join(',')})
   --model <name>             Model for Brain & Cerebellum (default: ${DEFAULT_MODEL})
@@ -83,12 +84,14 @@ Options:
 
 const { values: args } = parseArgs({
   options: {
+    agent: { type: 'string' },
     set: { type: 'string' },
     subsets: { type: 'string' },
     model: { type: 'string' },
     seed: { type: 'string' },
     group: { type: 'string' },
     'motion-mode': { type: 'string' },
+    'eb-registers': { type: 'boolean', default: false },
     'no-eb-registers': { type: 'boolean', default: false },
     'no-multiview': { type: 'boolean', default: false },
     workers: { type: 'string' },
@@ -148,16 +151,36 @@ function resolveEnvVars() {
   return merged
 }
 
+const AGENT = (args.agent || 'rua').trim().toLowerCase()
+if (!['rua', 'single'].includes(AGENT)) {
+  throw new Error(`Invalid --agent '${args.agent}' (expected rua or single)`)
+}
 const MODEL = args.model || DEFAULT_MODEL
 const SEED = args.seed !== undefined ? Number(args.seed) : DEFAULT_SEED
 if (!Number.isSafeInteger(SEED) || SEED < 0) throw new Error(`Invalid --seed '${args.seed}'`)
-const GROUP = (args.group || DEFAULT_GROUP).toUpperCase()
+
+const GROUP = (args.group || (AGENT === 'single' ? 'C' : DEFAULT_GROUP)).toUpperCase()
 if (!['C', 'D', 'E'].includes(GROUP)) throw new Error(`Invalid --group '${GROUP}'`)
-const MOTION_MODE = (args['motion-mode'] || DEFAULT_MOTION_MODE).toLowerCase()
+const MOTION_MODE = (args['motion-mode'] || (AGENT === 'single' ? 'native' : DEFAULT_MOTION_MODE)).toLowerCase()
 if (!['native', 'compact'].includes(MOTION_MODE)) {
   throw new Error(`Invalid --motion-mode '${MOTION_MODE}' (expected compact or native)`)
 }
-const EB_REGISTERS = MOTION_MODE === 'compact' && !args['no-eb-registers']
+const EB_REGISTERS =
+  AGENT === 'single'
+    ? Boolean(args['eb-registers'])
+    : MOTION_MODE === 'compact' && !args['no-eb-registers']
+
+if (AGENT === 'single') {
+  if (GROUP !== 'C') {
+    throw new Error(`Conflicting options: --agent single requires --group C (got '${GROUP}').`)
+  }
+  if (MOTION_MODE !== 'native') {
+    throw new Error(`Conflicting options: --agent single requires --motion-mode native (got '${MOTION_MODE}').`)
+  }
+  if (EB_REGISTERS) {
+    throw new Error('Conflicting options: --agent single forbids --eb-registers.')
+  }
+}
 const MULTIVIEW = !args['no-multiview']
 const WORKERS = args.workers ? Number(args.workers) : DEFAULT_WORKERS
 if (!Number.isInteger(WORKERS) || WORKERS < 1 || WORKERS > 4) {
@@ -182,8 +205,9 @@ for (const s of ACTIVE_SUBSETS) {
 }
 
 const MODEL_SHORT = MODEL === DEFAULT_MODEL ? 'ds41f' : MODEL.split('/').pop().replace(/[^a-zA-Z0-9._-]/g, '_')
+const AGENT_TAG = AGENT === 'single' ? '-single' : ''
 const MOTION_TAG = MOTION_MODE === 'compact' ? (EB_REGISTERS ? '-compact-reg' : '-compact') : '-native'
-const TAG = args.tag || `${MODEL_SHORT}-${GROUP}${MOTION_TAG}${MULTIVIEW ? '-mv' : ''}-seed${SEED}`
+const TAG = args.tag || `${MODEL_SHORT}${AGENT_TAG}-${GROUP}${MOTION_TAG}${MULTIVIEW ? '-mv' : ''}-seed${SEED}`
 const RUN_ENV = resolveEnvVars()
 
 function subsetStatePath(subset) {
@@ -206,12 +230,19 @@ function loadSubsetState(subset) {
   const path = subsetStatePath(subset)
   if (existsSync(path)) {
     const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    const savedAgent = parsed.agent || 'rua'
+    if (savedAgent !== AGENT) {
+      throw new Error(
+        `Resume agent mismatch in ${path}: state has agent='${savedAgent}', current run has agent='${AGENT}'. Use a distinct --tag.`
+      )
+    }
     parsed.results = parsed.results || {}
     return parsed
   }
   return {
     version: 1,
     tag: TAG,
+    agent: AGENT,
     evalSet: subset,
     totalTasks: SUBSET_SIZES[subset],
     group: GROUP,
@@ -240,6 +271,8 @@ function summarizeSubset(subset, state) {
   const totalSteps = completed.reduce((s, r) => s + (Number(r.steps) || 0), 0)
   const validActions = completed.reduce((s, r) => s + (Number(r.validActions) || 0), 0)
   const invalidActions = completed.reduce((s, r) => s + (Number(r.invalidActions) || 0), 0)
+  const localRejects = completed.reduce((s, r) => s + (Number(r.localRejects) || 0), 0)
+  const toolCalls = completed.reduce((s, r) => s + (Number(r.toolCalls) || 0), 0)
   const byVariation = {}
   for (const r of completed) {
     const v = r.taskVariation || 'unknown'
@@ -263,6 +296,8 @@ function summarizeSubset(subset, state) {
     avgSteps: completed.length ? totalSteps / completed.length : 0,
     validActions,
     invalidActions,
+    localRejects,
+    toolCalls,
     byVariation,
   }
 }
@@ -270,12 +305,13 @@ function summarizeSubset(subset, state) {
 function writeSubsetReport(subset, state) {
   const s = summarizeSubset(subset, state)
   const rate = s.completed ? ((s.passed / s.completed) * 100).toFixed(1) : '0.0'
+  const agentLabel = state.agent || AGENT
   const lines = [
     `# EB-Manipulation Suite Report — \`${subset}\` (${TAG})`,
     '',
-    `- **Model**: \`${state.brainModel}\` | **Group**: \`${state.group}\` | **Multiview**: \`${state.multiview}\` | **Motion**: \`${state.motionMode}\` | **ebRegisters**: \`${state.ebRegisters}\` | **MaxSteps**: \`15\` | **LLM_SEED**: \`${state.seed}\``,
+    `- **Agent**: \`${agentLabel}\` | **Model**: \`${state.brainModel}\` | **Group**: \`${state.group}\` | **Multiview**: \`${state.multiview}\` | **Motion**: \`${state.motionMode}\` | **ebRegisters**: \`${state.ebRegisters}\` | **MaxSteps**: \`15\` | **LLM_SEED**: \`${state.seed}\``,
     `- **Progress**: **${s.completed}/${s.total}** completed (${s.remaining} remaining) | **Pass**: **${s.passed}/${s.completed} (${rate}%)** | Fail: ${s.failed}`,
-    `- **Totals**: Sum Episode Wall=\`${(s.totalWallSec / 60).toFixed(1)} min\` | Avg Steps=\`${s.avgSteps.toFixed(2)}\` | Valid Actions=\`${s.validActions}/${s.validActions + s.invalidActions}\` | Cost=\`$${s.totalUsd.toFixed(4)}\``,
+    `- **Totals**: Sum Episode Wall=\`${(s.totalWallSec / 60).toFixed(1)} min\` | Avg Steps=\`${s.avgSteps.toFixed(2)}\` | Env Valid/Total=\`${s.validActions}/${s.validActions + s.invalidActions}\`${agentLabel === 'single' ? ` | ToolCalls=\`${s.toolCalls}\` | LocalRejects=\`${s.localRejects}\`` : ''} | Cost=\`$${s.totalUsd.toFixed(4)}\``,
     `- **Updated At**: ${state.updatedAt || new Date().toISOString()}`,
     '',
     '## Per-Variation Breakdown',
@@ -314,7 +350,7 @@ function writeSuiteSummary() {
   const lines = [
     `# EB-Manipulation Full Suite Summary (${TAG})`,
     '',
-    `- **Model**: \`${MODEL}\` | **Group**: \`${GROUP}\` | **Motion**: \`${MOTION_MODE}\` | **ebRegisters**: \`${EB_REGISTERS}\` | **Multiview**: \`${MULTIVIEW}\` | **LLM_SEED**: \`${SEED}\` | **MaxSteps**: \`15\``,
+    `- **Agent**: \`${AGENT}\` | **Model**: \`${MODEL}\` | **Group**: \`${GROUP}\` | **Motion**: \`${MOTION_MODE}\` | **ebRegisters**: \`${EB_REGISTERS}\` | **Multiview**: \`${MULTIVIEW}\` | **LLM_SEED**: \`${SEED}\` | **MaxSteps**: \`15\``,
     `- **Overall**: **${totCompleted}/${totTotal}** completed | **Pass**: **${totPassed}/${totCompleted} (${rate}%)** | Sum Wall=\`${(totWall / 60).toFixed(1)} min\` | Cost=\`$${totUsd.toFixed(4)}\``,
     `- **Updated At**: ${new Date().toISOString()}`,
     '',
@@ -346,7 +382,7 @@ function saveSubsetState(subset, state) {
 function printSuiteScoreboard() {
   const { summaries, totTotal, totCompleted, totPassed, totUsd, rate } = writeSuiteSummary()
   console.log(`\n=== EB-Manipulation Suite (${TAG}) ===`)
-  console.log(`Model: ${MODEL} | Group: ${GROUP} | Motion: ${MOTION_MODE} | ebRegisters: ${EB_REGISTERS} | Multiview: ${MULTIVIEW} | LLM_SEED: ${SEED}`)
+  console.log(`Agent: ${AGENT} | Model: ${MODEL} | Group: ${GROUP} | Motion: ${MOTION_MODE} | ebRegisters: ${EB_REGISTERS} | Multiview: ${MULTIVIEW} | LLM_SEED: ${SEED}`)
   console.log(`Overall: ${totCompleted}/${totTotal} | PASS: ${totPassed}/${totCompleted} (${rate}%) | Cost: $${totUsd.toFixed(4)}`)
   for (const s of summaries) {
     const r = s.completed ? `${((s.passed / s.completed) * 100).toFixed(1)}%` : '0.0%'
@@ -524,6 +560,7 @@ class DualWorkerSlot {
         '--import', 'tsx',
         'src/cli.ts',
         'eb',
+        '--agent', AGENT,
         '--url', `http://127.0.0.1:${this.port}`,
         '--task', taskSpec,
         '--group', GROUP,
@@ -686,11 +723,35 @@ async function workerLoop(worker, subset, state, queue, totalInQueue) {
       }
 
       const ev = parsed.evaluation || parsed.result?.evaluation || {}
+      const evalRaw = ev.raw || {}
       const success = Boolean(ev.success)
       const audit = Array.isArray(parsed.auditLog) ? parsed.auditLog : []
-      const validActions = audit.filter((a) => a.decision === 'ACCEPTED').length
-      const invalidActions = audit.filter((a) => a.decision === 'REJECTED_LOCAL' || a.decision === 'FAILED_REMOTE').length
-      const steps = typeof ev.steps === 'number' ? ev.steps : validActions
+      const validActions =
+        typeof evalRaw.validActionCount === 'number'
+          ? evalRaw.validActionCount
+          : audit.filter((a) => a.decision === 'SENT' && a.actionSuccess !== false).length
+      const invalidActions =
+        typeof evalRaw.invalidActionCount === 'number'
+          ? evalRaw.invalidActionCount
+          : audit.filter((a) => a.decision === 'SENT' && a.actionSuccess === false).length
+      const localRejects =
+        typeof parsed.localRejects === 'number'
+          ? parsed.localRejects
+          : typeof parsed.result?.localRejects === 'number'
+            ? parsed.result.localRejects
+            : 0
+      const toolCalls =
+        typeof parsed.toolCalls === 'number'
+          ? parsed.toolCalls
+          : typeof parsed.result?.toolCalls === 'number'
+            ? parsed.result.toolCalls
+            : validActions + invalidActions
+      const steps =
+        typeof evalRaw.steps === 'number'
+          ? evalRaw.steps
+          : typeof ev.steps === 'number'
+            ? ev.steps
+            : validActions + invalidActions
       const score = typeof ev.score === 'number' ? ev.score : success ? 1 : 0
       const reason =
         ev.terminationReason ||
@@ -699,9 +760,10 @@ async function workerLoop(worker, subset, state, queue, totalInQueue) {
 
       record = {
         task: taskSpec,
+        agent: AGENT,
         group: GROUP,
-        taskVariation: ev.taskVariation || '',
-        instruction: parsed.task || '',
+        taskVariation: evalRaw.taskVariation || ev.taskVariation || '',
+        instruction: evalRaw.instruction || parsed.task || '',
         status: success ? 'passed' : 'failed',
         score,
         success,
@@ -709,6 +771,9 @@ async function workerLoop(worker, subset, state, queue, totalInQueue) {
         maxSteps: 15,
         validActions,
         invalidActions,
+        ...(AGENT === 'single' && { toolCalls, localRejects }),
+        ...(parsed.actualModel && { actualModel: parsed.actualModel }),
+        ...(parsed.provider && { provider: parsed.provider }),
         reason,
         wakes: parsed.result?.wakes ?? parsed.wakes,
         wallSec: Number(run.wallSec.toFixed(1)),
@@ -801,7 +866,7 @@ async function main() {
       `workers=${effectiveWorkers} (ports ${Array.from({ length: effectiveWorkers }, (_, i) => BASE_PORT + i).join(',')})`
   )
   console.log(
-    `[eb-suite] Model=${MODEL} | Group=${GROUP} | Motion=${MOTION_MODE} | ebRegisters=${EB_REGISTERS} | Multiview=${MULTIVIEW} | MaxSteps=15 | LLM_SEED=${SEED} | wallTime=${WALL_TIME_SEC}s\n`
+    `[eb-suite] Agent=${AGENT} | Model=${MODEL} | Group=${GROUP} | Motion=${MOTION_MODE} | ebRegisters=${EB_REGISTERS} | Multiview=${MULTIVIEW} | MaxSteps=15 | LLM_SEED=${SEED} | wallTime=${WALL_TIME_SEC}s\n`
   )
 
   for (let i = 0; i < effectiveWorkers; i++) {
